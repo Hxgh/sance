@@ -1,35 +1,49 @@
 import { formatBytes } from "../kit/panel";
 import type { Translator } from "../app/i18n";
+import { mediaUrl } from "../app/transport";
 import type {
+  AppSnapshot,
   LibraryEntryView,
   LibraryFilter,
   LibrarySnapshot,
-  ShortcutSet,
 } from "../model/types";
-import { el, renderKeycaps, svgIcon } from "../ui/dom";
+import {
+  buildTransformCss,
+  el,
+  isExpiringSoon,
+  isImageSource,
+  renderKeycaps,
+  safeCssColor,
+  sourceLabel,
+  svgIcon,
+} from "../ui/dom";
 
 export interface LibraryView {
   root: HTMLElement;
   getFilter: () => LibraryFilter;
   getSearch: () => string;
   setTranslator: (t: Translator) => void;
-  render: (snapshot: LibrarySnapshot | null, shortcuts: ShortcutSet | null) => void;
+  render: (snapshot: LibrarySnapshot | null, backend: AppSnapshot | null) => void;
 }
 
 export function createLibraryView(
   initialT: Translator,
   handlers: {
     onQueryChange: (filter: LibraryFilter, search: string) => void;
+    onOpenDetail: (entry: LibraryEntryView) => void;
+    onPin: (id: string) => void;
     onToggleSaved: (id: string) => void;
     onDelete: (id: string) => void;
     onRestoreInteractive: () => void;
+    onRequestScreenPermission: () => void;
+    onOpenSystemSettings: (pane: "screen_capture" | "accessibility") => void;
   },
 ): LibraryView {
   let t = initialT;
   let filter: LibraryFilter = "all";
   let search = "";
   let lastSnapshot: LibrarySnapshot | null = null;
-  let lastShortcuts: ShortcutSet | null = null;
+  let lastBackend: AppSnapshot | null = null;
 
   const searchInput = el("input", "lib-search");
   searchInput.type = "search";
@@ -62,7 +76,7 @@ export function createLibraryView(
   restoreBtn.hidden = true;
   restoreBtn.onclick = handlers.onRestoreInteractive;
 
-  const quotaEl = el("span", "lib-quota mono");
+  const quotaEl = el("span", "lib-quota mono kit-value");
   const controls = el("div", "lib-controls", tabs, el("div", "lib-spacer"), restoreBtn, quotaEl);
   const toolbar = el("div", "lib-toolbar", searchInput, controls);
 
@@ -91,25 +105,134 @@ export function createLibraryView(
     syncTabs();
   };
 
-  const renderCard = (entry: LibraryEntryView) => {
-    const badges = el("div", "lib-card-badges");
-    if (entry.is_pinned) badges.append(el("span", "kit-badge", t("badgePinned")));
-    if (entry.is_saved) badges.append(el("span", "kit-badge", t("badgeSaved")));
-    if (entry.click_through) badges.append(el("span", "kit-badge", t("badgeClickThrough")));
+  const renderPermissionBanner = (): HTMLElement | null => {
+    if (
+      lastBackend?.platform !== "macos" ||
+      !lastBackend.permissions ||
+      lastBackend.permissions.screen_capture
+    ) {
+      return null;
+    }
+    const grantBtn = el("button", "kit-btn", t("grantPermission"));
+    grantBtn.type = "button";
+    grantBtn.onclick = () => handlers.onRequestScreenPermission();
 
-    const preview = el(
+    const openBtn = el("button", "kit-btn ghost", t("openSystemSettings"));
+    openBtn.type = "button";
+    openBtn.onclick = () => handlers.onOpenSystemSettings("screen_capture");
+
+    const icon = svgIcon([
+      "M12 9v4",
+      "M12 17h.01",
+      "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z",
+    ]);
+
+    return el(
       "div",
-      "lib-card-preview",
-      badges,
-      el("span", "lib-card-dim mono", `${entry.width} × ${entry.height}`),
+      "lib-perm-banner",
+      icon,
+      el("span", "lib-perm-text", t("screenPermBanner")),
+      el("div", "lib-perm-actions", grantBtn, openBtn),
     );
+  };
+
+  const renderPreview = (entry: LibraryEntryView): HTMLElement => {
+    const badges = el("div", "lib-card-badges");
+    if (entry.is_pinned) badges.append(el("span", "kit-badge lib-pill", t("badgePinned")));
+    if (entry.is_saved) badges.append(el("span", "kit-badge lib-pill", t("badgeSaved")));
+    if (entry.click_through) {
+      badges.append(el("span", "kit-badge lib-pill", t("badgeClickThrough")));
+    }
+    if (isExpiringSoon(entry)) {
+      const warn = el("span", "kit-badge lib-pill", t("badgeExpiringSoon"));
+      warn.dataset.tone = "warn";
+      warn.title = t("expiringSoonTip");
+      badges.append(warn);
+    }
+
+    const preview = el("div", "lib-card-preview");
+
+    if (isImageSource(entry.source)) {
+      const stage = el("div", "lib-card-media");
+      const img = el("img", "lib-card-img");
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.src = mediaUrl("thumb", entry.id);
+      img.alt = entry.source_app || sourceLabel(t, entry.source);
+      img.style.transform = buildTransformCss(entry.transform);
+      if (Math.abs(entry.transform.rotation) % 180 === 90) {
+        img.dataset.rotated = "1";
+      }
+      const fallback = el("span", "lib-card-fallback", t("previewUnavailable"));
+      fallback.hidden = true;
+      img.onerror = () => {
+        img.hidden = true;
+        fallback.hidden = false;
+      };
+      stage.append(img, fallback);
+      preview.append(stage);
+      const overlay = el(
+        "div",
+        "lib-card-overlay",
+        badges,
+        entry.width > 0 && entry.height > 0
+          ? el("span", "lib-card-dim mono kit-value", `${entry.width} × ${entry.height}`)
+          : null,
+      );
+      preview.append(overlay);
+      return preview;
+    }
+
+    if (entry.source === "clipboard_color") {
+      const rawColor = entry.payload?.trim() || "";
+      const validColor = safeCssColor(rawColor);
+      const swatch = el("div", "lib-card-swatch");
+      if (validColor) swatch.style.backgroundColor = validColor;
+      const colorBody = el(
+        "div",
+        "lib-card-color",
+        swatch,
+        el("span", "lib-card-hex mono kit-value", rawColor || "—"),
+      );
+      preview.append(colorBody, el("div", "lib-card-overlay", badges));
+      return preview;
+    }
+
+    const excerpt = (entry.payload ?? entry.ocr_text ?? "").trim();
+    preview.append(
+      el("pre", "lib-card-text mono", excerpt || t("sourceClipboardText")),
+      el("div", "lib-card-overlay", badges),
+    );
+    return preview;
+  };
+
+  const renderCard = (entry: LibraryEntryView) => {
+    const preview = renderPreview(entry);
+    const titleText = entry.source_app || sourceLabel(t, entry.source);
+    const sizeText = isImageSource(entry.source)
+      ? formatBytes(entry.file_size) || "0 B"
+      : sourceLabel(t, entry.source);
 
     const meta = el(
       "div",
       "lib-card-meta",
-      el("span", "lib-card-app", entry.source_app || entry.source),
-      el("span", "lib-muted mono", formatBytes(entry.file_size) || "0 B"),
+      el("span", "lib-card-app", titleText),
+      el("span", "lib-muted mono kit-value", sizeText),
     );
+
+    const snippetText = isImageSource(entry.source) ? entry.ocr_text : entry.translated_text;
+    const snippet = snippetText ? el("p", "lib-card-ocr", snippetText) : null;
+
+    const pinBtn = el(
+      "button",
+      "kit-btn ghost",
+      entry.is_pinned ? t("locatePin") : t("pinEntry"),
+    );
+    pinBtn.type = "button";
+    pinBtn.onclick = (e) => {
+      e.stopPropagation();
+      handlers.onPin(entry.id);
+    };
 
     const saveBtn = el(
       "button",
@@ -117,21 +240,35 @@ export function createLibraryView(
       entry.is_saved ? t("unsaveEntry") : t("saveEntry"),
     );
     saveBtn.type = "button";
-    saveBtn.onclick = () => handlers.onToggleSaved(entry.id);
+    saveBtn.onclick = (e) => {
+      e.stopPropagation();
+      handlers.onToggleSaved(entry.id);
+    };
 
-    const delBtn = el("button", "kit-btn ghost", t("deleteEntry"));
+    const delBtn = el("button", "kit-btn ghost sance-btn-del", t("deleteEntry"));
     delBtn.type = "button";
-    delBtn.onclick = () => handlers.onDelete(entry.id);
+    delBtn.onclick = (e) => {
+      e.stopPropagation();
+      handlers.onDelete(entry.id);
+    };
 
-    const actions = el("div", "lib-card-actions", saveBtn, delBtn);
-    const snippet = entry.ocr_text
-      ? el("p", "lib-card-ocr", entry.ocr_text)
-      : null;
-
-    return el("article", "lib-card", preview, meta, snippet, actions);
+    const actions = el("div", "lib-card-actions", pinBtn, saveBtn, delBtn);
+    const card = el("article", "lib-card", preview, meta, snippet, actions);
+    card.tabIndex = 0;
+    card.setAttribute("role", "button");
+    card.setAttribute("aria-label", titleText);
+    card.onclick = () => handlers.onOpenDetail(entry);
+    card.onkeydown = (e) => {
+      if (e.target !== card) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        handlers.onOpenDetail(entry);
+      }
+    };
+    return card;
   };
 
-  const renderEmpty = () => {
+  const renderEmpty = (): HTMLElement => {
     const hasQuery = search.trim().length > 0 || filter !== "all";
     const box = el("section", "lib-empty");
     const mark = svgIcon([
@@ -143,28 +280,40 @@ export function createLibraryView(
     box.append(mark, el("h2", "", hasQuery ? t("emptyNoMatch") : t("emptyTitle")));
     if (!hasQuery) {
       box.append(el("p", "lib-muted", t("emptySub")));
-      if (lastShortcuts) {
+      const sc = lastBackend?.shortcuts;
+      if (sc) {
         const row = el("div", "lib-shortcut-row");
         for (const [label, key] of [
-          [t("shortcutCaptureLabel"), lastShortcuts.capture.active],
-          [t("shortcutPinLabel"), lastShortcuts.pin.active],
-          [t("shortcutRestoreLabel"), lastShortcuts.restore.active],
+          [t("shortcutCaptureLabel"), sc.capture.active],
+          [t("shortcutPinLabel"), sc.pin.active],
+          [t("shortcutRestoreLabel"), sc.restore.active],
         ] as const) {
           const capBox = el("span", "lib-cap-group");
           renderKeycaps(capBox, key, t("shortcutDisabled"));
           row.append(el("div", "lib-shortcut-chip", capBox, el("span", "lib-muted", label)));
         }
         box.append(row);
+
+        const usesDefaultFn =
+          /^F(?:1|3)$/i.test(sc.capture.active) || /^F(?:1|3)$/i.test(sc.pin.active);
+        if (lastBackend?.platform === "macos" && usesDefaultFn) {
+          box.append(el("p", "lib-fn-hint", t("macFnHint")));
+        }
       }
     }
-    body.replaceChildren(box);
+    return box;
   };
 
   const redraw = () => {
+    const banner = renderPermissionBanner();
+
     if (!lastSnapshot) {
       quotaEl.textContent = "";
       restoreBtn.hidden = true;
-      renderEmpty();
+      const frag = el("div", "lib-body-inner");
+      if (banner) frag.append(banner);
+      frag.append(renderEmpty());
+      body.replaceChildren(frag);
       return;
     }
 
@@ -173,8 +322,11 @@ export function createLibraryView(
       ? t("quotaDays", { used, days: lastSnapshot.retention_days })
       : t("quotaNever", { used });
 
-    const anyClickThrough = lastSnapshot.entries.some((e) => e.click_through);
-    restoreBtn.hidden = !anyClickThrough;
+    const clickThroughCount = lastSnapshot.click_through_count ?? 0;
+    restoreBtn.hidden = clickThroughCount <= 0;
+    if (clickThroughCount > 0) {
+      restoreBtn.textContent = t("restoreInteractiveCount", { count: clickThroughCount });
+    }
 
     tabAll.textContent = lastSnapshot.total_count
       ? `${t("filterAll")} ${lastSnapshot.total_count}`
@@ -186,15 +338,19 @@ export function createLibraryView(
       ? `${t("filterSaved")} ${lastSnapshot.saved_count}`
       : t("filterSaved");
 
+    const nodes: Node[] = [];
+    if (banner) nodes.push(banner);
+
     if (!lastSnapshot.entries.length) {
-      renderEmpty();
-      return;
+      nodes.push(renderEmpty());
+    } else {
+      const grid = el("div", "lib-grid");
+      for (const entry of lastSnapshot.entries) {
+        grid.append(renderCard(entry));
+      }
+      nodes.push(grid);
     }
-    const grid = el("div", "lib-grid");
-    for (const entry of lastSnapshot.entries) {
-      grid.append(renderCard(entry));
-    }
-    body.replaceChildren(grid);
+    body.replaceChildren(...nodes);
   };
 
   applyStaticLabels();
@@ -208,9 +364,9 @@ export function createLibraryView(
       applyStaticLabels();
       redraw();
     },
-    render: (snapshot, shortcuts) => {
+    render: (snapshot, backend) => {
       lastSnapshot = snapshot;
-      lastShortcuts = shortcuts;
+      lastBackend = backend;
       redraw();
     },
   };

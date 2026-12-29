@@ -22,11 +22,13 @@ import { createTranslator, SUPPORTED_LOCALES } from "./app/i18n";
 import {
   api,
   appWindow,
+  onLibraryChanged,
   onShortcutTrigger,
   onSnapState,
   onUpdateState,
   onWindowSizeChanged,
 } from "./app/transport";
+import { createDetailDialog } from "./dialogs/detail";
 import { createSettingsDialog } from "./dialogs/settings";
 import { createUpdateDialog } from "./dialogs/update";
 import type { AppSnapshot, LibrarySnapshot, UpdateState } from "./model/types";
@@ -70,6 +72,8 @@ let { locale, t } = createTranslator(prefs.language);
 let backend: AppSnapshot | null = null;
 let library: LibrarySnapshot | null = null;
 let pendingUpdate: UpdateState | null = null;
+let refreshInFlight = false;
+let refreshQueued = false;
 
 const syncDocumentMeta = (syncBackend: boolean) => {
   const next = createTranslator(prefs.language);
@@ -80,10 +84,12 @@ const syncDocumentMeta = (syncBackend: boolean) => {
   void appWindow.setTitle(t("appName")).catch(() => {});
   topbar.setTranslator(t);
   libraryView.setTranslator(t);
+  detailDialog.setTranslator(t);
   settingsDialog.setTranslator(t);
   updateDialog.setTranslator(t);
   if (backend) {
     topbar.renderUpdate(backend.update);
+    libraryView.render(library, backend);
     settingsDialog.render(backend, prefs);
     updateDialog.render(backend.update, backend.current_version);
   }
@@ -92,14 +98,38 @@ const syncDocumentMeta = (syncBackend: boolean) => {
   }
 };
 
+const syncDetailFromSnapshot = (snap: LibrarySnapshot) => {
+  const openId = detailDialog.getCurrentId();
+  if (!openId) return;
+  const latest = snap.entries.find((entry) => entry.id === openId);
+  if (latest) {
+    detailDialog.update(latest);
+  } else if (libraryView.getFilter() === "all" && !libraryView.getSearch().trim()) {
+    detailDialog.close();
+  }
+};
+
 const refreshLibrary = () => {
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return;
+  }
+  refreshInFlight = true;
+  refreshQueued = false;
   void api
     .listLibrary(libraryView.getFilter(), libraryView.getSearch())
     .then((snap) => {
       library = snap;
-      libraryView.render(library, backend?.shortcuts ?? null);
+      libraryView.render(library, backend);
+      syncDetailFromSnapshot(snap);
     })
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => {
+      refreshInFlight = false;
+      if (refreshQueued) {
+        refreshLibrary();
+      }
+    });
 };
 
 const renderBackend = () => {
@@ -111,9 +141,13 @@ const renderBackend = () => {
   }
   applyHeaderStyle(prefs.header);
   topbar.renderUpdate(backend.update);
-  libraryView.render(library, backend.shortcuts);
+  libraryView.render(library, backend);
   settingsDialog.render(backend, prefs);
   updateDialog.render(backend.update, backend.current_version);
+};
+
+const openSystemSettingsPane = (pane: "screen_capture" | "accessibility") => {
+  void api.openSystemSettings(pane).catch(() => {});
 };
 
 const updateDialog = createUpdateDialog(t, {
@@ -122,6 +156,61 @@ const updateDialog = createUpdateDialog(t, {
   onCancel: () => void api.cancelUpdate().catch(() => {}),
   onInstall: () => void api.installUpdate().catch((e) => settingsDialog.showToast(String(e))),
   onRetryCheck: () => void api.checkUpdate(false).catch(() => {}),
+  onOpenUrl: (url) => void api.openUrl(url).catch(() => {}),
+});
+
+const detailDialog = createDetailDialog(t, {
+  onPin: async (id) => {
+    try {
+      const snap = await api.pinEntry(id);
+      library = snap;
+      const latest = snap.entries.find((e) => e.id === id);
+      if (latest) detailDialog.update(latest);
+      refreshLibrary();
+    } catch {
+      // handled silently if window cannot focus
+    }
+  },
+  onRestoreInteractive: async () => {
+    try {
+      await api.restoreAllInteractive();
+      refreshLibrary();
+    } catch {
+      // ignore
+    }
+  },
+  onToggleSaved: async (id) => {
+    try {
+      const snap = await api.toggleSaved(id);
+      library = snap;
+      const latest = snap.entries.find((e) => e.id === id);
+      if (latest) detailDialog.update(latest);
+      refreshLibrary();
+    } catch {
+      // ignore
+    }
+  },
+  onCopyImage: (id) => api.copyEntryImage(id),
+  onSaveAs: (id) => api.saveEntryAs(id),
+  onRunOcr: async (id) => {
+    const updated = await api.runEntryOcr(id);
+    refreshLibrary();
+    return updated;
+  },
+  onTranslate: async (id, excludeProvider) => {
+    const updated = await api.translateEntry(id, excludeProvider);
+    refreshLibrary();
+    return updated;
+  },
+  onDelete: async (id) => {
+    try {
+      await api.deleteEntry(id);
+      if (detailDialog.getCurrentId() === id) detailDialog.close();
+      refreshLibrary();
+    } catch {
+      // ignore
+    }
+  },
   onOpenUrl: (url) => void api.openUrl(url).catch(() => {}),
 });
 
@@ -231,8 +320,20 @@ const settingsDialog = createSettingsDialog(t, {
       })
       .catch(() => {});
   },
-  onSaveTranslate: async (freeChain, kind, endpoint) => {
-    const next = await api.setTranslateConfig(freeChain, kind, endpoint);
+  onOpenSystemSettings: openSystemSettingsPane,
+  onSaveTranslate: async (freeChain, kind, endpoint, libreEndpoint, targetLang) => {
+    const next = await api.setTranslateConfig(
+      freeChain,
+      kind,
+      endpoint,
+      libreEndpoint,
+      targetLang,
+    );
+    backend = next;
+    renderBackend();
+  },
+  onSaveApiKey: async (apiKey) => {
+    const next = await api.setTranslateApiKey(apiKey);
     backend = next;
     renderBackend();
   },
@@ -254,6 +355,16 @@ const settingsDialog = createSettingsDialog(t, {
 
 const libraryView = createLibraryView(t, {
   onQueryChange: () => refreshLibrary(),
+  onOpenDetail: (entry) => detailDialog.open(entry),
+  onPin: (id) => {
+    void api
+      .pinEntry(id)
+      .then((snap) => {
+        library = snap;
+        refreshLibrary();
+      })
+      .catch(() => {});
+  },
   onToggleSaved: (id) => {
     void api
       .toggleSaved(id)
@@ -268,6 +379,7 @@ const libraryView = createLibraryView(t, {
       .deleteEntry(id)
       .then((snap) => {
         library = snap;
+        if (detailDialog.getCurrentId() === id) detailDialog.close();
         refreshLibrary();
       })
       .catch(() => {});
@@ -278,6 +390,16 @@ const libraryView = createLibraryView(t, {
       .then(() => refreshLibrary())
       .catch(() => {});
   },
+  onRequestScreenPermission: () => {
+    void api
+      .requestScreenCapturePermission()
+      .then((next) => {
+        backend = next;
+        renderBackend();
+      })
+      .catch(() => {});
+  },
+  onOpenSystemSettings: openSystemSettingsPane,
 });
 
 const topbar = createTopbar(t, {
@@ -297,7 +419,13 @@ const topbar = createTopbar(t, {
 
 const appRoot = document.getElementById("app");
 if (!appRoot) throw new Error("Missing #app root element");
-appRoot.replaceChildren(topbar.root, libraryView.root, settingsDialog.dialog, updateDialog.dialog);
+appRoot.replaceChildren(
+  topbar.root,
+  libraryView.root,
+  detailDialog.dialog,
+  settingsDialog.dialog,
+  updateDialog.dialog,
+);
 
 const stopChrome = setupWindowChrome(
   topbar.root,
@@ -334,6 +462,10 @@ const unlistenSize = onWindowSizeChanged((size) => {
 });
 
 const unlistenShortcut = onShortcutTrigger(() => {
+  refreshLibrary();
+});
+
+const unlistenLibrary = onLibraryChanged(() => {
   refreshLibrary();
 });
 
@@ -374,10 +506,12 @@ window.addEventListener(
     stopHarden();
     stopSystemTheme();
     stopUpdateLifecycle();
+    detailDialog.dispose();
     settingsDialog.dispose();
     updateDialog.dispose();
     void unlistenSize.then((fn) => fn());
     void unlistenShortcut.then((fn) => fn());
+    void unlistenLibrary.then((fn) => fn());
   },
   { once: true },
 );

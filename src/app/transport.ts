@@ -1,9 +1,10 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppSnapshot,
   CustomTranslateKind,
+  LibraryEntryView,
   LibraryFilter,
   LibrarySnapshot,
   ShortcutAction,
@@ -12,6 +13,10 @@ import type {
 } from "../model/types";
 
 export const appWindow = getCurrentWindow();
+
+export function mediaUrl(kind: "thumb" | "original", id: string): string {
+  return convertFileSrc(`${kind}-${id}.png`, "sance-media");
+}
 
 export const api = {
   getState: () => invoke<AppSnapshot>("get_state"),
@@ -35,10 +40,20 @@ export const api = {
   }) => invoke<void>("sync_snap_button", { rect }),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
 
+  triggerCapture: () => invoke<void>("trigger_capture"),
   listLibrary: (filter: LibraryFilter, search: string) =>
     invoke<LibrarySnapshot>("list_library", { filter, search }),
   setRetention: (days: number | null, maxMb: number) =>
     invoke<AppSnapshot>("set_retention", { days, maxMb }),
+  pinEntry: (id: string) => invoke<LibrarySnapshot>("pin_entry", { id }),
+  copyEntryImage: (id: string) => invoke<void>("copy_entry_image", { id }),
+  saveEntryAs: (id: string) => invoke<boolean>("save_entry_as", { id }),
+  runEntryOcr: (id: string) => invoke<LibraryEntryView>("run_entry_ocr", { id }),
+  translateEntry: (id: string, excludeProvider?: string | null) =>
+    invoke<LibraryEntryView>("translate_entry", {
+      id,
+      excludeProvider: excludeProvider ?? null,
+    }),
   toggleSaved: (id: string) => invoke<LibrarySnapshot>("toggle_saved", { id }),
   deleteEntry: (id: string) => invoke<LibrarySnapshot>("delete_entry", { id }),
   clearUnpinnedUnsaved: () => invoke<number>("clear_unpinned_unsaved"),
@@ -48,12 +63,24 @@ export const api = {
     freeChainEnabled: boolean,
     customKind: CustomTranslateKind,
     customEndpoint: string,
+    libreEndpoint: string,
+    targetLang: string,
   ) =>
     invoke<AppSnapshot>("set_translate_config", {
       freeChainEnabled,
       customKind,
       customEndpoint,
+      libreEndpoint,
+      targetLang,
     }),
+  setTranslateApiKey: (apiKey: string) =>
+    invoke<AppSnapshot>("set_translate_api_key", { apiKey }),
+  requestScreenCapturePermission: () =>
+    invoke<AppSnapshot>("request_screen_capture_permission"),
+  requestAccessibilityPermission: () =>
+    invoke<AppSnapshot>("request_accessibility_permission"),
+  openSystemSettings: (pane: "screen_capture" | "accessibility") =>
+    invoke<void>("open_system_settings", { pane }),
 
   updateState: () => invoke<UpdateState>("update_state"),
   checkUpdate: (silent: boolean) => invoke<UpdateState>("check_update", { silent }),
@@ -86,5 +113,11 @@ export function onSnapState(
 export function onShortcutTrigger(cb: (action: ShortcutAction) => void): Promise<UnlistenFn> {
   return listen<{ action: ShortcutAction }>("sance-shortcut", ({ payload }) => {
     if (payload) cb(payload.action);
+  });
+}
+
+export function onLibraryChanged(cb: (revision: number) => void): Promise<UnlistenFn> {
+  return listen<number>("sance-library-changed", ({ payload }) => {
+    cb(typeof payload === "number" ? payload : 0);
   });
 }

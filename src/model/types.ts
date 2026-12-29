@@ -39,10 +39,17 @@ export interface RetentionSnapshot {
   max_mb: number;
 }
 
+export interface PermissionState {
+  screen_capture: boolean;
+  accessibility: boolean;
+}
+
 export interface TranslateConfig {
   free_chain_enabled: boolean;
   custom_kind: CustomTranslateKind;
   custom_endpoint: string;
+  libre_endpoint: string;
+  target_lang: string;
   has_custom_key: boolean;
 }
 
@@ -110,6 +117,7 @@ export interface AppSnapshot {
   control_snap: boolean;
   translate: TranslateConfig;
   update: UpdateState;
+  permissions?: PermissionState;
 }
 
 export interface TransformState {
@@ -132,11 +140,15 @@ export interface LibraryEntryView {
   ocr_text: string | null;
   translated_text: string | null;
   translate_provider: string | null;
+  translate_target_lang: string | null;
   transform: TransformState;
   last_x: number | null;
   last_y: number | null;
   last_scale: number | null;
   thumb_path: string | null;
+  payload: string | null;
+  qr_payloads: string[];
+  opacity: number;
   is_pinned: boolean;
   click_through: boolean;
 }
@@ -147,6 +159,7 @@ export interface LibrarySnapshot {
   total_count: number;
   pinned_count: number;
   saved_count: number;
+  click_through_count: number;
   retention_days: number | null;
   max_bytes: number;
 }

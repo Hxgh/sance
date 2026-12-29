@@ -60,7 +60,15 @@ export function createSettingsDialog(
     onRetentionChange: (days: number | null, maxMb: number) => void;
     onClearUnpinned: () => void;
     onControlSnapChange: (enabled: boolean) => void;
-    onSaveTranslate: (freeChain: boolean, kind: CustomTranslateKind, endpoint: string) => Promise<void>;
+    onOpenSystemSettings: (pane: "screen_capture" | "accessibility") => void;
+    onSaveTranslate: (
+      freeChain: boolean,
+      kind: CustomTranslateKind,
+      endpoint: string,
+      libreEndpoint: string,
+      targetLang: string,
+    ) => Promise<void>;
+    onSaveApiKey: (apiKey: string) => Promise<void>;
     onCheckUpdate: () => Promise<UpdateState | null>;
     onOpenUpdateModal: () => void;
     onOpenUrl: (url: string) => void;
@@ -352,6 +360,13 @@ export function createSettingsDialog(
   const controlSnapToggle = switchInput("UI element snapping");
   controlSnapToggle.onchange = () => handlers.onControlSnapChange(controlSnapToggle.checked);
 
+  const accStatusText = el("span", "sance-warn-text");
+  const accOpenBtn = el("button", "kit-btn ghost sance-btn-xs", "");
+  accOpenBtn.type = "button";
+  accOpenBtn.onclick = () => handlers.onOpenSystemSettings("accessibility");
+  const accStatusRow = el("div", "sance-row-status", accStatusText, accOpenBtn);
+  accStatusRow.hidden = true;
+
   const secLibraryTitle = el("h2", "");
   const retentionLabel = el("div", "");
   const retentionDesc = el("p", "");
@@ -372,13 +387,28 @@ export function createSettingsDialog(
       el("div", "kit-row", el("div", "", retentionLabel, retentionDesc), selectWrap(daysSelect)),
       el("div", "kit-row", el("div", "", budgetLabel, budgetDesc), selectWrap(budgetSelect)),
       el("div", "kit-row", el("div", "", clearLabel, clearDesc), clearBtn),
-      el("div", "kit-row", el("div", "", snapLabel, snapDesc), controlSnapToggle),
+      el("div", "kit-row sance-row-status-host", el("div", "", snapLabel, snapDesc), controlSnapToggle, accStatusRow),
     ),
   );
   secLibrary.id = "sec-library";
 
   // --- Section 5: Translation ---
   const freeChainToggle = switchInput("Free fallback chain");
+
+  const targetLangSelect = el("select");
+  const optLangAuto = el("option"); optLangAuto.value = "auto";
+  const optTargetZh = el("option"); optTargetZh.value = "zh-CN";
+  const optTargetEn = el("option"); optTargetEn.value = "en";
+  const optTargetJa = el("option"); optTargetJa.value = "ja";
+  const optTargetKo = el("option"); optTargetKo.value = "ko";
+  targetLangSelect.append(optLangAuto, optTargetZh, optTargetEn, optTargetJa, optTargetKo);
+
+  const libreInput = el("input", "sance-input mono");
+  libreInput.type = "url";
+  libreInput.setAttribute("autocomplete", "off");
+  const saveLibreBtn = el("button", "kit-btn", "");
+  saveLibreBtn.type = "button";
+
   const customKindSelect = el("select");
   const optCustomNone = el("option"); optCustomNone.value = "none";
   const optCustomOai = el("option"); optCustomOai.value = "open_ai_compatible";
@@ -388,37 +418,114 @@ export function createSettingsDialog(
   const endpointInput = el("input", "sance-input mono");
   endpointInput.type = "url";
   endpointInput.setAttribute("autocomplete", "off");
-  const endpointRow = el("div", "kit-row");
+  const endpointRow = el("div", "kit-row sance-row-wide");
   const endpointLabel = el("div", "");
   const endpointDesc = el("p", "");
   const saveTransBtn = el("button", "kit-btn", "");
   saveTransBtn.type = "button";
+
+  const apiKeyInput = el("input", "sance-input mono");
+  apiKeyInput.type = "password";
+  apiKeyInput.setAttribute("autocomplete", "new-password");
+  const apiKeyLabel = el("div", "");
+  const apiKeyStatus = el("p", "");
+  const saveKeyBtn = el("button", "kit-btn", "");
+  saveKeyBtn.type = "button";
+  const clearKeyBtn = el("button", "kit-btn ghost", "");
+  clearKeyBtn.type = "button";
+  clearKeyBtn.hidden = true;
+  const apiKeyRow = el(
+    "div",
+    "kit-row sance-row-wide",
+    el("div", "", apiKeyLabel, apiKeyStatus),
+    el("div", "sance-inline-field", apiKeyInput, saveKeyBtn, clearKeyBtn),
+  );
+
   const saveTranslate = () => {
     void handlers
       .onSaveTranslate(
         freeChainToggle.checked,
         customKindSelect.value as CustomTranslateKind,
         endpointInput.value.trim(),
+        libreInput.value.trim(),
+        targetLangSelect.value,
       )
       .then(
         () => showToast(t("saved")),
         (err) => {
           const raw = String(err);
-          showToast(raw.includes("invalid_endpoint") ? t("invalidEndpoint") : t("actionFailed", { msg: raw }));
+          showToast(
+            raw.includes("invalid_endpoint")
+              ? t("invalidEndpoint")
+              : t("actionFailed", { msg: raw }),
+          );
         },
       );
   };
+
   freeChainToggle.onchange = saveTranslate;
+  targetLangSelect.onchange = saveTranslate;
+  saveLibreBtn.onclick = saveTranslate;
+  libreInput.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveTranslate();
+    }
+  };
   customKindSelect.onchange = () => {
-    endpointRow.hidden = customKindSelect.value === "none";
+    const showCustom = customKindSelect.value !== "none";
+    endpointRow.hidden = !showCustom;
+    apiKeyRow.hidden = !showCustom;
     saveTranslate();
   };
   saveTransBtn.onclick = saveTranslate;
-  endpointRow.append(el("div", "", endpointLabel, endpointDesc), el("div", "kit-actions", endpointInput, saveTransBtn));
+  endpointInput.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveTranslate();
+    }
+  };
+
+  const commitApiKey = (value: string, clearing: boolean) => {
+    saveKeyBtn.disabled = true;
+    clearKeyBtn.disabled = true;
+    void handlers.onSaveApiKey(value).then(
+      () => {
+        apiKeyInput.value = "";
+        showToast(clearing ? t("keyCleared") : t("keySaved"));
+      },
+      (err) => showToast(t("actionFailed", { msg: String(err) })),
+    ).finally(() => {
+      saveKeyBtn.disabled = false;
+      clearKeyBtn.disabled = false;
+    });
+  };
+  saveKeyBtn.onclick = () => {
+    const val = apiKeyInput.value.trim();
+    if (!val) return;
+    commitApiKey(val, false);
+  };
+  apiKeyInput.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const val = apiKeyInput.value.trim();
+      if (val) commitApiKey(val, false);
+    }
+  };
+  clearKeyBtn.onclick = () => commitApiKey("", true);
+
+  endpointRow.append(
+    el("div", "", endpointLabel, endpointDesc),
+    el("div", "sance-inline-field", endpointInput, saveTransBtn),
+  );
 
   const secTransTitle = el("h2", "");
   const freeLabel = el("div", "");
   const freeDesc = el("p", "");
+  const targetLangLabel = el("div", "");
+  const targetLangDesc = el("p", "");
+  const libreLabel = el("div", "");
+  const libreDesc = el("p", "");
   const customLabel = el("div", "");
   const customDesc = el("p", "");
 
@@ -430,8 +537,16 @@ export function createSettingsDialog(
       "div",
       "kit-group",
       el("div", "kit-row", el("div", "", freeLabel, freeDesc), freeChainToggle),
+      el("div", "kit-row", el("div", "", targetLangLabel, targetLangDesc), selectWrap(targetLangSelect)),
+      el(
+        "div",
+        "kit-row sance-row-wide",
+        el("div", "", libreLabel, libreDesc),
+        el("div", "sance-inline-field", libreInput, saveLibreBtn),
+      ),
       el("div", "kit-row", el("div", "", customLabel, customDesc), selectWrap(customKindSelect)),
       endpointRow,
+      apiKeyRow,
     ),
   );
   secTranslate.id = "sec-translate";
@@ -488,7 +603,10 @@ export function createSettingsDialog(
   dialog.id = "panel";
   dialog.setAttribute("aria-labelledby", "panelTitle");
 
-  dialog.addEventListener("close", () => stopRecording(true));
+  dialog.addEventListener("close", () => {
+    stopRecording(true);
+    apiKeyInput.value = "";
+  });
   const stopSections = sections(dialog);
   const stopBackdrop = bindDialogBackdropClose(dialog, () => {
     stopRecording(true);
@@ -616,10 +734,23 @@ export function createSettingsDialog(
     clearBtn.textContent = t("clearUnpinnedBtn");
     snapLabel.textContent = t("controlSnap");
     snapDesc.textContent = t("controlSnapDesc");
+    accStatusText.textContent = t("accessibilityMissing");
+    accOpenBtn.textContent = t("accessibilityGrant");
 
     secTransTitle.textContent = t("translationSection");
     freeLabel.textContent = t("freeChain");
     freeDesc.textContent = t("freeChainDesc");
+    targetLangLabel.textContent = t("targetLang");
+    targetLangDesc.textContent = t("targetLangDesc");
+    optLangAuto.textContent = t("targetLangAuto");
+    optTargetZh.textContent = t("targetLangZh");
+    optTargetEn.textContent = t("targetLangEn");
+    optTargetJa.textContent = t("targetLangJa");
+    optTargetKo.textContent = t("targetLangKo");
+    libreLabel.textContent = t("libreEndpoint");
+    libreDesc.textContent = t("libreEndpointDesc");
+    libreInput.placeholder = t("libreEndpointPlaceholder");
+    saveLibreBtn.textContent = t("save");
     customLabel.textContent = t("customApi");
     customDesc.textContent = t("customApiDesc");
     optCustomNone.textContent = t("customNone");
@@ -629,6 +760,10 @@ export function createSettingsDialog(
     endpointDesc.textContent = t("customEndpointDesc");
     endpointInput.placeholder = t("customEndpointPlaceholder");
     saveTransBtn.textContent = t("save");
+    apiKeyLabel.textContent = t("customApiKey");
+    apiKeyInput.placeholder = t("customApiKeyPlaceholder");
+    saveKeyBtn.textContent = t("saveKey");
+    clearKeyBtn.textContent = t("clearKey");
 
     secUpdatesTitle.textContent = t("aboutUpdates");
     verLabel.textContent = t("currentVersion");
@@ -670,11 +805,28 @@ export function createSettingsDialog(
       daysSelect.value = backend.retention.days ? String(backend.retention.days) : "0";
       budgetSelect.value = String(backend.retention.max_mb);
       controlSnapToggle.checked = backend.control_snap;
+      const showAccWarn =
+        backend.platform === "macos" &&
+        backend.control_snap &&
+        Boolean(backend.permissions && !backend.permissions.accessibility);
+      accStatusRow.hidden = !showAccWarn;
 
       freeChainToggle.checked = backend.translate.free_chain_enabled;
+      targetLangSelect.value = backend.translate.target_lang || "auto";
+      if (document.activeElement !== libreInput) {
+        libreInput.value = backend.translate.libre_endpoint ?? "";
+      }
       customKindSelect.value = backend.translate.custom_kind;
-      endpointInput.value = backend.translate.custom_endpoint;
-      endpointRow.hidden = backend.translate.custom_kind === "none";
+      if (document.activeElement !== endpointInput) {
+        endpointInput.value = backend.translate.custom_endpoint ?? "";
+      }
+      const showCustom = backend.translate.custom_kind !== "none";
+      endpointRow.hidden = !showCustom;
+      apiKeyRow.hidden = !showCustom;
+      apiKeyStatus.textContent = backend.translate.has_custom_key
+        ? t("customApiKeySaved")
+        : t("customApiKeyUnset");
+      clearKeyBtn.hidden = !backend.translate.has_custom_key;
 
       renderShortcuts(backend);
       renderUpdateInline(backend.update, backend.current_version);
