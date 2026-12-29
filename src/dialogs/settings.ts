@@ -1,6 +1,7 @@
 import {
   bindDialogBackdropClose,
   isActionableUpdateState,
+  isMacPlatform,
   keyboardEventToShortcut,
   sections,
 } from "../kit/panel";
@@ -80,6 +81,8 @@ export function createSettingsDialog(
   let t = initialT;
   let lastBackend: AppSnapshot | null = null;
   let recordingAction: ShortcutAction | null = null;
+  let recordingPreview: string | null = null;
+  let recordingController: AbortController | null = null;
   let toastTimer: number | null = null;
   let delayedPermChecks: number[] = [];
   let permissionsRemoved = false;
@@ -225,11 +228,50 @@ export function createSettingsDialog(
   secWindow.id = "sec-window";
 
   // --- Section 3: Shortcuts ---
+  const formatModifierPreview = (e: Pick<KeyboardEvent, "ctrlKey" | "altKey" | "shiftKey" | "metaKey">) => {
+    const parts = isMacPlatform()
+      ? [e.ctrlKey && "⌃", e.altKey && "⌥", e.shiftKey && "⇧", e.metaKey && "⌘"]
+      : [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Win"];
+    const active = parts.filter(Boolean);
+    return active.length ? `${active.join(" ")} …` : null;
+  };
+
   const stopRecording = (resume: boolean) => {
     if (!recordingAction) return;
     recordingAction = null;
+    recordingPreview = null;
+    recordingController?.abort();
+    recordingController = null;
     if (resume) handlers.onShortcutRecording(false);
     if (lastBackend) renderShortcuts(lastBackend);
+  };
+
+  const startRecording = (action: ShortcutAction, keyBtn: HTMLButtonElement) => {
+    const wasRecording = recordingAction !== null;
+    recordingAction = action;
+    recordingPreview = null;
+    shortcutFeedback.delete(action);
+    if (!wasRecording) {
+      handlers.onShortcutRecording(true);
+      const ac = new AbortController();
+      recordingController = ac;
+      const { signal } = ac;
+      window.addEventListener("keydown", onKeyDown, { capture: true, signal });
+      window.addEventListener("keyup", onKeyUp, { capture: true, signal });
+      window.addEventListener("blur", () => stopRecording(true), { signal });
+      document.addEventListener(
+        "pointerdown",
+        (ev) => {
+          const target = ev.target as Node | null;
+          if (!target || !scRows.some((r) => r.keyBtn.contains(target))) {
+            stopRecording(true);
+          }
+        },
+        { capture: true, signal },
+      );
+    }
+    if (lastBackend) renderShortcuts(lastBackend);
+    keyBtn.focus();
   };
 
   const makeShortcutRow = (action: ShortcutAction) => {
@@ -241,11 +283,7 @@ export function createSettingsDialog(
       if (recordingAction === action) {
         stopRecording(true);
       } else {
-        const wasRecording = recordingAction !== null;
-        recordingAction = action;
-        if (!wasRecording) handlers.onShortcutRecording(true);
-        if (lastBackend) renderShortcuts(lastBackend);
-        keyBtn.focus();
+        startRecording(action, keyBtn);
       }
     };
 
@@ -322,23 +360,43 @@ export function createSettingsDialog(
 
   const onKeyDown = (e: KeyboardEvent) => {
     if (!recordingAction || !dialog.open) return;
-    const recorded = keyboardEventToShortcut(e);
-    if (recorded.preview) return;
     e.preventDefault();
     e.stopPropagation();
-    if (recorded.cancelled || !recorded.shortcut) {
+    const recorded = keyboardEventToShortcut(e);
+    if (recorded.cancelled) {
+      stopRecording(true);
+      return;
+    }
+    if (recorded.preview) {
+      recordingPreview = recorded.preview;
+      if (lastBackend) renderShortcuts(lastBackend);
+      return;
+    }
+    if (recorded.errorCode || !recorded.shortcut) {
+      const target = recordingAction;
+      shortcutFeedback.set(target, {
+        tone: "warn",
+        text: t(recorded.errorCode === "escape" ? "shortcutErrorEscape" : "shortcutErrorInvalid"),
+      });
       stopRecording(true);
       return;
     }
     const target = recordingAction;
-    recordingAction = null;
-    handlers.onShortcutRecording(false);
+    stopRecording(false);
     void handlers.onSetShortcut(target, recorded.shortcut).then(
       () => { shortcutFeedback.delete(target); },
       (err) => handleShortcutErr(target, err),
     );
   };
-  document.addEventListener("keydown", onKeyDown, true);
+
+  const onKeyUp = (e: KeyboardEvent) => {
+    if (!recordingAction || !dialog.open) return;
+    const nextPreview = formatModifierPreview(e);
+    if (nextPreview !== recordingPreview) {
+      recordingPreview = nextPreview;
+      if (lastBackend) renderShortcuts(lastBackend);
+    }
+  };
 
   // --- Section 4: Library & Retention ---
   const daysSelect = el("select");
@@ -782,7 +840,7 @@ export function createSettingsDialog(
       const st = map[row.action];
       if (recordingAction === row.action) {
         row.keyBtn.classList.add("is-recording");
-        row.keyBtn.textContent = t("shortcutRecording");
+        row.keyBtn.textContent = recordingPreview ?? t("shortcutRecording");
       } else {
         row.keyBtn.classList.remove("is-recording");
         renderKeycaps(row.keyBtn, st.active, t("shortcutDisabled"));
@@ -1034,7 +1092,6 @@ export function createSettingsDialog(
       applyStaticLabels();
     },
     dispose: () => {
-      document.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("focus", onPermWindowFocus);
       navPermissions.btn.removeEventListener("click", triggerPermRecheck);
       clearDelayedPermChecks();

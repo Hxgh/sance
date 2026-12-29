@@ -721,6 +721,18 @@ pub async fn shortcut_recording(
     Ok(())
 }
 
+fn resume_shortcut_slots(app: &AppHandle, ctx: &DesktopCtx, skip: Option<ShortcutAction>) {
+    for slot in [
+        ShortcutAction::Capture,
+        ShortcutAction::Pin,
+        ShortcutAction::Restore,
+    ] {
+        if skip != Some(slot) {
+            runtime_for(ctx, slot).end_recording(app);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn set_shortcut(
     app: AppHandle,
@@ -736,10 +748,13 @@ pub async fn set_shortcut(
             .iter()
             .any(|k| k.eq_ignore_ascii_case(&normalized))
         {
+            resume_shortcut_slots(&app, &ctx, None);
             return Err("conflict:self".to_owned());
         }
     }
-    let status = runtime_for(&ctx, action).apply(&app, trimmed)?;
+    let applied = runtime_for(&ctx, action).apply(&app, trimmed);
+    resume_shortcut_slots(&app, &ctx, Some(action));
+    let status = applied?;
     {
         let mut guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
         update_pref_key(&mut guard, action, status.active.clone());
@@ -754,6 +769,7 @@ pub async fn restore_default_shortcut(
     ctx: State<'_, DesktopCtx>,
     action: ShortcutAction,
 ) -> Result<AppSnapshot, String> {
+    resume_shortcut_slots(&app, &ctx, Some(action));
     let status = runtime_for(&ctx, action).restore_default(&app)?;
     {
         let mut guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());

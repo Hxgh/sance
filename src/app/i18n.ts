@@ -131,6 +131,8 @@ export const messages = {
     shortcutConflict: "该快捷键已被系统或其他应用占用。",
     shortcutConflictReason: "快捷键冲突：{reason}",
     shortcutFallbackNotice: "已自动回退至 {active}",
+    shortcutErrorEscape: "不能将 Esc 设为全局快捷键。",
+    shortcutErrorInvalid: "不支持该按键组合，请换一个快捷键。",
 
     retentionDays: "自动过期周期",
     retentionDaysDesc: "关闭贴图后开始计时，已保留和贴图中项目不受影响",
@@ -342,6 +344,8 @@ export const messages = {
     shortcutConflict: "Shortcut is occupied by the system or another app.",
     shortcutConflictReason: "Shortcut conflict: {reason}",
     shortcutFallbackNotice: "Fell back to {active}",
+    shortcutErrorEscape: "Escape cannot be used as a global shortcut.",
+    shortcutErrorInvalid: "Unsupported key combination. Try another shortcut.",
 
     retentionDays: "Auto expiration",
     retentionDaysDesc: "Starts after a pin closes; pinned and kept items are protected",
