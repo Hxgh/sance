@@ -1,0 +1,90 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod core;
+mod desktop;
+mod kit {
+    pub mod hotkey;
+    pub mod lifecycle;
+    pub mod macos;
+    #[allow(dead_code)]
+    pub mod shell;
+    pub mod shortcuts;
+    pub mod update;
+    pub mod update_verify;
+    pub mod updater;
+    pub mod window;
+    pub mod windows;
+}
+#[allow(dead_code)]
+mod platform;
+
+const SINGLE_INSTANCE_MAGIC: &str = "sance-desktop-focus";
+
+fn instance_port_file() -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return std::path::PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("io.hxgh.sance")
+            .join("instance.port");
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return std::path::PathBuf::from(local)
+            .join("io.hxgh.sance")
+            .join("instance.port");
+    }
+    std::env::temp_dir().join("io.hxgh.sance.port")
+}
+
+fn main() {
+    let port_file = instance_port_file();
+    let Some(instance) = kit::lifecycle::SingleInstance::acquire(&port_file, SINGLE_INSTANCE_MAGIC)
+    else {
+        return;
+    };
+
+    let autostart_launch = std::env::args().any(|a| a == "--autostart");
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .setup(move |app| {
+            desktop::setup(app.handle(), Some(instance.clone()), autostart_launch)?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            desktop::get_state,
+            desktop::set_tray,
+            desktop::set_auto_fallback,
+            desktop::set_login,
+            desktop::set_language,
+            desktop::set_header,
+            desktop::shortcut_recording,
+            desktop::set_shortcut,
+            desktop::restore_default_shortcut,
+            desktop::reset_window,
+            desktop::sync_snap_button,
+            desktop::open_url,
+            desktop::list_library,
+            desktop::set_retention,
+            desktop::toggle_saved,
+            desktop::delete_entry,
+            desktop::clear_unpinned_unsaved,
+            desktop::restore_all_interactive,
+            desktop::set_control_snap,
+            desktop::set_translate_config,
+            desktop::update_state,
+            desktop::check_update,
+            desktop::download_update,
+            desktop::pause_update,
+            desktop::cancel_update,
+            desktop::install_update,
+        ])
+        .build(tauri::generate_context!())
+        .expect("failed to build Sance desktop application");
+
+    app.run(|app_handle, event| {
+        desktop::handle_run_event(app_handle, &event);
+    });
+}

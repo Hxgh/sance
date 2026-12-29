@@ -1,0 +1,176 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: Privacy, Kit & Config
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Check source privacy
+        run: |
+          set -euo pipefail
+          node scripts/check-public.mjs
+          archive="$(mktemp -d)"
+          trap 'rm -rf "${archive:?}"' EXIT
+          git archive HEAD | tar -x -C "$archive"
+          node scripts/check-public.mjs --tree "$archive"
+
+      - name: Check shell syntax
+        run: for script in scripts/*.sh; do bash -n "$script"; done
+
+      - name: Check out pinned tauri-kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: Hxgh/tauri-kit
+          ref: e96768cf42a546c00f48cdc80547987eb0e97d87
+          path: _tauri-kit
+          persist-credentials: false
+
+      - name: Verify synced kit, Windows icon, and release config
+        run: |
+          set -euo pipefail
+          kit="_tauri-kit/.agents/skills/tauri-kit"
+          node "$kit/scripts/sync.mjs" check "$PWD/src-tauri/src/kit" --tracked --require-current
+          node "$kit/scripts/sync.mjs" check "$PWD/src/kit" --tracked --require-current
+          node "$kit/scripts/check-icon.mjs" src-tauri/icons/icon.ico
+          node --input-type=module - <<'JS'
+          import { readFileSync } from "node:fs";
+          import { validateConfig } from "./_tauri-kit/.agents/skills/tauri-kit/assets/release-pack.mjs";
+          import { readVersionFromSource } from "./_tauri-kit/.agents/skills/tauri-kit/assets/release-meta.mjs";
+          import { parseMinisignPubkey } from "./_tauri-kit/.agents/skills/tauri-kit/assets/release-verify.mjs";
+          const config = JSON.parse(readFileSync("release.config.json", "utf8"));
+          const versions = config.versionFiles.map(spec => readVersionFromSource(".", spec));
+          if (versions.length !== 4 || new Set(versions).size !== 1) throw Error("Inconsistent release versions");
+          if (config.minisign !== "required") throw Error("Desktop signatures must be required");
+          validateConfig(config, versions[0]);
+          parseMinisignPubkey(readFileSync(config.pubkeyPath, "utf8"));
+          JS
+
+  macos:
+    name: macOS 15+ (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Install pnpm
+        run: npm install --global pnpm@11.24.0
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Test frontend boundaries
+        run: pnpm test
+
+      - name: Typecheck & build frontend
+        run: pnpm build
+
+      - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
+        with:
+          toolchain: 1.90.0
+          components: rustfmt,clippy
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Format Rust
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+      - name: Lint Rust
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test Rust
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Build macOS app (Apple Silicon)
+        run: bash scripts/build-macos.sh --unsigned --skip-install
+
+  windows:
+    name: Windows 10/11 (x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Install pnpm
+        shell: bash
+        run: npm install --global pnpm@11.24.0
+
+      - name: Install frontend dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Test frontend boundaries
+        shell: bash
+        run: pnpm test
+
+      - name: Typecheck & build frontend
+        shell: bash
+        run: pnpm build
+
+      - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
+        with:
+          toolchain: 1.90.0
+          components: rustfmt,clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Format Rust
+        shell: bash
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+      - name: Lint Rust
+        shell: bash
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test Rust
+        shell: bash
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Windows installers
+        shell: bash
+        run: pnpm tauri build --ci --bundles nsis,msi

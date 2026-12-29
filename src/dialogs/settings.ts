@@ -1,0 +1,695 @@
+import {
+  bindDialogBackdropClose,
+  isActionableUpdateState,
+  keyboardEventToShortcut,
+  sections,
+} from "../kit/panel";
+import type { HeaderStyle, ThemeMode } from "../kit/settings";
+import type { Translator } from "../app/i18n";
+import type {
+  AppSnapshot,
+  CustomTranslateKind,
+  ShortcutAction,
+  ShortcutStatus,
+  UpdateState,
+} from "../model/types";
+import { el, renderKeycaps, svgIcon } from "../ui/dom";
+import { RELEASES_URL } from "./update";
+
+export interface SettingsPrefsView {
+  theme: ThemeMode;
+  language: string;
+  header: HeaderStyle;
+}
+
+export interface SettingsDialogView {
+  dialog: HTMLDialogElement;
+  open: (sectionId?: string) => void;
+  close: () => void;
+  render: (backend: AppSnapshot | null, prefs: SettingsPrefsView) => void;
+  showToast: (text: string) => void;
+  setTranslator: (t: Translator) => void;
+  dispose: () => void;
+}
+
+function selectWrap(selectEl: HTMLSelectElement) {
+  return el("div", "kit-select", selectEl, svgIcon(["m6 9 6 6 6-6"]));
+}
+
+function switchInput(label: string) {
+  const input = el("input");
+  input.type = "checkbox";
+  input.setAttribute("role", "switch");
+  input.setAttribute("aria-label", label);
+  return input;
+}
+
+export function createSettingsDialog(
+  initialT: Translator,
+  handlers: {
+    onThemeChange: (mode: ThemeMode) => void;
+    onLanguageChange: (lang: string) => void;
+    onHeaderChange: (style: HeaderStyle) => void;
+    onResetWindow: () => void;
+    onTrayChange: (enabled: boolean) => void;
+    onLoginChange: (enabled: boolean) => void;
+    onAutoFallbackChange: (enabled: boolean) => void;
+    onShortcutRecording: (active: boolean) => void;
+    onSetShortcut: (action: ShortcutAction, value: string) => Promise<void>;
+    onRestoreShortcut: (action: ShortcutAction) => Promise<void>;
+    onRetentionChange: (days: number | null, maxMb: number) => void;
+    onClearUnpinned: () => void;
+    onControlSnapChange: (enabled: boolean) => void;
+    onSaveTranslate: (freeChain: boolean, kind: CustomTranslateKind, endpoint: string) => Promise<void>;
+    onCheckUpdate: () => Promise<UpdateState | null>;
+    onOpenUpdateModal: () => void;
+    onOpenUrl: (url: string) => void;
+  },
+): SettingsDialogView {
+  let t = initialT;
+  let lastBackend: AppSnapshot | null = null;
+  let recordingAction: ShortcutAction | null = null;
+  let toastTimer: number | null = null;
+  const shortcutFeedback = new Map<ShortcutAction, { tone: string; text: string }>();
+
+  const titleEl = el("strong", "", t("settings"));
+  titleEl.id = "panelTitle";
+  const doneBtn = el("button", "", t("done"));
+  doneBtn.type = "button";
+  doneBtn.onclick = () => dialog.close();
+
+  const header = el("header", "", titleEl, doneBtn);
+  const toastEl = el("div", "kit-toast");
+  toastEl.hidden = true;
+
+  const showToast = (text: string) => {
+    toastEl.textContent = text;
+    toastEl.hidden = false;
+    if (toastTimer !== null) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      toastEl.hidden = true;
+    }, 2400);
+  };
+
+  // Nav buttons
+  const makeNavBtn = (sectionId: string, iconPaths: string[], extra?: SVGElement) => {
+    const icon = svgIcon(iconPaths);
+    if (extra) icon.append(extra);
+    const label = el("span", "");
+    const btn = el("button", "", icon, label);
+    btn.type = "button";
+    btn.dataset.section = sectionId;
+    return { btn, label };
+  };
+
+  const navGeneral = makeNavBtn("sec-general", [
+    "M10 5H3", "M12 19H3", "M14 3v4", "M16 17v4", "M21 12h-9", "M21 19h-5", "M21 5h-7", "M8 10v4", "M8 12H3",
+  ]);
+  const navWindow = makeNavBtn("sec-window", ["M2 6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z", "M14 4v4", "M18 4v4", "M2 8h20"]);
+  const navShortcuts = makeNavBtn("sec-shortcuts", ["M2 6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z", "M7 16h10", "M7 10h2", "M11 10h2", "M15 10h2"]);
+  const navLibrary = makeNavBtn("sec-library", ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "m3 16 5-5 4 4 3-3 6 6"]);
+  const navTranslate = makeNavBtn("sec-translate", ["m5 8 6 6", "m4 14 6-6 2-3", "M2 5h12", "M7 2h1", "m22 22-5-10-5 10", "M14 18h6"]);
+  const infoCircle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+  infoCircle.setAttribute("cx", "12");
+  infoCircle.setAttribute("cy", "12");
+  infoCircle.setAttribute("r", "10");
+  const navUpdates = makeNavBtn("sec-updates", ["M12 16v-4", "M12 8h.01"], infoCircle);
+
+  const nav = el(
+    "nav",
+    "",
+    navGeneral.btn,
+    navWindow.btn,
+    navShortcuts.btn,
+    navLibrary.btn,
+    navTranslate.btn,
+    navUpdates.btn,
+  );
+  nav.setAttribute("aria-label", "Settings sections");
+
+  // --- Section 1: General ---
+  const themeSelect = el("select");
+  const optThemeSys = el("option"); optThemeSys.value = "system";
+  const optThemeLight = el("option"); optThemeLight.value = "light";
+  const optThemeDark = el("option"); optThemeDark.value = "dark";
+  themeSelect.append(optThemeSys, optThemeLight, optThemeDark);
+  themeSelect.onchange = () => handlers.onThemeChange(themeSelect.value as ThemeMode);
+
+  const langSelect = el("select");
+  const optLangSys = el("option"); optLangSys.value = "system";
+  const optLangZh = el("option", "", "简体中文"); optLangZh.value = "zh-CN";
+  const optLangEn = el("option", "", "English"); optLangEn.value = "en";
+  langSelect.append(optLangSys, optLangZh, optLangEn);
+  langSelect.onchange = () => handlers.onLanguageChange(langSelect.value);
+
+  const secGeneralTitle = el("h2", "");
+  const themeLabel = el("div", "");
+  const themeDesc = el("p", "");
+  const langLabel = el("div", "");
+  const langDesc = el("p", "");
+  const secGeneral = el(
+    "section",
+    "",
+    secGeneralTitle,
+    el(
+      "div",
+      "kit-group",
+      el("div", "kit-row", el("div", "", themeLabel, themeDesc), selectWrap(themeSelect)),
+      el("div", "kit-row", el("div", "", langLabel, langDesc), selectWrap(langSelect)),
+    ),
+  );
+  secGeneral.id = "sec-general";
+
+  // --- Section 2: Window & Launch ---
+  const headerSelect = el("select");
+  const optHeaderStd = el("option"); optHeaderStd.value = "standard";
+  const optHeaderCmp = el("option"); optHeaderCmp.value = "compact";
+  headerSelect.append(optHeaderStd, optHeaderCmp);
+  headerSelect.onchange = () => handlers.onHeaderChange(headerSelect.value as HeaderStyle);
+
+  const sizeVal = el("p", "mono kit-value", "960 × 680");
+  const resetWinBtn = el("button", "kit-btn", "");
+  resetWinBtn.type = "button";
+  resetWinBtn.onclick = handlers.onResetWindow;
+
+  const traySelect = el("select");
+  const optTray = el("option"); optTray.value = "tray";
+  const optQuit = el("option"); optQuit.value = "quit";
+  traySelect.append(optTray, optQuit);
+  traySelect.onchange = () => handlers.onTrayChange(traySelect.value === "tray");
+
+  const loginToggle = switchInput("Launch at login");
+  loginToggle.onchange = () => handlers.onLoginChange(loginToggle.checked);
+
+  const secWindowTitle = el("h2", "");
+  const headerLabel = el("div", "");
+  const headerDesc = el("p", "");
+  const sizeLabel = el("div", "");
+  const closeLabel = el("div", "");
+  const closeDesc = el("p", "");
+  const loginLabel = el("div", "");
+  const loginDesc = el("p", "");
+
+  const secWindow = el(
+    "section",
+    "",
+    secWindowTitle,
+    el(
+      "div",
+      "kit-group",
+      el("div", "kit-row", el("div", "", headerLabel, headerDesc), selectWrap(headerSelect)),
+      el("div", "kit-row", el("div", "", sizeLabel, sizeVal), resetWinBtn),
+      el("div", "kit-row", el("div", "", closeLabel, closeDesc), selectWrap(traySelect)),
+      el("div", "kit-row", el("div", "", loginLabel, loginDesc), loginToggle),
+    ),
+  );
+  secWindow.id = "sec-window";
+
+  // --- Section 3: Shortcuts ---
+  const stopRecording = (resume: boolean) => {
+    if (!recordingAction) return;
+    recordingAction = null;
+    if (resume) handlers.onShortcutRecording(false);
+    if (lastBackend) renderShortcuts(lastBackend);
+  };
+
+  const makeShortcutRow = (action: ShortcutAction) => {
+    const label = el("div", "");
+    const desc = el("p", "");
+    const keyBtn = el("button", "kit-recorder");
+    keyBtn.type = "button";
+    keyBtn.onclick = () => {
+      if (recordingAction === action) {
+        stopRecording(true);
+      } else {
+        const wasRecording = recordingAction !== null;
+        recordingAction = action;
+        if (!wasRecording) handlers.onShortcutRecording(true);
+        if (lastBackend) renderShortcuts(lastBackend);
+        keyBtn.focus();
+      }
+    };
+
+    const optEmpty = el("option"); optEmpty.value = ""; optEmpty.hidden = true;
+    const optRestore = el("option"); optRestore.value = "restore";
+    const optClear = el("option"); optClear.value = "clear";
+    const menuSelect = el("select", "", optEmpty, optRestore, optClear);
+    menuSelect.setAttribute("aria-label", action);
+    menuSelect.onchange = () => {
+      const cmd = menuSelect.value;
+      menuSelect.value = "";
+      stopRecording(!cmd);
+      if (cmd === "restore") {
+        void handlers.onRestoreShortcut(action).then(
+          () => { shortcutFeedback.delete(action); },
+          (err) => handleShortcutErr(action, err),
+        );
+      } else if (cmd === "clear") {
+        void handlers.onSetShortcut(action, "").then(
+          () => { shortcutFeedback.delete(action); },
+          (err) => handleShortcutErr(action, err),
+        );
+      }
+    };
+
+    const more = el("div", "kit-more", el("span", "", "⋯"), menuSelect);
+    const status = el("p", "kit-status");
+    status.hidden = true;
+    const row = el(
+      "div",
+      "kit-row kit-binding",
+      el("div", "", label, desc),
+      el("div", "kit-actions", keyBtn, more),
+      status,
+    );
+    return { action, label, desc, keyBtn, optRestore, optClear, status, row };
+  };
+
+  const handleShortcutErr = (action: ShortcutAction, err: unknown) => {
+    const raw = String(err);
+    let text = raw;
+    if (raw.includes("conflict:self")) text = t("shortcutSelfConflict");
+    else if (raw.startsWith("conflict:")) text = t("shortcutConflictReason", { reason: raw.slice(9) });
+    else if (raw.includes("conflict")) text = t("shortcutConflict");
+    shortcutFeedback.set(action, { tone: "warn", text });
+    if (lastBackend) renderShortcuts(lastBackend);
+  };
+
+  const scCapture = makeShortcutRow("capture");
+  const scPin = makeShortcutRow("pin");
+  const scRestore = makeShortcutRow("restore");
+  const scRows = [scCapture, scPin, scRestore];
+
+  const autoFallbackToggle = switchInput("Auto fallback");
+  autoFallbackToggle.onchange = () => handlers.onAutoFallbackChange(autoFallbackToggle.checked);
+  const autoFallbackLabel = el("div", "");
+  const autoFallbackDesc = el("p", "");
+
+  const secShortcutsTitle = el("h2", "");
+  const secShortcuts = el(
+    "section",
+    "",
+    secShortcutsTitle,
+    el(
+      "div",
+      "kit-group",
+      scCapture.row,
+      scPin.row,
+      scRestore.row,
+      el("div", "kit-row", el("div", "", autoFallbackLabel, autoFallbackDesc), autoFallbackToggle),
+    ),
+  );
+  secShortcuts.id = "sec-shortcuts";
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (!recordingAction || !dialog.open) return;
+    const recorded = keyboardEventToShortcut(e);
+    if (recorded.preview) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (recorded.cancelled || !recorded.shortcut) {
+      stopRecording(true);
+      return;
+    }
+    const target = recordingAction;
+    recordingAction = null;
+    handlers.onShortcutRecording(false);
+    void handlers.onSetShortcut(target, recorded.shortcut).then(
+      () => { shortcutFeedback.delete(target); },
+      (err) => handleShortcutErr(target, err),
+    );
+  };
+  document.addEventListener("keydown", onKeyDown, true);
+
+  // --- Section 4: Library & Retention ---
+  const daysSelect = el("select");
+  const optDays1 = el("option"); optDays1.value = "1";
+  const optDays7 = el("option"); optDays7.value = "7";
+  const optDays30 = el("option"); optDays30.value = "30";
+  const optDaysNever = el("option"); optDaysNever.value = "0";
+  daysSelect.append(optDays1, optDays7, optDays30, optDaysNever);
+  daysSelect.onchange = () => {
+    const val = Number(daysSelect.value);
+    const maxMb = Number(budgetSelect.value) || 500;
+    handlers.onRetentionChange(val > 0 ? val : null, maxMb);
+  };
+
+  const budgetSelect = el("select");
+  for (const mb of [200, 500, 1024, 2048]) {
+    const opt = el("option", "", mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`);
+    opt.value = String(mb);
+    budgetSelect.append(opt);
+  }
+  budgetSelect.onchange = () => {
+    const days = Number(daysSelect.value);
+    handlers.onRetentionChange(days > 0 ? days : null, Number(budgetSelect.value) || 500);
+  };
+
+  const clearBtn = el("button", "kit-btn", "");
+  clearBtn.type = "button";
+  clearBtn.onclick = handlers.onClearUnpinned;
+
+  const controlSnapToggle = switchInput("UI element snapping");
+  controlSnapToggle.onchange = () => handlers.onControlSnapChange(controlSnapToggle.checked);
+
+  const secLibraryTitle = el("h2", "");
+  const retentionLabel = el("div", "");
+  const retentionDesc = el("p", "");
+  const budgetLabel = el("div", "");
+  const budgetDesc = el("p", "");
+  const clearLabel = el("div", "");
+  const clearDesc = el("p", "");
+  const snapLabel = el("div", "");
+  const snapDesc = el("p", "");
+
+  const secLibrary = el(
+    "section",
+    "",
+    secLibraryTitle,
+    el(
+      "div",
+      "kit-group",
+      el("div", "kit-row", el("div", "", retentionLabel, retentionDesc), selectWrap(daysSelect)),
+      el("div", "kit-row", el("div", "", budgetLabel, budgetDesc), selectWrap(budgetSelect)),
+      el("div", "kit-row", el("div", "", clearLabel, clearDesc), clearBtn),
+      el("div", "kit-row", el("div", "", snapLabel, snapDesc), controlSnapToggle),
+    ),
+  );
+  secLibrary.id = "sec-library";
+
+  // --- Section 5: Translation ---
+  const freeChainToggle = switchInput("Free fallback chain");
+  const customKindSelect = el("select");
+  const optCustomNone = el("option"); optCustomNone.value = "none";
+  const optCustomOai = el("option"); optCustomOai.value = "open_ai_compatible";
+  const optCustomDeepl = el("option"); optCustomDeepl.value = "deepl";
+  customKindSelect.append(optCustomNone, optCustomOai, optCustomDeepl);
+
+  const endpointInput = el("input", "sance-input mono");
+  endpointInput.type = "url";
+  endpointInput.setAttribute("autocomplete", "off");
+  const endpointRow = el("div", "kit-row");
+  const endpointLabel = el("div", "");
+  const endpointDesc = el("p", "");
+  const saveTransBtn = el("button", "kit-btn", "");
+  saveTransBtn.type = "button";
+  const saveTranslate = () => {
+    void handlers
+      .onSaveTranslate(
+        freeChainToggle.checked,
+        customKindSelect.value as CustomTranslateKind,
+        endpointInput.value.trim(),
+      )
+      .then(
+        () => showToast(t("saved")),
+        (err) => {
+          const raw = String(err);
+          showToast(raw.includes("invalid_endpoint") ? t("invalidEndpoint") : t("actionFailed", { msg: raw }));
+        },
+      );
+  };
+  freeChainToggle.onchange = saveTranslate;
+  customKindSelect.onchange = () => {
+    endpointRow.hidden = customKindSelect.value === "none";
+    saveTranslate();
+  };
+  saveTransBtn.onclick = saveTranslate;
+  endpointRow.append(el("div", "", endpointLabel, endpointDesc), el("div", "kit-actions", endpointInput, saveTransBtn));
+
+  const secTransTitle = el("h2", "");
+  const freeLabel = el("div", "");
+  const freeDesc = el("p", "");
+  const customLabel = el("div", "");
+  const customDesc = el("p", "");
+
+  const secTranslate = el(
+    "section",
+    "",
+    secTransTitle,
+    el(
+      "div",
+      "kit-group",
+      el("div", "kit-row", el("div", "", freeLabel, freeDesc), freeChainToggle),
+      el("div", "kit-row", el("div", "", customLabel, customDesc), selectWrap(customKindSelect)),
+      endpointRow,
+    ),
+  );
+  secTranslate.id = "sec-translate";
+
+  // --- Section 6: About & Updates ---
+  const secUpdatesTitle = el("h2", "");
+  const verLabel = el("div", "");
+  const updateSub = el("p", "kit-value");
+  const checkBtn = el("button", "kit-btn", "");
+  checkBtn.type = "button";
+  checkBtn.onclick = () => {
+    if (lastBackend && isActionableUpdateState(lastBackend.update)) {
+      dialog.close();
+      handlers.onOpenUpdateModal();
+      return;
+    }
+    checkBtn.disabled = true;
+    checkBtn.textContent = t("checking");
+    void handlers.onCheckUpdate().then((next) => {
+      if (next && isActionableUpdateState(next)) {
+        dialog.close();
+        handlers.onOpenUpdateModal();
+      } else if (lastBackend) {
+        renderUpdateInline(lastBackend.update, lastBackend.current_version);
+      }
+    });
+  };
+  const releasesLabel = el("div", "");
+  const openRelBtn = el("button", "kit-btn", "");
+  openRelBtn.type = "button";
+  openRelBtn.onclick = () => handlers.onOpenUrl(RELEASES_URL);
+
+  const secUpdates = el(
+    "section",
+    "",
+    secUpdatesTitle,
+    el(
+      "div",
+      "kit-group",
+      el("div", "kit-row", el("div", "", verLabel, updateSub), checkBtn),
+      el(
+        "div",
+        "kit-row",
+        el("div", "", releasesLabel, el("p", "mono", "github.com/Hxgh/sance/releases")),
+        openRelBtn,
+      ),
+    ),
+  );
+  secUpdates.id = "sec-updates";
+
+  const scroll = el("div", "kit-scroll", secGeneral, secWindow, secShortcuts, secLibrary, secTranslate, secUpdates);
+  const content = el("div", "kit-content", nav, scroll);
+  const dialog = el("dialog", "kit-dialog kit-panel", header, content, toastEl);
+  dialog.id = "panel";
+  dialog.setAttribute("aria-labelledby", "panelTitle");
+
+  dialog.addEventListener("close", () => stopRecording(true));
+  const stopSections = sections(dialog);
+  const stopBackdrop = bindDialogBackdropClose(dialog, () => {
+    stopRecording(true);
+    return true;
+  });
+
+  const renderShortcuts = (backend: AppSnapshot) => {
+    const map: Record<ShortcutAction, ShortcutStatus> = backend.shortcuts;
+    for (const row of scRows) {
+      const st = map[row.action];
+      if (recordingAction === row.action) {
+        row.keyBtn.classList.add("is-recording");
+        row.keyBtn.textContent = t("shortcutRecording");
+      } else {
+        row.keyBtn.classList.remove("is-recording");
+        renderKeycaps(row.keyBtn, st.active, t("shortcutDisabled"));
+      }
+      const fb = shortcutFeedback.get(row.action);
+      if (fb) {
+        row.status.hidden = false;
+        row.status.dataset.tone = fb.tone;
+        row.status.textContent = fb.text;
+      } else if (st.conflict && !st.active) {
+        row.status.hidden = false;
+        row.status.dataset.tone = "warn";
+        row.status.textContent = st.conflict_reason && st.conflict_reason !== "occupied"
+          ? t("shortcutConflictReason", { reason: st.conflict_reason })
+          : t("shortcutConflict");
+      } else if (st.requested && st.active && st.requested !== st.active) {
+        row.status.hidden = false;
+        row.status.dataset.tone = "warn";
+        row.status.textContent = t("shortcutFallbackNotice", { active: st.active });
+      } else {
+        row.status.hidden = true;
+      }
+    }
+  };
+
+  const renderUpdateInline = (u: UpdateState, version: string) => {
+    const prefix = version ? `v${version}` : "";
+    let detail = t("check");
+    if (u.status === "checking") detail = t("checking");
+    else if (u.status === "up_to_date") detail = t("upToDate");
+    else if (u.status === "available") detail = `${t("availableHead")} v${u.version}`;
+    else if (u.status === "downloading") detail = t("downloadingHead");
+    else if (u.status === "paused") detail = t("pausedHead");
+    else if (u.status === "ready") detail = t("readyHead");
+    else if (u.status === "installing") detail = t("installingHead");
+    else if (u.status === "restart_required") detail = t("restartHead");
+    else if (u.status === "error") detail = u.message;
+
+    updateSub.textContent = prefix && u.status !== "idle" ? `${prefix} · ${detail}` : prefix || detail;
+    if (u.status === "error") updateSub.dataset.tone = "error";
+    else delete updateSub.dataset.tone;
+
+    const busy = u.status === "checking" || u.status === "installing";
+    checkBtn.disabled = busy;
+    checkBtn.textContent =
+      u.status === "checking"
+        ? t("checking")
+        : isActionableUpdateState(u)
+          ? t("viewUpdate")
+          : u.status === "error"
+            ? t("retry")
+            : t("check");
+  };
+
+  const applyStaticLabels = () => {
+    titleEl.textContent = t("settings");
+    doneBtn.textContent = t("done");
+    navGeneral.label.textContent = t("general");
+    navWindow.label.textContent = t("window");
+    navShortcuts.label.textContent = t("shortcuts");
+    navLibrary.label.textContent = t("librarySection");
+    navTranslate.label.textContent = t("translationSection");
+    navUpdates.label.textContent = t("aboutUpdates");
+
+    secGeneralTitle.textContent = t("general");
+    themeLabel.textContent = t("theme");
+    themeDesc.textContent = t("themeDesc");
+    optThemeSys.textContent = t("system");
+    optThemeLight.textContent = t("light");
+    optThemeDark.textContent = t("dark");
+    langLabel.textContent = t("language");
+    langDesc.textContent = t("languageDesc");
+    optLangSys.textContent = t("system");
+
+    secWindowTitle.textContent = t("window");
+    headerLabel.textContent = t("headerStyle");
+    headerDesc.textContent = t("headerStyleDesc");
+    optHeaderStd.textContent = t("headerStandard");
+    optHeaderCmp.textContent = t("headerCompact");
+    sizeLabel.textContent = t("windowSize");
+    resetWinBtn.textContent = t("reset");
+    closeLabel.textContent = t("closeBehavior");
+    optTray.textContent = t("closeTray");
+    optQuit.textContent = t("closeQuit");
+    loginLabel.textContent = t("autostart");
+
+    secShortcutsTitle.textContent = t("shortcuts");
+    scCapture.label.textContent = t("shortcutCapture");
+    scCapture.desc.textContent = t("shortcutCaptureDesc");
+    scPin.label.textContent = t("shortcutPin");
+    scPin.desc.textContent = t("shortcutPinDesc");
+    scRestore.label.textContent = t("shortcutRestore");
+    scRestore.desc.textContent = t("shortcutRestoreDesc");
+    for (const r of scRows) {
+      r.optRestore.textContent = t("restoreDefault");
+      r.optClear.textContent = t("disableShortcut");
+    }
+    autoFallbackLabel.textContent = t("autoFallback");
+    autoFallbackDesc.textContent = t("autoFallbackDesc");
+
+    secLibraryTitle.textContent = t("librarySection");
+    retentionLabel.textContent = t("retentionDays");
+    retentionDesc.textContent = t("retentionDaysDesc");
+    optDays1.textContent = t("days1");
+    optDays7.textContent = t("days7");
+    optDays30.textContent = t("days30");
+    optDaysNever.textContent = t("daysNever");
+    budgetLabel.textContent = t("maxBudget");
+    budgetDesc.textContent = t("maxBudgetDesc");
+    clearLabel.textContent = t("clearUnpinned");
+    clearDesc.textContent = t("clearUnpinnedDesc");
+    clearBtn.textContent = t("clearUnpinnedBtn");
+    snapLabel.textContent = t("controlSnap");
+    snapDesc.textContent = t("controlSnapDesc");
+
+    secTransTitle.textContent = t("translationSection");
+    freeLabel.textContent = t("freeChain");
+    freeDesc.textContent = t("freeChainDesc");
+    customLabel.textContent = t("customApi");
+    customDesc.textContent = t("customApiDesc");
+    optCustomNone.textContent = t("customNone");
+    optCustomOai.textContent = t("customOpenAi");
+    optCustomDeepl.textContent = t("customDeepl");
+    endpointLabel.textContent = t("customEndpoint");
+    endpointDesc.textContent = t("customEndpointDesc");
+    endpointInput.placeholder = t("customEndpointPlaceholder");
+    saveTransBtn.textContent = t("save");
+
+    secUpdatesTitle.textContent = t("aboutUpdates");
+    verLabel.textContent = t("currentVersion");
+    releasesLabel.textContent = t("releasesPage");
+    openRelBtn.textContent = t("openGithub");
+  };
+
+  applyStaticLabels();
+
+  return {
+    dialog,
+    open: (sectionId) => {
+      if (!dialog.open) dialog.showModal();
+      if (sectionId) {
+        const target = dialog.querySelector(`#${sectionId}`);
+        target?.scrollIntoView({ block: "start" });
+      }
+    },
+    close: () => {
+      stopRecording(true);
+      if (dialog.open) dialog.close();
+    },
+    render: (backend, prefs) => {
+      lastBackend = backend;
+      themeSelect.value = prefs.theme;
+      langSelect.value = prefs.language;
+      headerSelect.value = prefs.header;
+      if (!backend) return;
+
+      sizeVal.textContent = `${backend.window_size.width} × ${backend.window_size.height}`;
+      resetWinBtn.disabled = backend.window_size.is_default;
+      traySelect.value = backend.tray ? "tray" : "quit";
+      closeDesc.textContent = backend.tray ? t("closeTrayDesc") : t("closeQuitDesc");
+      loginToggle.checked = backend.login;
+      loginToggle.disabled = !backend.autostart_supported;
+      loginDesc.textContent = backend.autostart_supported ? t("autostartDesc") : t("autostartBlocked");
+      autoFallbackToggle.checked = backend.auto;
+
+      daysSelect.value = backend.retention.days ? String(backend.retention.days) : "0";
+      budgetSelect.value = String(backend.retention.max_mb);
+      controlSnapToggle.checked = backend.control_snap;
+
+      freeChainToggle.checked = backend.translate.free_chain_enabled;
+      customKindSelect.value = backend.translate.custom_kind;
+      endpointInput.value = backend.translate.custom_endpoint;
+      endpointRow.hidden = backend.translate.custom_kind === "none";
+
+      renderShortcuts(backend);
+      renderUpdateInline(backend.update, backend.current_version);
+    },
+    showToast,
+    setTranslator: (nextT) => {
+      t = nextT;
+      applyStaticLabels();
+    },
+    dispose: () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      stopRecording(true);
+      stopSections();
+      stopBackdrop();
+      if (toastTimer !== null) window.clearTimeout(toastTimer);
+    },
+  };
+}

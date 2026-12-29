@@ -1,0 +1,35 @@
+{
+  "name": "sance",
+  "version": "0.1.0",
+  "description": "相存（Sance）— 面向 macOS 与 Windows 的轻量截图、置顶贴图与自动过期图库工具（Rust + Tauri v2）。",
+  "license": "MIT",
+  "homepage": "https://github.com/Hxgh/sance",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Hxgh/sance.git"
+  },
+  "private": true,
+  "packageManager": "pnpm@11.24.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "tauri": "tauri",
+    "check:public": "node scripts/check-public.mjs",
+    "build:icons": "bash scripts/build-icons.sh",
+    "build:macos": "bash scripts/build-macos.sh --unsigned --dmg",
+    "lint:rust": "cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "test:rust": "cargo test --locked --manifest-path src-tauri/Cargo.toml",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "~2.12.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/node": "^22.20.8",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.8"
+  }
+}

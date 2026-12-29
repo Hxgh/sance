@@ -1,0 +1,202 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0; empty uses v<Cargo version>-build.<run>)"
+        required: false
+        type: string
+      publish_release:
+        description: "Sign artifacts and create GitHub Release (false runs build check only)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: "release-${{ inputs.tag || github.ref }}"
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    uses: Hxgh/tauri-kit/.github/workflows/release-meta.yml@e96768cf42a546c00f48cdc80547987eb0e97d87
+    with:
+      config_path: "release.config.json"
+      tag: ${{ inputs.tag }}
+      publish_release: ${{ inputs.publish_release || false }}
+
+  windows-build:
+    name: Windows 10/11 (x64)
+    needs: meta
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Install pnpm
+        shell: bash
+        run: npm install --global pnpm@11.24.0
+
+      - name: Install frontend dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
+        with:
+          toolchain: 1.90.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Build Windows installers
+        shell: bash
+        run: pnpm tauri build --ci --bundles nsis,msi
+
+      - name: Collect Windows release artifacts
+        shell: pwsh
+        env:
+          REPO: ${{ needs.meta.outputs.repo }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          $nsis = @(Get-ChildItem -File src-tauri/target/release/bundle/nsis -Filter "*.exe")
+          $msi = @(Get-ChildItem -File src-tauri/target/release/bundle/msi -Filter "*.msi")
+          if (-not ($nsis.Count -eq 1 -and $msi.Count -eq 1)) { throw "Expected exactly one NSIS and one MSI" }
+          Copy-Item -LiteralPath $nsis[0].FullName "dist-release/${env:REPO}_${env:VERSION}_windows-x64-setup.exe"
+          Copy-Item -LiteralPath $msi[0].FullName "dist-release/${env:REPO}_${env:VERSION}_x64_en-US.msi"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-windows-x64
+          path: dist-release/*
+          if-no-files-found: error
+
+  macos-build:
+    name: macOS 15+ (Apple Silicon)
+    needs: meta
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Install pnpm
+        run: npm install --global pnpm@11.24.0
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
+        with:
+          toolchain: 1.90.0
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Build macOS app & DMG
+        env:
+          REPO: ${{ needs.meta.outputs.repo }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_SIGN_ID: ${{ secrets.APPLE_SIGN_ID }}
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          has_sign=0
+          [[ -n "$APPLE_SIGN_ID" ]] && has_sign=$((has_sign + 1)) || true
+          [[ -n "$APPLE_CERT_P12_BASE64" ]] && has_sign=$((has_sign + 1)) || true
+          [[ -n "$APPLE_CERT_PASSWORD" ]] && has_sign=$((has_sign + 1)) || true
+          has_notary=0
+          [[ -n "$APPLE_ID" ]] && has_notary=$((has_notary + 1)) || true
+          [[ -n "$APPLE_APP_PASSWORD" ]] && has_notary=$((has_notary + 1)) || true
+          [[ -n "$APPLE_TEAM_ID" ]] && has_notary=$((has_notary + 1)) || true
+          if [[ "$has_sign" -eq 3 ]]; then
+            if [[ "$has_notary" -ne 0 && "$has_notary" -ne 3 ]]; then
+              echo "::error::Incomplete Apple notarization secrets (need APPLE_ID, APPLE_APP_PASSWORD, and APPLE_TEAM_ID)"
+              exit 1
+            fi
+            keychain="$RUNNER_TEMP/signing.keychain-db"
+            kc_pass="$(openssl rand -base64 24)"
+            p12="$RUNNER_TEMP/cert.p12"
+            printf '%s' "$APPLE_CERT_P12_BASE64" | base64 --decode > "$p12"
+            security create-keychain -p "$kc_pass" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$kc_pass" "$keychain"
+            security import "$p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain"
+            security list-keychains -d user -s "$keychain" login.keychain-db
+            APPLE_SIGNING_IDENTITY="$APPLE_SIGN_ID" bash scripts/build-macos.sh \
+              --dmg --out-dir dist-release --repo "$REPO" --version "$VERSION"
+          elif [[ "$has_sign" -eq 0 ]]; then
+            if [[ "$has_notary" -ne 0 ]]; then
+              echo "::error::Apple notarization secrets are set without signing secrets"
+              exit 1
+            fi
+            bash scripts/build-macos.sh --unsigned \
+              --dmg --out-dir dist-release --repo "$REPO" --version "$VERSION"
+          else
+            echo "::error::Incomplete Apple signing secrets configured"
+            exit 1
+          fi
+
+      - name: Cleanup temporary keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-macos-arm64
+          path: dist-release/*
+          if-no-files-found: error
+
+  finalize:
+    name: Sign, Attest & Publish
+    needs: [meta, windows-build, macos-build]
+    if: needs.meta.outputs.publish_release == 'true'
+    uses: Hxgh/tauri-kit/.github/workflows/release-finalize.yml@e96768cf42a546c00f48cdc80547987eb0e97d87
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    with:
+      config_path: "release.config.json"
+      tag: ${{ needs.meta.outputs.tag }}
+      version: ${{ needs.meta.outputs.version }}
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
