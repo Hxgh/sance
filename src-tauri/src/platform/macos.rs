@@ -1,59 +1,731 @@
 use super::*;
-/// macOS native adapter boundary:
-/// - Capture: ScreenCaptureKit / CGWindowListCopyWindowInfo
-/// - Pin window: NSPanel (borderless, nonactivatingPanel, floating, canJoinAllSpaces)
-/// - OCR & QR: Vision VNRecognizeTextRequest / VNDetectBarcodesRequest
+use crate::core::{
+    frame::{
+        CaptureAction, FrozenDesktop, FrozenFrame, PinContent, PinEvent, decode_qr_codes,
+        format_hex, new_entry_id, parse_clipboard_color,
+    },
+    snap::{LogicalRect, apply_drag_edge_snap, detect_edge_rect},
+};
+use base64::Engine as _;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    ffi::{CStr, CString, c_char},
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
 #[derive(Default)]
 pub struct MacosPlatform;
 
-impl CaptureBackend for MacosPlatform {
-    fn start_capture(&self, _: u64, _: bool, _: EventSink) -> Result<(), String> {
-        Err("not_implemented".into())
+#[derive(Clone, Debug, Serialize)]
+pub struct InspectorPayload {
+    pub entry_id: String,
+    pub anchor: LogicalRect,
+    pub ocr_text: Option<String>,
+    pub qr_payloads: Vec<String>,
+    pub translated_text: Option<String>,
+    pub translate_provider: Option<String>,
+    pub translate_error: Option<String>,
+    pub loading_ocr: bool,
+    pub loading_translate: bool,
+    pub language: String,
+}
+
+unsafe extern "C" {
+    fn sn_call(json: *const c_char, bytes: *const u8, count: usize) -> *mut c_char;
+    fn sn_free(response: *mut c_char);
+}
+
+fn call(args: Value, bytes: &[u8]) -> Result<Value, String> {
+    let input = CString::new(args.to_string()).map_err(|e| e.to_string())?;
+    // The native side borrows both slices synchronously and returns a strdup copy.
+    let response = unsafe { sn_call(input.as_ptr(), bytes.as_ptr(), bytes.len()) };
+    if response.is_null() {
+        return Err("native_response".into());
     }
-    fn cancel_capture(&self, _: u64) -> Result<(), String> {
-        Err("not_implemented".into())
+    let result = unsafe {
+        let r = serde_json::from_slice::<Value>(CStr::from_ptr(response).to_bytes());
+        sn_free(response);
+        r
+    }
+    .map_err(|e| e.to_string())?;
+    if let Some(e) = result["error"].as_str() {
+        return Err(e.into());
+    }
+    Ok(result)
+}
+fn image_call(mut args: Value, r: &Raster) -> Result<Value, String> {
+    if r.width == 0
+        || r.height == 0
+        || r.stride < r.width as usize * 4
+        || r.stride.checked_mul(r.height as usize) != Some(r.bgra.len())
+    {
+        return Err("invalid_raster".into());
+    }
+    args["w"] = json!(r.width);
+    args["h"] = json!(r.height);
+    args["stride"] = json!(r.stride);
+    call(args, &r.bgra)
+}
+
+enum Target {
+    Capture(Arc<FrozenDesktop>),
+    Pin(String, u64),
+}
+struct Context {
+    sink: EventSink,
+    target: Target,
+}
+static CALLBACKS: LazyLock<Mutex<HashMap<u64, Context>>> = LazyLock::new(Default::default);
+fn register(
+    sink: EventSink,
+    target: Target,
+    mut args: Value,
+    image: Option<&Raster>,
+) -> Result<(), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let ctx = NEXT.fetch_add(1, Ordering::Relaxed);
+    CALLBACKS
+        .lock()
+        .unwrap()
+        .insert(ctx, Context { sink, target });
+    args["ctx"] = json!(ctx);
+    // Never hold the callback lock across a main-queue hop or user code.
+    let result = if let Some(r) = image {
+        image_call(args, r)
+    } else {
+        call(args, &[])
+    };
+    if result.is_err() {
+        CALLBACKS.lock().unwrap().remove(&ctx);
+    }
+    result.map(drop)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    origin: Point,
+    width: f64,
+    height: f64,
+}
+impl From<Rect> for LogicalRect {
+    fn from(r: Rect) -> Self {
+        Self {
+            x: r.origin.x,
+            y: r.origin.y,
+            width: r.width,
+            height: r.height,
+        }
     }
 }
+#[unsafe(no_mangle)]
+extern "C" fn sn_flip(height: f64, y: f64, h: f64) -> f64 {
+    height - y - h
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sn_frame(
+    ctx: u64,
+    display: u32,
+    bounds: Rect,
+    data: *const u8,
+    width: u32,
+    height: u32,
+) -> bool {
+    catch_unwind(|| {
+        if data.is_null()
+            || width == 0
+            || height == 0
+            || u64::from(width) * u64::from(height) > 134_217_728
+            || bounds.width <= 0.
+            || bounds.height <= 0.
+        {
+            return false;
+        }
+        let stride = width as usize * 4;
+        // Capture.m provides one tight BGRA buffer valid only for this callback.
+        let bgra = Arc::from(unsafe { std::slice::from_raw_parts(data, stride * height as usize) });
+        let mut registry = CALLBACKS.lock().unwrap();
+        let Some(Context {
+            target: Target::Capture(d),
+            ..
+        }) = registry.get_mut(&ctx)
+        else {
+            return false;
+        };
+        let Some(d) = Arc::get_mut(d) else {
+            return false;
+        };
+        d.frames.push(FrozenFrame {
+            display_id: display.to_string(),
+            bounds: bounds.into(),
+            scale_x: width as f64 / bounds.width,
+            scale_y: height as f64 / bounds.height,
+            raster: Raster {
+                width,
+                height,
+                stride,
+                bgra,
+            },
+        });
+        true
+    })
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn sn_edge(ctx: u64, p: Point, b: Rect) -> Rect {
+    catch_unwind(|| {
+        let desktop = {
+            let registry = CALLBACKS.lock().ok()?;
+            let Target::Capture(d) = &registry.get(&ctx)?.target else {
+                return None;
+            };
+            d.clone()
+        };
+        for f in &desktop.frames {
+            let a = f.bounds;
+            let px = |x: f64| (x - a.x) * f.scale_x;
+            let py = |y: f64| (y - a.y) * f.scale_y;
+            let (cx, cy) = (px(p.x), py(p.y));
+            if cx < 0. || cy < 0. || cx >= f.raster.width as f64 || cy >= f.raster.height as f64 {
+                continue;
+            }
+            let (x, y) = (px(b.origin.x) as u32, py(b.origin.y) as u32);
+            let (w, h) = (
+                (px(b.origin.x + b.width).ceil() as u32).saturating_sub(x),
+                (py(b.origin.y + b.height).ceil() as u32).saturating_sub(y),
+            );
+            let (x, y, w, h) = detect_edge_rect(&f.raster, (cx as u32, cy as u32), (x, y, w, h))?;
+            return Some(Rect {
+                origin: Point {
+                    x: a.x + x as f64 / f.scale_x,
+                    y: a.y + y as f64 / f.scale_y,
+                },
+                width: w as f64 / f.scale_x,
+                height: h as f64 / f.scale_y,
+            });
+        }
+        None
+    })
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sn_snap(value: f64, edges: *const f64, count: usize, latch: *mut f64) -> f64 {
+    if edges.is_null() || latch.is_null() {
+        return value;
+    }
+    // Caller supplies a nonempty array and a separate writable axis latch.
+    let (edges, latch) = unsafe { (std::slice::from_raw_parts(edges, count), &mut *latch) };
+    let mut state = latch.is_finite().then_some(*latch);
+    let value = apply_drag_edge_snap(value, edges, &mut state);
+    *latch = state.unwrap_or(f64::NAN);
+    value
+}
+
+fn pin_event(v: &Value) -> Option<PinEvent> {
+    let n = &v["value"];
+    Some(match v["kind"].as_str()? {
+        "keep" => PinEvent::Keep(n.as_bool()?),
+        "ocr" => PinEvent::Ocr,
+        "translate" => PinEvent::Translate,
+        "retry" => PinEvent::RetryTranslation,
+        "copy" => PinEvent::Copy,
+        "save" => PinEvent::SaveAs,
+        "transform" => PinEvent::Transform(serde_json::from_value(n.clone()).ok()?),
+        "through" => PinEvent::ClickThrough(n.as_bool()?),
+        "move" => PinEvent::Move {
+            x: v["x"].as_f64()?,
+            y: v["y"].as_f64()?,
+        },
+        "resize" => PinEvent::Resize { scale: n.as_f64()? },
+        "opacity" => PinEvent::Opacity(n.as_f64()?),
+        "drag" => PinEvent::DragOut,
+        "close" => PinEvent::Close,
+        _ => return None,
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sn_event(ctx: u64, json: *const c_char) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SNEmit passes a borrowed, NUL-terminated UTF-8 JSON object.
+        let v: Value = serde_json::from_slice(unsafe { CStr::from_ptr(json) }.to_bytes()).ok()?;
+        let kind = v["kind"].as_str().unwrap_or("error");
+        let mut registry = CALLBACKS.lock().ok()?;
+        let context = registry.get_mut(&ctx)?;
+        let sink = context.sink.clone();
+        let event = match &mut context.target {
+            Target::Capture(d) => {
+                let session = d.session;
+                if kind == "frozen" {
+                    let desktop = Arc::get_mut(d)?;
+                    desktop.candidates = serde_json::from_value(v["candidates"].clone()).ok()?;
+                    desktop
+                        .frames
+                        .sort_by(|a, b| a.display_id.cmp(&b.display_id));
+                    NativeEvent::Frozen(d.clone())
+                } else {
+                    let d = d.clone();
+                    registry.remove(&ctx);
+                    drop(registry);
+                    let event = match kind {
+                        "cancel" => NativeEvent::CaptureCancelled { session },
+                        "color" => NativeEvent::CaptureColorCopied {
+                            session,
+                            hex: v["hex"].as_str()?.into(),
+                            rgb: v["rgb"].as_str()?.into(),
+                        },
+                        "copy" | "pin" | "save" | "ocr" => {
+                            let rect = serde_json::from_value(v["rect"].clone()).ok()?;
+                            let source_app = v["source"].as_str().map(str::to_owned);
+                            let action = match kind {
+                                "pin" => CaptureAction::PinAndCopy,
+                                "save" => CaptureAction::Save,
+                                "ocr" => CaptureAction::Ocr,
+                                _ => CaptureAction::Copy,
+                            };
+                            std::thread::spawn(move || {
+                                sink(match d.crop_logical_rect(rect) {
+                                    Some(raster) => NativeEvent::CaptureCommitted {
+                                        session,
+                                        rect,
+                                        action,
+                                        source_app,
+                                        raster,
+                                    },
+                                    None => NativeEvent::Failed {
+                                        session: Some(session),
+                                        code: "invalid_crop".into(),
+                                        message: "invalid_crop".into(),
+                                    },
+                                });
+                            });
+                            return Some(());
+                        }
+                        _ => NativeEvent::Failed {
+                            session: Some(session),
+                            code: "screen_capture".into(),
+                            message: v["error"].as_str()?.into(),
+                        },
+                    };
+                    sink(event);
+                    return Some(());
+                }
+            }
+            Target::Pin(id, generation) => {
+                let (id, generation) = (id.clone(), *generation);
+                match kind {
+                    "opened" => NativeEvent::PinOpened { id, generation },
+                    "closed" => {
+                        registry.remove(&ctx);
+                        NativeEvent::PinClosed { id, generation }
+                    }
+                    _ => NativeEvent::Pin {
+                        id,
+                        generation,
+                        event: pin_event(&v)?,
+                    },
+                }
+            }
+        };
+        drop(registry);
+        sink(event);
+        Some(())
+    }));
+}
+
+impl CaptureBackend for MacosPlatform {
+    fn start_capture(
+        &self,
+        session: u64,
+        control_snap: bool,
+        sink: EventSink,
+    ) -> Result<(), String> {
+        register(
+            sink,
+            Target::Capture(Arc::new(FrozenDesktop {
+                session,
+                frames: vec![],
+                candidates: vec![],
+            })),
+            json!({"op":"capture","session":session,"ax":control_snap}),
+            None,
+        )
+    }
+    fn cancel_capture(&self, session: u64) -> Result<(), String> {
+        call(json!({"op":"captureCancel","session":session}), &[]).map(drop)
+    }
+}
+
 impl PinWindowBackend for MacosPlatform {
-    fn open_pin(&self, _: PinSpec, _: EventSink) -> Result<(), String> {
-        Err("not_implemented".into())
+    fn open_pin(&self, spec: PinSpec, sink: EventSink) -> Result<(), String> {
+        let record = spec.record;
+        let mut args = json!({"op":"pinOpen","id":record.history_id,"generation":spec.generation,"base":spec.base_size,"saved":spec.saved,"language":spec.language,"record":record});
+        let image = match spec.content {
+            PinContent::Image(r) => Some(r.apply_transform(record.transform)),
+            PinContent::Text(t) => {
+                args["text"] = json!(t);
+                None
+            }
+            PinContent::Color(c) => {
+                args["color"] = json!(c);
+                None
+            }
+        };
+        register(
+            sink,
+            Target::Pin(record.history_id, spec.generation),
+            args,
+            image.as_ref(),
+        )
     }
-    fn patch_pin(&self, _: &str, _: u64, _: PinPatch) -> Result<(), String> {
-        Err("not_implemented".into())
+    fn patch_pin(&self, id: &str, generation: u64, p: PinPatch) -> Result<(), String> {
+        call(json!({"op":"pinPatch","id":id,"generation":generation,"scale":p.scale,"position":p.position,"opacity":p.opacity,"through":p.click_through,"saved":p.saved,"transform":p.transform,"inspector":p.inspector_state}),&[]).map(drop)
     }
-    fn close_pin(&self, _: &str, _: u64) -> Result<(), String> {
-        Err("not_implemented".into())
+    fn close_pin(&self, id: &str, generation: u64) -> Result<(), String> {
+        call(
+            json!({"op":"pinClose","id":id,"generation":generation}),
+            &[],
+        )
+        .map(drop)
     }
+}
+
+impl MacosPlatform {
+    pub fn commit_active_capture_as_pin(&self, session: u64) -> bool {
+        call(json!({"op":"capturePin","session":session}), &[]).is_ok_and(|v| v == true)
+    }
+    pub fn bring_pin_to_front(&self, id: &str, generation: u64) -> Result<(), String> {
+        call(
+            json!({"op":"pinFront","id":id,"generation":generation}),
+            &[],
+        )
+        .map(drop)
+    }
+    /// Receives an already transformed raster from the host.
+    pub fn update_pin_image(
+        &self,
+        id: &str,
+        generation: u64,
+        raster: &Raster,
+        base_size: (f64, f64),
+    ) -> Result<(), String> {
+        image_call(
+            json!({"op":"pinImage","id":id,"generation":generation,"base":base_size}),
+            raster,
+        )
+        .map(drop)
+    }
+    pub fn show_inspector(&self, payload: InspectorPayload) -> Result<(), String> {
+        call(
+            json!({"op":"inspect","id":payload.entry_id,"payload":payload}),
+            &[],
+        )
+        .map(drop)
+    }
+    pub fn close_inspector(&self) {
+        let _ = call(json!({"op":"dismiss"}), &[]);
+    }
+    pub fn open_system_settings(&self, pane: &str) -> Result<(), String> {
+        call(json!({"op":"settings","pane":pane}), &[]).map(drop)
+    }
+    pub fn save_png_dialog(&self, default_name: &str, png_bytes: &[u8]) -> Result<bool, String> {
+        Ok(call(json!({"op":"save","name":default_name}), png_bytes)? == true)
+    }
+    pub fn cleanup_temp_drag_files(&self) {
+        cleanup_temp_drag_files()
+    }
+}
+
+fn merge_qr(first: Vec<String>, second: Vec<String>) -> Vec<String> {
+    let mut result = Vec::new();
+    for item in first.into_iter().chain(second) {
+        if !result.contains(&item) {
+            result.push(item)
+        }
+    }
+    result
 }
 impl OcrProvider for MacosPlatform {
-    fn recognize(&self, _: &Raster, _: &[String]) -> Result<OcrResult, String> {
-        Err("not_implemented".into())
+    fn recognize(&self, raster: &Raster, languages: &[String]) -> Result<OcrResult, String> {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let v = image_call(json!({"op":"recognize","languages":languages}), raster)?;
+                    let mut result: OcrResult =
+                        serde_json::from_value(v).map_err(|e| e.to_string())?;
+                    result.qr_payloads = merge_qr(result.qr_payloads, decode_qr_codes(raster));
+                    Ok(result)
+                })
+                .join()
+                .map_err(|_| "recognition_failed".to_owned())?
+        })
     }
 }
 impl ClipboardProvider for MacosPlatform {
     fn read_clipboard(&self) -> Result<Option<ClipboardPayload>, String> {
-        Err("not_implemented".into())
+        let v = call(json!({"op":"read"}), &[])?;
+        Ok(if let Some(s) = v["png"].as_str() {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(s)
+                .map_err(|e| e.to_string())?;
+            Some(ClipboardPayload::Image(Raster::from_png_bytes(&bytes)?))
+        } else if v["color"].is_array() {
+            Some(ClipboardPayload::Color(
+                serde_json::from_value(v["color"].clone()).map_err(|e| e.to_string())?,
+            ))
+        } else {
+            v.as_str().map(|s| {
+                parse_clipboard_color(s)
+                    .map(ClipboardPayload::Color)
+                    .unwrap_or_else(|| ClipboardPayload::Text(s.into()))
+            })
+        })
     }
-    fn write_clipboard(&self, _: &ClipboardPayload) -> Result<(), String> {
-        Err("not_implemented".into())
+    fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), String> {
+        match payload {
+            ClipboardPayload::Image(r) => call(json!({"op":"write"}), &r.to_png_bytes()?),
+            ClipboardPayload::Color([r, g, b, a]) => call(
+                json!({"op":"write","color":[r,g,b,a],"text":format_hex([*r,*g,*b,255])}),
+                &[],
+            ),
+            ClipboardPayload::Text(s) => call(json!({"op":"write","text":s}), &[]),
+        }
+        .map(drop)
     }
 }
 impl SecretStore for MacosPlatform {
-    fn read_secret(&self, _: &str) -> Result<Option<String>, String> {
-        Err("not_implemented".into())
+    fn read_secret(&self, service: &str) -> Result<Option<String>, String> {
+        Ok(call(json!({"op":"secret","account":service}), &[])?
+            .as_str()
+            .map(str::to_owned))
     }
-    fn write_secret(&self, _: &str, _: Option<&str>) -> Result<(), String> {
-        Err("not_implemented".into())
+    fn write_secret(&self, service: &str, value: Option<&str>) -> Result<(), String> {
+        call(json!({"op":"secret","account":service,"value":value}), &[]).map(drop)
     }
 }
 impl PermissionService for MacosPlatform {
     fn permissions(&self) -> PermissionState {
-        PermissionState::default()
+        call(json!({"op":"permissions"}), &[])
+            .ok()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
     }
     fn request_screen_capture(&self) -> Result<(), String> {
-        Err("not_implemented".into())
+        call(json!({"op":"screen"}), &[]).map(drop)
     }
     fn request_accessibility(&self) -> Result<(), String> {
-        Err("not_implemented".into())
+        call(json!({"op":"ax"}), &[]).map(drop)
+    }
+}
+fn drag_dir() -> PathBuf {
+    std::env::temp_dir().join("sance-drag")
+}
+fn write_drag(dir: &Path, png: &[u8]) -> std::io::Result<PathBuf> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("sance-{}.png", new_entry_id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(png)?;
+    Ok(path)
+}
+fn cleanup(dir: &Path) {
+    if let Ok(files) = std::fs::read_dir(dir) {
+        for f in files.flatten() {
+            if f.file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix("sance-")?.strip_suffix(".png"))
+                .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
+}
+pub fn cleanup_temp_drag_files() {
+    cleanup(&drag_dir())
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sn_drag_path(png: *const u8, length: usize) -> *mut c_char {
+    catch_unwind(|| {
+        // PinPanel holds the PNG's NSData until this function returns.
+        let path = write_drag(&drag_dir(), unsafe {
+            std::slice::from_raw_parts(png, length)
+        })
+        .ok()?;
+        Some(CString::new(path.to_str()?).ok()?.into_raw())
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(std::ptr::null_mut())
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sn_drop_path(path: *mut c_char) {
+    // Only the matching CString::into_raw allocation is returned here.
+    drop(unsafe { CString::from_raw(path) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn quartz_top_left() {
+        assert_eq!(sn_flip(900., 800., 100.), 0.);
+        assert_eq!(sn_flip(900., 900., 600.), -600.);
+        assert_eq!(sn_flip(900., sn_flip(900., -50., 200.), 200.), -50.);
+    }
+    #[test]
+    fn qr_preserves_vision_order() {
+        assert_eq!(
+            merge_qr(
+                vec!["b".into(), "a".into(), "b".into()],
+                vec!["a".into(), "c".into()]
+            ),
+            ["b", "a", "c"]
+        );
+    }
+    #[test]
+    fn inspector_wire_format() {
+        let p = InspectorPayload {
+            entry_id: "a".into(),
+            anchor: LogicalRect {
+                x: -2.,
+                y: 0.,
+                width: 4.,
+                height: 5.,
+            },
+            ocr_text: Some("相存".into()),
+            qr_payloads: vec!["payload".into()],
+            translated_text: None,
+            translate_provider: None,
+            translate_error: None,
+            loading_ocr: false,
+            loading_translate: true,
+            language: "zh".into(),
+        };
+        let v = json!(p);
+        assert_eq!(v["anchor"]["x"], -2.0);
+        assert_eq!(v["ocr_text"], "相存");
+        assert_eq!(v["loading_translate"], true);
+        assert!(v["translated_text"].is_null());
+    }
+    #[test]
+    fn drag_cleanup_is_scoped() {
+        let dir = std::env::temp_dir().join(new_entry_id());
+        let png = Raster::from_rgba(1, 1, [1, 2, 3, 255])
+            .unwrap()
+            .to_png_bytes()
+            .unwrap();
+        let path = write_drag(&dir, &png).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        let other = dir.join("other.png");
+        std::fs::write(&other, &png).unwrap();
+        cleanup(&dir);
+        assert!(!path.exists() && other.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn native_rejects_short_raster() {
+        assert_eq!(
+            call(json!({"op":"recognize","w":1,"h":2,"stride":4}), &[0; 4]).unwrap_err(),
+            "invalid_raster"
+        );
+    }
+    #[test]
+    fn freeze_calibrates_axes_and_commits_only_once() {
+        let ctx = u64::MAX - 1;
+        let (tx, rx) = std::sync::mpsc::channel();
+        CALLBACKS.lock().unwrap().insert(
+            ctx,
+            Context {
+                sink: Arc::new(move |event| tx.send(event).unwrap()),
+                target: Target::Capture(Arc::new(FrozenDesktop {
+                    session: 42,
+                    frames: vec![],
+                    candidates: vec![],
+                })),
+            },
+        );
+        let bounds = Rect {
+            origin: Point { x: -1., y: 0. },
+            width: 1.,
+            height: 1.,
+        };
+        let bytes = [0, 0, 255, 255, 0, 0, 255, 255];
+        assert!(unsafe { sn_frame(ctx, 9, bounds, bytes.as_ptr(), 2, 1) });
+        let emit = |v: Value| {
+            let s = CString::new(v.to_string()).unwrap();
+            unsafe { sn_event(ctx, s.as_ptr()) };
+        };
+        emit(json!({"kind":"frozen","candidates":[]}));
+        let NativeEvent::Frozen(d) = rx.recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((d.frames[0].scale_x, d.frames[0].scale_y), (2., 1.));
+        for _ in 0..2 {
+            emit(json!({"kind":"pin","rect":d.frames[0].bounds}));
+        }
+        let NativeEvent::CaptureCommitted {
+            session: 42,
+            action: CaptureAction::PinAndCopy,
+            raster,
+            ..
+        } = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(raster.sample_pixel(0, 0), Some([255, 0, 0, 255]));
+        assert!(matches!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+    #[test]
+    fn terminal_callback_removes_only_its_context() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = u64::MAX;
+        CALLBACKS.lock().unwrap().insert(
+            ctx,
+            Context {
+                sink: Arc::new(move |event| tx.send(event).unwrap()),
+                target: Target::Pin("pin".into(), 71),
+            },
+        );
+        for kind in ["retry", "closed", "close"] {
+            let event = CString::new(json!({"kind":kind}).to_string()).unwrap();
+            unsafe { sn_event(ctx, event.as_ptr()) };
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NativeEvent::Pin {
+                generation: 71,
+                event: PinEvent::RetryTranslation,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NativeEvent::PinClosed { generation: 71, .. })
+        ));
+        assert!(rx.try_recv().is_err());
     }
 }

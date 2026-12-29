@@ -1,0 +1,59 @@
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+
+// Buffers are borrowed for the duration of a synchronous call only.
+char *sn_call(const char *json, const uint8_t *bytes, size_t count);
+void sn_free(char *response);
+void sn_event(uint64_t ctx, const char *json);
+bool sn_frame(uint64_t ctx, uint32_t display, CGRect bounds, const uint8_t *bytes, uint32_t width,
+              uint32_t height);
+CGRect sn_edge(uint64_t ctx, CGPoint cursor, CGRect bounds);
+double sn_snap(double value, const double *edges, size_t count, double *latch);
+double sn_flip(double height, double y, double h);
+char *sn_drag_path(const uint8_t *png, size_t length);
+void sn_drop_path(char *path);
+
+static inline CGRect SNFlip(CGRect r) {
+    r.origin.y = sn_flip(NSMaxY(NSScreen.screens.firstObject.frame), r.origin.y, r.size.height);
+    return r;
+}
+static inline NSDictionary *SNRect(CGRect r) {
+    return @{
+        @"x" : @(r.origin.x),
+        @"y" : @(r.origin.y),
+        @"width" : @(r.size.width),
+        @"height" : @(r.size.height)
+    };
+}
+static inline CGRect SNBounds(NSDictionary *r) {
+    return CGRectMake([r[@"x"] doubleValue], [r[@"y"] doubleValue], [r[@"width"] doubleValue],
+                      [r[@"height"] doubleValue]);
+}
+static inline NSDictionary *SNError(NSString *reason) { return @{@"error" : reason ?: @"native_error"}; }
+static inline id SNValue(id obj) { return obj == NSNull.null ? nil : obj; }
+void SNEmit(uint64_t ctx, NSDictionary *event);
+CGImageRef SNImage(NSDictionary *args, NSData *bytes) CF_RETURNS_RETAINED;
+id SNRecognize(NSDictionary *args, NSData *bytes);
+id SNCapture(NSDictionary *args);
+id SNPin(NSDictionary *args, NSData *bytes);
+id SNInspector(NSDictionary *args, uint64_t ctx);
+void SNCloseInspector(uint64_t ctx);
+@interface SNKeyPanel : NSPanel
+@end
+
+@interface SNCaptureSession : NSObject
+@property uint64_t ctx, session;
+@property BOOL ax;
+@property(copy) NSArray<NSDictionary *> *windows;
+@property(strong) NSMutableArray<NSPanel *> *panels;
+@property CGRect selection;
+@property(copy) NSString *source;
+@property BOOL locked;
+@property CGPoint cursor;
+@property NSUInteger revision;
+- (BOOL)active;
+- (void)finish:(NSDictionary *)event;
+- (BOOL)commit:(NSString *)action;
+@end
+void SNPresent(SNCaptureSession *capture, NSDictionary<NSNumber *, NSData *> *frames,
+               NSDictionary<NSNumber *, NSValue *> *sizes);
