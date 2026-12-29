@@ -1262,6 +1262,9 @@ fn mark_closed(c: &DesktopCtx, id: &str) -> Result<(), String> {
 }
 fn handle_native_event(app: &AppHandle, c: &DesktopCtx, event: NativeEvent) -> Result<(), String> {
     match event {
+        NativeEvent::Frozen(_) => {
+            changed(app, c);
+        }
         NativeEvent::CaptureCommitted {
             session,
             rect,
@@ -1726,8 +1729,61 @@ pub async fn request_screen_capture_permission(
     app: AppHandle,
     ctx: State<'_, DesktopCtx>,
 ) -> Result<AppSnapshot, String> {
-    ctx.platform.request_screen_capture()?;
+    let platform = ctx.platform.clone();
+    tauri::async_runtime::spawn_blocking(move || platform.request_screen_capture())
+        .await
+        .map_err(|_| "permission_request_failed".to_owned())??;
     Ok(make_snapshot(&app, &ctx).await)
+}
+#[tauri::command]
+pub fn relaunch_app(app: AppHandle, ctx: State<'_, DesktopCtx>) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let pid = std::process::id();
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = exe
+            .parent()
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("MacOS"))
+            .and_then(|p| p.parent())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Contents"))
+            .and_then(|p| p.parent())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"));
+        if let Some(app_path) = bundle {
+            std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; open -n \"$2\"",
+                    "_",
+                    &pid.to_string(),
+                ])
+                .arg(app_path)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else {
+            std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; \"$2\" &",
+                    "_",
+                    &pid.to_string(),
+                ])
+                .arg(&exe)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+        ctx.shell.request_quit(&app);
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let _ = (ctx, exe, pid);
+        app.restart();
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, ctx, exe, pid);
+        Err("unsupported".to_owned())
+    }
 }
 #[tauri::command]
 pub async fn request_accessibility_permission(

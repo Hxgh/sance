@@ -400,6 +400,9 @@ const libraryView = createLibraryView(t, {
       .catch(() => {});
   },
   onOpenSystemSettings: openSystemSettingsPane,
+  onRelaunch: () => {
+    void api.relaunchApp().catch(() => {});
+  },
 });
 
 const topbar = createTopbar(t, {
@@ -465,8 +468,33 @@ const unlistenShortcut = onShortcutTrigger(() => {
   refreshLibrary();
 });
 
+const refreshBackendState = () => {
+  void api
+    .getState()
+    .then((next) => {
+      if (!next) return;
+      const prevUpdate = backend ? backend.update : pendingUpdate;
+      backend = prevUpdate ? { ...next, update: prevUpdate } : next;
+      renderBackend();
+    })
+    .catch(() => {});
+};
+
+const onWindowFocus = () => {
+  if (
+    backend?.platform === "macos" &&
+    (!backend.permissions?.screen_capture || !backend.permissions?.accessibility)
+  ) {
+    refreshBackendState();
+  }
+};
+window.addEventListener("focus", onWindowFocus);
+
 const unlistenLibrary = onLibraryChanged(() => {
   refreshLibrary();
+  if (backend?.platform === "macos" && !backend.permissions?.screen_capture) {
+    refreshBackendState();
+  }
 });
 
 const onLangChange = () => syncDocumentMeta(true);
@@ -501,6 +529,7 @@ const stopUpdateLifecycle = startUpdateLifecycle<UpdateState>({
 window.addEventListener(
   "pagehide",
   () => {
+    window.removeEventListener("focus", onWindowFocus);
     window.removeEventListener("languagechange", onLangChange);
     stopChrome();
     stopHarden();

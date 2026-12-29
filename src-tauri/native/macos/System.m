@@ -139,13 +139,9 @@ static id mainCall(NSDictionary *a, NSData *bytes) {
     }
     if ([op isEqual:@"permissions"])
         return @{
-            @"screen_capture" : @(CGPreflightScreenCaptureAccess()),
+            @"screen_capture" : @(CGPreflightScreenCaptureAccess() || SNIsScreenCaptureVerified()),
             @"accessibility" : @(AXIsProcessTrusted())
         };
-    if ([op isEqual:@"screen"]) {
-        CGRequestScreenCaptureAccess();
-        return @YES;
-    }
     if ([op isEqual:@"ax"]) {
         AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)
                                           @{(__bridge id)kAXTrustedCheckOptionPrompt : @YES});
@@ -177,13 +173,16 @@ char *sn_call(const char *json, const uint8_t *bytes, size_t count) {
                   result = SNRecognize(args, data);
               else if ([op isEqual:@"secret"])
                   result = secret(args);
+              else if ([op isEqual:@"screen"])
+                  result = SNRequestScreenCapture();
               else
                   result = mainCall(args, data);
           } @catch (NSException *exception) {
               result = SNError(exception.name);
           }
         };
-        if ([args[@"op"] isEqual:@"secret"] || [args[@"op"] isEqual:@"recognize"] || NSThread.isMainThread)
+        if ([args[@"op"] isEqual:@"secret"] || [args[@"op"] isEqual:@"recognize"] ||
+            [args[@"op"] isEqual:@"screen"] || NSThread.isMainThread)
             invoke();
         else
             dispatch_sync(dispatch_get_main_queue(), invoke);

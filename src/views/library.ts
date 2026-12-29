@@ -37,6 +37,7 @@ export function createLibraryView(
     onRestoreInteractive: () => void;
     onRequestScreenPermission: () => void;
     onOpenSystemSettings: (pane: "screen_capture" | "accessibility") => void;
+    onRelaunch: () => void;
   },
 ): LibraryView {
   let t = initialT;
@@ -121,6 +122,10 @@ export function createLibraryView(
     openBtn.type = "button";
     openBtn.onclick = () => handlers.onOpenSystemSettings("screen_capture");
 
+    const relaunchBtn = el("button", "kit-btn ghost", t("relaunchApp"));
+    relaunchBtn.type = "button";
+    relaunchBtn.onclick = () => handlers.onRelaunch();
+
     const icon = svgIcon([
       "M12 9v4",
       "M12 17h.01",
@@ -132,7 +137,7 @@ export function createLibraryView(
       "lib-perm-banner",
       icon,
       el("span", "lib-perm-text", t("screenPermBanner")),
-      el("div", "lib-perm-actions", grantBtn, openBtn),
+      el("div", "lib-perm-actions", grantBtn, openBtn, relaunchBtn),
     );
   };
 

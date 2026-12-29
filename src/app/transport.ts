@@ -81,6 +81,7 @@ export const api = {
     invoke<AppSnapshot>("request_accessibility_permission"),
   openSystemSettings: (pane: "screen_capture" | "accessibility") =>
     invoke<void>("open_system_settings", { pane }),
+  relaunchApp: () => invoke<void>("relaunch_app"),
 
   updateState: () => invoke<UpdateState>("update_state"),
   checkUpdate: (silent: boolean) => invoke<UpdateState>("check_update", { silent }),

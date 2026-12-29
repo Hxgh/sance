@@ -1,8 +1,39 @@
 #import "SanceNative.h"
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <stdatomic.h>
 #import <unistd.h>
 
 static SNCaptureSession *current; // main queue only
+static _Atomic BOOL gScreenCaptureVerified = NO;
+
+BOOL SNIsScreenCaptureVerified(void) { return atomic_load(&gScreenCaptureVerified); }
+void SNMarkScreenCaptureVerified(BOOL verified) { atomic_store(&gScreenCaptureVerified, verified); }
+
+id SNRequestScreenCapture(void) {
+    if (CGPreflightScreenCaptureAccess()) {
+        SNMarkScreenCaptureVerified(YES);
+        return @YES;
+    }
+    CGRequestScreenCaptureAccess();
+    // On macOS 15+, CGPreflightScreenCaptureAccess can stay cached as NO inside a running process
+    // even after TCC grants ScreenCaptureKit access; probe SCShareableContent off the main thread.
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL granted = NO;
+    [SCShareableContent
+        getShareableContentExcludingDesktopWindows:NO
+                               onScreenWindowsOnly:YES
+                                 completionHandler:^(SCShareableContent *content, NSError *error) {
+                                   if (!error && content.displays.count > 0) {
+                                       granted = YES;
+                                   }
+                                   dispatch_semaphore_signal(sem);
+                                 }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2500 * NSEC_PER_MSEC)));
+    if (granted) {
+        SNMarkScreenCaptureVerified(YES);
+    }
+    return @(granted || CGPreflightScreenCaptureAccess());
+}
 
 static NSArray *windows(void) {
     NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(
@@ -78,11 +109,19 @@ static NSData *pixels(CGImageRef image) {
                                onScreenWindowsOnly:YES
                                  completionHandler:^(SCShareableContent *content, NSError *error) {
                                    if (!content.displays.count) {
+                                       BOOL denied =
+                                           ([error.domain isEqualToString:SCStreamErrorDomain] &&
+                                            error.code == SCStreamErrorUserDeclined) ||
+                                           !CGPreflightScreenCaptureAccess();
+                                       NSString *reason =
+                                           denied ? @"permission_denied:screen_capture"
+                                                  : (error.localizedDescription ?: @"no_displays");
                                        dispatch_async(dispatch_get_main_queue(), ^{
-                                         [self finish:SNError(error.localizedDescription ?: @"no_displays")];
+                                         [self finish:SNError(reason)];
                                        });
                                        return;
                                    }
+                                   SNMarkScreenCaptureVerified(YES);
                                    NSMutableArray *excluded = [NSMutableArray array];
                                    for (SCWindow *w in content.windows)
                                        if (w.owningApplication.processID == getpid())
@@ -139,8 +178,6 @@ static NSData *pixels(CGImageRef image) {
 id SNCapture(NSDictionary *a) {
     uint64_t session = [a[@"session"] unsignedLongLongValue];
     if ([a[@"op"] isEqual:@"capture"]) {
-        if (!CGPreflightScreenCaptureAccess())
-            return SNError(@"permission_denied:screen_capture");
         if (current)
             return SNError(@"capture_busy");
         current = [SNCaptureSession new];

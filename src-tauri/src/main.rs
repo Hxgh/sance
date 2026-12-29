@@ -85,6 +85,7 @@ fn main() {
             desktop::request_screen_capture_permission,
             desktop::request_accessibility_permission,
             desktop::open_system_settings,
+            desktop::relaunch_app,
             desktop::list_library,
             desktop::set_retention,
             desktop::toggle_saved,
