@@ -1,59 +1,325 @@
-use super::*;
-/// Windows native adapter boundary:
-/// - Capture: DXGI / GDI + DWMWA_EXTENDED_FRAME_BOUNDS (Per-Monitor DPI Awareness V2)
-/// - Pin window: Win32 layered topmost tool window (WS_EX_LAYERED | WS_EX_TRANSPARENT)
-/// - OCR: Windows.Media.Ocr
+use super::{
+    CaptureBackend, ClipboardPayload, ClipboardProvider, EventSink, OcrProvider, OcrResult,
+    PermissionService, PermissionState, PinWindowBackend, SecretStore,
+};
+use crate::core::{frame::*, snap::LogicalRect};
+use ::windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use std::{
+    cell::{Cell, RefCell},
+    ptr::{null, null_mut},
+    rc::Rc,
+    sync::{Arc, OnceLock, mpsc},
+    thread,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+mod capture;
+mod drag;
+mod inspector;
+mod overlay;
+mod pin;
+mod recognition;
+mod system;
+
 #[derive(Default)]
 pub struct WindowsPlatform;
+#[derive(Clone, Debug)]
+pub struct InspectorPayload {
+    pub entry_id: String,
+    pub anchor: LogicalRect,
+    pub ocr_text: Option<String>,
+    pub qr_payloads: Vec<String>,
+    pub translated_text: Option<String>,
+    pub translate_provider: Option<String>,
+    pub translate_error: Option<String>,
+    pub loading_ocr: bool,
+    pub loading_translate: bool,
+    pub language: String,
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn error() -> String {
+    std::io::Error::last_os_error().to_string()
+}
+fn cursor() -> POINT {
+    let mut p = POINT::default();
+    unsafe {
+        GetCursorPos(&mut p);
+    }
+    p
+}
+fn down(key: u16) -> bool {
+    unsafe { GetKeyState(key as i32) < 0 }
+}
+fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+fn contains(r: RECT, p: POINT) -> bool {
+    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
+fn label(dc: HDC, mut r: RECT, s: &str) {
+    unsafe {
+        FillRect(dc, &r, GetStockObject(BLACK_BRUSH));
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, 0xffffff);
+        DrawTextW(
+            dc,
+            wide(s).as_ptr(),
+            -1,
+            &mut r,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+    }
+}
+
+type Handler = Rc<dyn Fn(HWND, u32, WPARAM, LPARAM) -> Option<LRESULT>>;
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(|| unsafe {
+        if msg == WM_NCCREATE {
+            let slot = (*(l as *const CREATESTRUCTW))
+                .lpCreateParams
+                .cast::<Option<Box<Handler>>>();
+            let handler = (*slot).take().unwrap();
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(handler) as isize);
+            return 1;
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Handler;
+        if !ptr.is_null() {
+            if msg == WM_NCDESTROY {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            } else {
+                // A nested DestroyWindow may free the userdata during this call.
+                let handler = (*ptr).clone();
+                if let Some(v) = handler(hwnd, msg, w, l) {
+                    return v;
+                }
+            }
+        }
+        DefWindowProcW(hwnd, msg, w, l)
+    })
+    .unwrap_or(0)
+}
+fn window(ex: u32, style: u32, r: RECT, parent: HWND, handler: Handler) -> Result<HWND, String> {
+    let mut slot = Some(Box::new(handler));
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex,
+            wide("SanceNative").as_ptr(),
+            wide("Sance").as_ptr(),
+            style,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            parent,
+            null_mut(),
+            GetModuleHandleW(null()),
+            (&mut slot as *mut Option<Box<Handler>>).cast(),
+        )
+    };
+    if hwnd.is_null() {
+        Err(error())
+    } else {
+        Ok(hwnd)
+    }
+}
+
+type Job = Box<dyn FnOnce(HWND) + Send>;
+struct Dispatcher {
+    owner: usize,
+    tx: mpsc::Sender<Job>,
+}
+thread_local! {static OWNER:Cell<HWND>=const{Cell::new(null_mut())};}
+fn pump(ready: mpsc::Sender<Result<Dispatcher, String>>) {
+    unsafe {
+        if let Err(e) = OleInitialize(None) {
+            let _ = ready.send(Err(e.to_string()));
+            return;
+        }
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let name = wide("SanceNative");
+        let class = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(proc),
+            hInstance: GetModuleHandleW(null()),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+            lpszClassName: name.as_ptr(),
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel::<Job>();
+        let result = if RegisterClassW(&class) == 0 {
+            Err(error())
+        } else {
+            window(
+                0,
+                0,
+                RECT::default(),
+                HWND_MESSAGE,
+                Rc::new(move |h, m, _, _| {
+                    if m == WM_APP {
+                        while let Ok(job) = rx.try_recv() {
+                            job(h)
+                        }
+                        return Some(0);
+                    }
+                    None
+                }),
+            )
+        };
+        let ok = result.is_ok();
+        let _ = ready.send(result.map(|h| {
+            OWNER.set(h);
+            Dispatcher {
+                owner: h as usize,
+                tx,
+            }
+        }));
+        if ok {
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        OleUninitialize();
+    }
+}
+fn ui<T: Send + 'static>(
+    f: impl FnOnce(HWND) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    if !OWNER.get().is_null() {
+        return f(OWNER.get());
+    }
+    static UI: OnceLock<Result<Dispatcher, String>> = OnceLock::new();
+    let d = UI
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            thread::Builder::new()
+                .name("sance-native".into())
+                .spawn(move || pump(tx))
+                .map_err(|e| e.to_string())?;
+            rx.recv().map_err(|e| e.to_string())?
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let (tx, rx) = mpsc::channel();
+    d.tx.send(Box::new(move |h| {
+        let _ = tx.send(f(h));
+    }))
+    .map_err(|e| e.to_string())?;
+    if unsafe { PostMessageW(d.owner as HWND, WM_APP, 0, 0) } == 0 {
+        return Err(error());
+    }
+    rx.recv().map_err(|e| e.to_string())?
+}
+// Keep application callbacks out of Win32 reentrant message handling.
+fn emit(sink: &EventSink, event: NativeEvent) {
+    static EVENTS: OnceLock<mpsc::Sender<(EventSink, NativeEvent)>> = OnceLock::new();
+    let tx = EVENTS.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(EventSink, NativeEvent)>();
+        thread::spawn(move || {
+            for (sink, event) in rx {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(event)));
+            }
+        });
+        tx
+    });
+    let _ = tx.send((sink.clone(), event));
+}
 
 impl CaptureBackend for WindowsPlatform {
-    fn start_capture(&self, _: u64, _: bool, _: EventSink) -> Result<(), String> {
-        Err("not_implemented".into())
+    fn start_capture(
+        &self,
+        session: u64,
+        control_snap: bool,
+        sink: EventSink,
+    ) -> Result<(), String> {
+        ui(move |_| overlay::start(session, control_snap, sink))
     }
-    fn cancel_capture(&self, _: u64) -> Result<(), String> {
-        Err("not_implemented".into())
+    fn cancel_capture(&self, session: u64) -> Result<(), String> {
+        ui(move |_| {
+            overlay::finish(session, None);
+            Ok(())
+        })
     }
 }
 impl PinWindowBackend for WindowsPlatform {
-    fn open_pin(&self, _: PinSpec, _: EventSink) -> Result<(), String> {
-        Err("not_implemented".into())
+    fn open_pin(&self, spec: PinSpec, sink: EventSink) -> Result<(), String> {
+        ui(move |_| pin::open(spec, sink))
     }
-    fn patch_pin(&self, _: &str, _: u64, _: PinPatch) -> Result<(), String> {
-        Err("not_implemented".into())
+    fn patch_pin(&self, id: &str, generation: u64, patch: PinPatch) -> Result<(), String> {
+        pin::with(id, generation, move |p| p.patch(patch))
     }
-    fn close_pin(&self, _: &str, _: u64) -> Result<(), String> {
-        Err("not_implemented".into())
-    }
-}
-impl OcrProvider for WindowsPlatform {
-    fn recognize(&self, _: &Raster, _: &[String]) -> Result<OcrResult, String> {
-        Err("not_implemented".into())
-    }
-}
-impl ClipboardProvider for WindowsPlatform {
-    fn read_clipboard(&self) -> Result<Option<ClipboardPayload>, String> {
-        Err("not_implemented".into())
-    }
-    fn write_clipboard(&self, _: &ClipboardPayload) -> Result<(), String> {
-        Err("not_implemented".into())
-    }
-}
-impl SecretStore for WindowsPlatform {
-    fn read_secret(&self, _: &str) -> Result<Option<String>, String> {
-        Err("not_implemented".into())
-    }
-    fn write_secret(&self, _: &str, _: Option<&str>) -> Result<(), String> {
-        Err("not_implemented".into())
+    fn close_pin(&self, id: &str, generation: u64) -> Result<(), String> {
+        pin::with(id, generation, |p| p.close(false))
     }
 }
 impl PermissionService for WindowsPlatform {
     fn permissions(&self) -> PermissionState {
-        PermissionState::default()
+        PermissionState {
+            screen_capture: true,
+            accessibility: true,
+        }
     }
     fn request_screen_capture(&self) -> Result<(), String> {
-        Err("not_implemented".into())
+        Ok(())
     }
     fn request_accessibility(&self) -> Result<(), String> {
-        Err("not_implemented".into())
+        Ok(())
+    }
+}
+impl WindowsPlatform {
+    pub fn new() -> Self {
+        Self
+    }
+    pub fn commit_active_capture_as_pin(&self, session: u64) -> bool {
+        ui(move |_| Ok(overlay::finish(session, Some(CaptureAction::PinAndCopy)))).unwrap_or(false)
+    }
+    pub fn bring_pin_to_front(&self, id: &str, generation: u64) -> Result<(), String> {
+        pin::with(id, generation, |p| p.front())
+    }
+    pub fn update_pin_image(
+        &self,
+        id: &str,
+        generation: u64,
+        raster: &Raster,
+        base_size: (f64, f64),
+    ) -> Result<(), String> {
+        let image = raster.clone();
+        pin::with(id, generation, move |p| p.image(image, base_size))
+    }
+    pub fn show_inspector(&self, payload: InspectorPayload) -> Result<(), String> {
+        ui(move |_| inspector::show(payload))
+    }
+    pub fn close_inspector(&self) -> Result<(), String> {
+        ui(|_| {
+            inspector::close();
+            Ok(())
+        })
+    }
+    pub fn save_png_dialog(&self, default_name: &str, png_bytes: &[u8]) -> Result<bool, String> {
+        let name = default_name.to_owned();
+        let bytes = png_bytes.to_vec();
+        ui(move |_| system::save(&name, &bytes))
+    }
+    pub fn open_system_settings(&self, _pane: &str) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn cleanup_temp_drag_files(&self) {
+        drag::cleanup()
     }
 }

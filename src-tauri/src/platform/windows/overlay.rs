@@ -1,0 +1,535 @@
+use super::capture::{Desktop, Surface};
+use super::*;
+use crate::core::snap::{apply_drag_edge_snap, detect_edge_rect};
+use std::time::{Duration, Instant};
+thread_local! {static ACTIVE:RefCell<Option<Rc<RefCell<Overlay>>>>=const{RefCell::new(None)};}
+struct Display {
+    h: HWND,
+    dim: Surface,
+    canvas: Surface,
+}
+struct Overlay {
+    desktop: Desktop,
+    sink: EventSink,
+    displays: Vec<Display>,
+    controls: bool,
+    point: POINT,
+    selection: LogicalRect,
+    locked: bool,
+    drag: Option<POINT>,
+    grip: Option<usize>,
+    latches: [Option<f64>; 2],
+    choices: Vec<LogicalRect>,
+    index: usize,
+    reply: Option<mpsc::Receiver<Vec<LogicalRect>>>,
+    changed: Instant,
+    pending: bool,
+}
+fn area(r: LogicalRect) -> RECT {
+    rect(r.x as i32, r.y as i32, r.width as i32, r.height as i32)
+}
+fn point(p: POINT) -> LogicalRect {
+    LogicalRect {
+        x: p.x.into(),
+        y: p.y.into(),
+        width: 1.,
+        height: 1.,
+    }
+}
+fn handles(r: RECT) -> [(i32, i32); 8] {
+    let (a, b, c, d) = (r.left, r.top, r.right, r.bottom);
+    let (x, y) = ((a + c) / 2, (b + d) / 2);
+    [
+        (a, b),
+        (x, b),
+        (c, b),
+        (c, y),
+        (c, d),
+        (x, d),
+        (a, d),
+        (a, y),
+    ]
+}
+const TOOLS: [(&str, CaptureAction); 4] = [
+    ("Copy Enter", CaptureAction::Copy),
+    ("Pin F3", CaptureAction::PinAndCopy),
+    ("Save Ctrl+S", CaptureAction::Save),
+    ("OCR", CaptureAction::Ocr),
+];
+impl Overlay {
+    fn frame(&self, p: POINT) -> Option<usize> {
+        self.desktop
+            .frozen
+            .frames
+            .iter()
+            .position(|f| contains(area(f.bounds), p))
+    }
+    fn hit(&self) -> Option<usize> {
+        self.desktop
+            .frozen
+            .candidates
+            .iter()
+            .position(|c| contains(area(c.rect), self.point))
+    }
+    fn redraw(&self) {
+        for d in &self.displays {
+            unsafe {
+                InvalidateRect(d.h, null(), 0);
+            }
+        }
+    }
+    fn hover(&mut self, p: POINT) {
+        self.point = p;
+        self.changed = Instant::now();
+        self.pending = false;
+        self.reply = None;
+        self.index = 0;
+        self.choices.clear();
+        self.selection = point(p);
+        if down(VK_CONTROL) {
+            return;
+        }
+        if let Some(i) = self.hit() {
+            self.choices.push(self.desktop.frozen.candidates[i].rect)
+        }
+        if let Some(i) = self.frame(p) {
+            self.choices.push(self.desktop.frozen.frames[i].bounds)
+        }
+        if let Some(&r) = self.choices.first() {
+            self.selection = r
+        }
+        self.pending = true;
+    }
+    fn tick(&mut self) {
+        if self.locked || self.drag.is_some() || down(VK_CONTROL) {
+            return;
+        }
+        if self.pending && self.changed.elapsed() >= Duration::from_millis(85) {
+            self.pending = false;
+            let p = self.point;
+            if self.controls
+                && let Some(i) = self.hit()
+            {
+                let (tx, rx) = mpsc::channel();
+                capture::query(capture::Query {
+                    handle: self.desktop.handles[i],
+                    point: p,
+                    time: Instant::now(),
+                    reply: tx,
+                });
+                self.reply = Some(rx);
+            }
+            if let Some(i) = self.frame(p) {
+                let f = &self.desktop.frozen.frames[i];
+                let b = area(f.bounds);
+                let r = &f.raster;
+                if let Some((x, y, w, h)) = detect_edge_rect(
+                    r,
+                    ((p.x - b.left) as u32, (p.y - b.top) as u32),
+                    (0, 0, r.width, r.height),
+                ) {
+                    let edge = LogicalRect {
+                        x: f.bounds.x + x as f64,
+                        y: f.bounds.y + y as f64,
+                        width: w.into(),
+                        height: h.into(),
+                    };
+                    if edge.area() < self.selection.area() {
+                        self.choices.insert(0, edge);
+                        self.selection = edge;
+                        self.redraw();
+                    }
+                }
+            }
+        }
+        if let Some(mut list) = self.reply.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.reply = None;
+            list.retain(|r| !self.choices.contains(r));
+            if !list.is_empty() {
+                list.append(&mut self.choices);
+                list.dedup();
+                self.choices = list;
+                self.index = 0;
+                self.selection = self.choices[0];
+                self.redraw();
+            }
+        }
+    }
+    fn motion(&mut self, p: POINT) {
+        if let Some(a) = self.drag {
+            self.point = p;
+            let (mut x, mut y) = (p.x as f64, p.y as f64);
+            if !down(VK_CONTROL) {
+                let mut xs = vec![];
+                let mut ys = vec![];
+                for c in self
+                    .desktop
+                    .frozen
+                    .candidates
+                    .iter()
+                    .map(|c| c.rect)
+                    .chain(self.desktop.frozen.frames.iter().map(|f| f.bounds))
+                    .chain(self.choices.iter().copied())
+                {
+                    xs.extend([c.x, c.x + c.width]);
+                    ys.extend([c.y, c.y + c.height]);
+                }
+                x = apply_drag_edge_snap(x, &xs, &mut self.latches[0]);
+                y = apply_drag_edge_snap(y, &ys, &mut self.latches[1]);
+            }
+            let (ax, ay) = (a.x as f64, a.y as f64);
+            let mut next = LogicalRect {
+                x: x.min(ax),
+                y: y.min(ay),
+                width: (x - ax).abs().max(1.),
+                height: (y - ay).abs().max(1.),
+            };
+            match self.grip {
+                Some(1 | 5) => (next.x, next.width) = (self.selection.x, self.selection.width),
+                Some(3 | 7) => (next.y, next.height) = (self.selection.y, self.selection.height),
+                _ => {}
+            }
+            self.selection = next;
+        } else if !self.locked {
+            self.hover(p)
+        } else {
+            self.point = p
+        }
+        self.redraw()
+    }
+    fn toolbar(&self) -> Option<(usize, RECT)> {
+        if !self.locked || self.drag.is_some() {
+            return None;
+        }
+        let r = area(self.selection);
+        let i = self
+            .frame(POINT {
+                x: r.right - 1,
+                y: r.bottom - 1,
+            })
+            .or_else(|| {
+                self.frame(POINT {
+                    x: r.left,
+                    y: r.top,
+                })
+            })?;
+        let b = area(self.desktop.frozen.frames[i].bounds);
+        let width = (440. * self.desktop.scales[i]) as i32;
+        let y = if r.bottom + 40 < b.bottom {
+            r.bottom + 6
+        } else {
+            r.top - 38
+        };
+        Some((
+            i,
+            rect(
+                (r.right - width)
+                    .max(b.left)
+                    .min((b.right - width).max(b.left)),
+                y.max(b.top).min((b.bottom - 32).max(b.top)),
+                width,
+                32,
+            ),
+        ))
+    }
+    fn color(&self) -> Option<[u8; 4]> {
+        let f = &self.desktop.frozen.frames[self.frame(self.point)?];
+        f.raster.sample_pixel(
+            (self.point.x - f.bounds.x as i32) as u32,
+            (self.point.y - f.bounds.y as i32) as u32,
+        )
+    }
+
+    fn paint(&self, i: usize, target: HDC) {
+        let d = &self.displays[i];
+        let f = &self.desktop.frozen.frames[i];
+        let b = area(f.bounds);
+        let (w, h) = (b.right - b.left, b.bottom - b.top);
+        let dc = d.canvas.dc;
+        let mut r = area(self.selection);
+        unsafe {
+            OffsetRect(&mut r, -b.left, -b.top);
+            BitBlt(dc, 0, 0, w, h, d.dim.dc, 0, 0, SRCCOPY);
+            let saved = SaveDC(dc);
+            IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+            capture::blit(dc, &f.raster, w, h);
+            RestoreDC(dc, saved);
+            let brush = GetStockObject(WHITE_BRUSH);
+            FrameRect(dc, &r, brush);
+            for (x, y) in handles(r) {
+                FillRect(dc, &rect(x - 3, y - 3, 6, 6), brush);
+            }
+            let app = self
+                .hit()
+                .and_then(|j| self.desktop.frozen.candidates[j].source_app.as_deref())
+                .unwrap_or("");
+            label(
+                dc,
+                rect(r.left, (r.top - 30).max(0), 230, 24),
+                &format!("{} × {}   {app}", r.right - r.left, r.bottom - r.top),
+            );
+            if self.frame(self.point) == Some(i) && (!self.locked || self.drag.is_some()) {
+                let x = self.point.x - b.left;
+                let y = self.point.y - b.top;
+                let left = if x + 130 > w { x - 125 } else { x + 18 };
+                let top = if y + 160 > h { y - 150 } else { y + 18 };
+                for row in 0..11 {
+                    for col in 0..11 {
+                        let [red, green, blue, _] = f
+                            .raster
+                            .sample_pixel((x + col - 5) as u32, (y + row - 5) as u32)
+                            .unwrap_or_default();
+                        SetDCBrushColor(dc, u32::from_le_bytes([red, green, blue, 0]));
+                        FillRect(
+                            dc,
+                            &rect(left + col * 10, top + row * 10, 10, 10),
+                            GetStockObject(DC_BRUSH),
+                        );
+                    }
+                }
+                FrameRect(dc, &rect(left + 50, top + 50, 10, 10), brush);
+                label(
+                    dc,
+                    rect(left, top + 110, 110, 24),
+                    &format_hex(self.color().unwrap_or_default()),
+                );
+            }
+            if let Some((j, t)) = self.toolbar()
+                && i == j
+            {
+                let width = (t.right - t.left) / 5;
+                for (k, s) in TOOLS.iter().map(|v| v.0).chain(["Cancel Esc"]).enumerate() {
+                    label(
+                        dc,
+                        rect(t.left - b.left + k as i32 * width, t.top - b.top, width, 32),
+                        s,
+                    );
+                }
+            }
+            BitBlt(target, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+        }
+    }
+}
+pub(super) fn finish(session: u64, action: Option<CaptureAction>) -> bool {
+    let active = ACTIVE.with_borrow_mut(|v| {
+        if v.as_ref()
+            .is_some_and(|o| o.borrow().desktop.frozen.session == session)
+        {
+            v.take()
+        } else {
+            None
+        }
+    });
+    let Some(active) = active else { return false };
+    let o = active.borrow();
+    // Display owns each window and destroys it when the session is released.
+    let rect = o.selection;
+    let event = if let Some(action) = action {
+        if let Some(raster) = o.desktop.frozen.crop_logical_rect(rect) {
+            let source_app = o
+                .desktop
+                .frozen
+                .candidates
+                .iter()
+                .find(|c| {
+                    c.rect
+                        .contains(rect.x + rect.width / 2., rect.y + rect.height / 2.)
+                })
+                .and_then(|c| c.source_app.clone());
+            NativeEvent::CaptureCommitted {
+                session,
+                rect,
+                action,
+                source_app,
+                raster,
+            }
+        } else {
+            NativeEvent::Failed {
+                session: Some(session),
+                code: "capture_failed".into(),
+                message: "invalid_selection".into(),
+            }
+        }
+    } else {
+        NativeEvent::CaptureCancelled { session }
+    };
+    emit(&o.sink, event);
+    true
+}
+fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
+    let active = ACTIVE.with_borrow(Clone::clone)?;
+    let mut o = active.try_borrow_mut().ok()?;
+    let session = o.desktop.frozen.session;
+    let p = cursor();
+    let mut done = None;
+    match m {
+        WM_ERASEBKGND => return Some(1),
+        WM_PAINT => unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            o.paint(i, dc);
+            EndPaint(h, &ps);
+        },
+        WM_TIMER => o.tick(),
+        WM_MOUSEMOVE => o.motion(p),
+        WM_LBUTTONDOWN => {
+            if let Some((_, t)) = o.toolbar()
+                && contains(t, p)
+            {
+                let k = ((p.x - t.left) * 5 / (t.right - t.left)) as usize;
+                done = Some(TOOLS.get(k).map(|v| v.1));
+            } else {
+                if !o.locked && (o.point.x != p.x || o.point.y != p.y) {
+                    o.hover(p)
+                }
+                let r = area(o.selection);
+                let grip = handles(r)
+                    .iter()
+                    .position(|&(x, y)| (p.x - x).abs() <= 5 && (p.y - y).abs() <= 5);
+                o.grip = grip.filter(|_| o.locked);
+                o.drag = Some(if let Some(k) = o.grip {
+                    let (x, y) = handles(r)[(k + 4) % 8];
+                    POINT { x, y }
+                } else {
+                    p
+                });
+                o.latches = [None, None];
+                unsafe {
+                    SetCapture(h);
+                }
+            }
+        }
+        WM_LBUTTONUP if o.drag.is_some() => {
+            o.drag = None;
+            o.locked = true;
+            unsafe {
+                ReleaseCapture();
+            }
+            o.redraw()
+        }
+        WM_LBUTTONDBLCLK if contains(area(o.selection), p) => {
+            done = Some(Some(CaptureAction::Copy))
+        }
+        WM_RBUTTONDOWN | WM_CLOSE | WM_DISPLAYCHANGE => done = Some(None),
+        WM_MOUSEWHEEL if !o.choices.is_empty() && !o.locked => {
+            let n = o.choices.len();
+            o.index = (o.index + if (w >> 16) as i16 > 0 { 1 } else { n - 1 }) % n;
+            o.selection = o.choices[o.index];
+            o.pending = false;
+            o.reply = None;
+            o.redraw()
+        }
+        WM_KEYUP if w as u16 == VK_CONTROL && !o.locked => o.motion(p),
+        WM_KEYDOWN => match w as u16 {
+            VK_ESCAPE => done = Some(None),
+            VK_F3 => done = Some(Some(CaptureAction::PinAndCopy)),
+            VK_RETURN => done = Some(Some(CaptureAction::Copy)),
+            VK_S if down(VK_CONTROL) => done = Some(Some(CaptureAction::Save)),
+            VK_CONTROL if !o.locked => o.motion(p),
+            VK_C => {
+                if let Some(color) = o.color() {
+                    let hex = format_hex(color);
+                    let rgb = format_rgb(color);
+                    if WindowsPlatform
+                        .write_clipboard(&ClipboardPayload::Text(if down(VK_SHIFT) {
+                            rgb.clone()
+                        } else {
+                            hex.clone()
+                        }))
+                        .is_ok()
+                    {
+                        emit(
+                            &o.sink,
+                            NativeEvent::CaptureColorCopied { session, hex, rgb },
+                        );
+                    }
+                }
+            }
+            key @ (VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) => {
+                let dx = i32::from(key == VK_RIGHT) - i32::from(key == VK_LEFT);
+                let dy = i32::from(key == VK_DOWN) - i32::from(key == VK_UP);
+                if o.locked {
+                    o.selection.x += dx as f64;
+                    o.selection.y += dy as f64;
+                    o.redraw()
+                } else {
+                    unsafe {
+                        SetCursorPos(p.x + dx, p.y + dy);
+                    }
+                }
+            }
+            _ => return None,
+        },
+        _ => return None,
+    }
+    drop(o);
+    if let Some(action) = done {
+        finish(session, action);
+    }
+    Some(0)
+}
+
+impl Drop for Display {
+    fn drop(&mut self) {
+        if !self.h.is_null() {
+            unsafe {
+                DestroyWindow(self.h);
+            }
+        }
+    }
+}
+pub(super) fn start(session: u64, controls: bool, sink: EventSink) -> Result<(), String> {
+    if ACTIVE.with_borrow(Option::is_some) {
+        return Err("capture_busy".into());
+    }
+    let desktop = capture::freeze(session)?;
+    let mut displays = vec![];
+    for (i, f) in desktop.frozen.frames.iter().enumerate() {
+        let (w, h) = (f.raster.width as i32, f.raster.height as i32);
+        let mut dim = Surface::new(w, h)?;
+        let canvas = Surface::new(w, h)?;
+        for (out, byte) in dim.bytes().iter_mut().zip(f.raster.bgra.iter()) {
+            *out = *byte / 2
+        }
+        let h = window(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_POPUP,
+            area(f.bounds),
+            null_mut(),
+            Rc::new(move |h, m, w, _| message(h, m, w, i)),
+        )?;
+        displays.push(Display { h, dim, canvas });
+    }
+    let p = cursor();
+    let mut o = Overlay {
+        desktop,
+        sink,
+        displays,
+        controls,
+        point: p,
+        selection: point(p),
+        locked: false,
+        drag: None,
+        grip: None,
+        latches: [None, None],
+        choices: vec![],
+        index: 0,
+        reply: None,
+        changed: Instant::now(),
+        pending: false,
+    };
+    o.hover(p);
+    let handles: Vec<_> = o.displays.iter().map(|d| d.h).collect();
+    let focus = handles[o.frame(p).unwrap_or(0)];
+    emit(&o.sink, NativeEvent::Frozen(o.desktop.frozen.clone()));
+    ACTIVE.set(Some(Rc::new(RefCell::new(o))));
+    unsafe {
+        for h in handles {
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+        SetForegroundWindow(focus);
+        SetFocus(focus);
+        SetTimer(focus, 1, 30, None);
+    }
+    Ok(())
+}
