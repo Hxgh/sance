@@ -129,11 +129,14 @@ export interface RetentionPolicy {
   images: PoolRetentionPolicy;
   recordings: PoolRetentionPolicy;
 }
+export type RecordingQuality = "compact" | "standard" | "high";
+export type RecordingPostAction = "open_library" | "copy_and_open" | "copy_file" | "library_only";
 export interface RecordingPrefs {
   format: "mp4" | "gif";
   fps: number;
+  quality: RecordingQuality;
   show_cursor: boolean;
-  post_action: "library_only" | "copy_file" | "open_library";
+  post_action: RecordingPostAction;
 }
 export interface AppSnapshot extends CaptureTools {
   recording: RecordingPrefs;

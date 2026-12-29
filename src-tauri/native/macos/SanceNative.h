@@ -63,6 +63,7 @@ id SNRecognize(NSDictionary *args, NSData *bytes);
 id SNCapture(NSDictionary *args);
 id SNRecording(NSDictionary *args);
 id SNConvertMp4ToGif(NSDictionary *args);
+void SNShowRecordNotice(NSString *text);
 BOOL SNRecordingEnglish(void);
 void SNReleaseOverlay(NSPanel *panel);
 bool sn_screen_capture_access(void);

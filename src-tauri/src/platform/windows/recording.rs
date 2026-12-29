@@ -81,8 +81,7 @@ impl RecordingBackend for WindowsPlatform {
     }
 }
 
-fn dimensions(w: u32, h: u32, format: RecordingFormat) -> (u32, u32) {
-    let limit = format.limits().2;
+fn dimensions(w: u32, h: u32, format: RecordingFormat, limit: u32) -> (u32, u32) {
     let scale = |n: u32| {
         let n = (n as f64 * limit as f64 / w.max(h).max(limit) as f64).round() as u32;
         match format {
@@ -598,7 +597,7 @@ fn run(
     {
         return Err("recording_region".into());
     }
-    let (w, h) = dimensions(sw as u32, sh as u32, req.prefs.format);
+    let (w, h) = dimensions(sw as u32, sh as u32, req.prefs.format, req.prefs.max_side());
     let mut surface = capture::Surface::new(sw, sh)?;
     let mut scaled = if (sw, sh) != (w as i32, h as i32) {
         Some(capture::Surface::new(w as i32, h as i32)?)
@@ -725,10 +724,16 @@ mod tests {
     }
     #[test]
     fn scales_without_upscaling() {
-        assert_eq!(dimensions(3840, 2160, RecordingFormat::Mp4), (1920, 1080));
-        assert_eq!(dimensions(1080, 1920, RecordingFormat::Gif), (540, 960));
-        assert_eq!(dimensions(101, 99, RecordingFormat::Mp4), (100, 98));
-        assert_eq!(dimensions(101, 99, RecordingFormat::Gif), (101, 99));
+        assert_eq!(
+            dimensions(3840, 2160, RecordingFormat::Mp4, 1920),
+            (1920, 1080)
+        );
+        assert_eq!(
+            dimensions(1080, 1920, RecordingFormat::Gif, 960),
+            (540, 960)
+        );
+        assert_eq!(dimensions(101, 99, RecordingFormat::Mp4, 1920), (100, 98));
+        assert_eq!(dimensions(101, 99, RecordingFormat::Gif, 960), (101, 99));
     }
     #[test]
     fn bar_uses_free_space_on_negative_origin_monitor() {

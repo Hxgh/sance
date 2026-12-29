@@ -224,9 +224,8 @@ int main(void) {
         assert(![stale boolValue] && !current.translated);
         [view cancel];
         assert([lastEvent[@"kind"] isEqual:@"cancel"]);
-        assert([lastEvent[@"tools"][@"default_annotation_color"] intValue] == 3);
-        assert([lastEvent[@"tools"][@"default_redact_brush"] boolValue]);
-        assert([lastEvent[@"tools"][@"default_redact_strength"] doubleValue] == .32);
+        // Cancelling a capture must not overwrite remembered tool defaults.
+        assert(lastEvent[@"tools"] == nil);
 
         current = [SNCaptureSession new];
         current.ctx = 1;
@@ -268,6 +267,18 @@ int main(void) {
         assert([lastEvent[@"kind"] isEqual:@"record"] && [lastEvent[@"format"] isEqual:@"gif"]);
         assert([lastEvent[@"kind"] isEqual:@"record"] && [lastEvent[@"display_id"] isEqual:@"42"]);
         assert([lastEvent[@"source"] isEqual:@"Terminal"] && CGRectEqualToRect(SNBounds(lastEvent[@"rect"]), view.screen));
+        // Committed actions persist remembered tool preferences.
+        current = [SNCaptureSession new];
+        current.ctx = 1;
+        current.panels = [NSMutableArray arrayWithObject:panel];
+        current.rememberTools = YES;
+        current.redactStrength = .32;
+        current.activeColor = 3;
+        current.mosaicBrush = YES;
+        [current finish:@{@"kind":@"copy", @"rect":SNRect(view.screen)}];
+        assert([lastEvent[@"tools"][@"default_annotation_color"] intValue] == 3);
+        assert([lastEvent[@"tools"][@"default_redact_brush"] boolValue]);
+        assert([lastEvent[@"tools"][@"default_redact_strength"] doubleValue] == .32);
     }
     return 0;
 }

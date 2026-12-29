@@ -63,8 +63,10 @@ static uint64_t fileBytes(NSURL *url) {
 // ScreenCaptureKit omits unchanged frames. Sample the decoded timeline at
 // fixed intervals, holding only the current image and one look-ahead sample.
 static BOOL writeGIF(AVAsset *asset, AVAssetTrack *track, NSURL *url, int count, int fps,
-                     CGFloat maxSide, CGSize *outSize, NSData **outThumb) {
+                     CGFloat maxSide, CGSize *outSize, NSData * __strong *outThumb) {
     AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:nil];
+    if (!reader)
+        return NO;
     AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track
         outputSettings:@{(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA)}];
     output.alwaysCopiesSampleData = NO;
@@ -82,6 +84,7 @@ static BOOL writeGIF(AVAsset *asset, AVAssetTrack *track, NSURL *url, int count,
     CGImageDestinationSetProperties(dest, (__bridge CFDictionaryRef)loop);
     CMSampleBufferRef next = [output copyNextSampleBuffer];
     CGImageRef image = NULL;
+    NSData *firstThumb = nil;
     BOOL ok = YES;
     for (int i = 0; i < count && ok; i++) {
         @autoreleasepool {
@@ -104,8 +107,8 @@ static BOOL writeGIF(AVAsset *asset, AVAssetTrack *track, NSURL *url, int count,
                 if (i == 0) {
                     if (outSize)
                         *outSize = CGSizeMake(CGImageGetWidth(image), CGImageGetHeight(image));
-                    if (outThumb && !*outThumb)
-                        *outThumb = thumbnailFromImage(image);
+                    if (outThumb && !firstThumb)
+                        firstThumb = thumbnailFromImage(image);
                 }
                 CGImageDestinationAddImage(dest, image, (__bridge CFDictionaryRef)delay);
             }
@@ -115,6 +118,8 @@ static BOOL writeGIF(AVAsset *asset, AVAssetTrack *track, NSURL *url, int count,
     CGImageRelease(image);
     ok = ok && CGImageDestinationFinalize(dest);
     CFRelease(dest);
+    if (ok && outThumb && !*outThumb)
+        *outThumb = firstThumb;
     return ok;
 }
 
@@ -768,6 +773,7 @@ id SNConvertMp4ToGif(NSDictionary *args) {
     int count = MAX(1, (int)round(clipped * fps));
     CGSize outSize = CGSizeZero;
     NSData *thumb = nil;
+    NSDictionary *result = nil;
     while (count > 0) {
         @autoreleasepool {
             [NSFileManager.defaultManager removeItemAtURL:dstUrl error:nil];
@@ -775,12 +781,16 @@ id SNConvertMp4ToGif(NSDictionary *args) {
                 break;
             uint64_t bytes = fileBytes(dstUrl);
             if (bytes > 0 && bytes <= maxBytes && thumb.length && outSize.width >= 2 && outSize.height >= 2) {
-                return @{
-                    @"width" : @((int)outSize.width),
-                    @"height" : @((int)outSize.height),
-                    @"duration_ms" : @(llround(((double)count / fps) * 1000.0)),
-                    @"thumb" : [thumb base64EncodedStringWithOptions:0]
-                };
+                NSString *b64 = [thumb base64EncodedStringWithOptions:0];
+                if (b64.length) {
+                    result = @{
+                        @"width" : @((int)outSize.width),
+                        @"height" : @((int)outSize.height),
+                        @"duration_ms" : @(llround(((double)count / fps) * 1000.0)),
+                        @"thumb" : b64
+                    };
+                    break;
+                }
             }
             [NSFileManager.defaultManager removeItemAtURL:dstUrl error:nil];
             if (!bytes)
@@ -791,7 +801,44 @@ id SNConvertMp4ToGif(NSDictionary *args) {
             count = next;
         }
     }
-    return SNError(@"gif_convert_failed");
+    return result ?: SNError(@"gif_convert_failed");
+}
+
+static NSPanel *noticePanel;
+static SNRecordTipView *noticeView;
+static uint64_t noticeToken;
+
+void SNShowRecordNotice(NSString *text) {
+    if (!text.length)
+        return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!noticePanel) {
+            noticePanel = recordPanel(NSMakeRect(0, 0, 180, 32));
+            noticePanel.ignoresMouseEvents = YES;
+            noticePanel.level = NSScreenSaverWindowLevel + 1;
+            noticeView = [[SNRecordTipView alloc] initWithFrame:NSMakeRect(0, 0, 180, 32)];
+            noticePanel.contentView = noticeView;
+        }
+        NSDictionary *attrs = @{
+            NSFontAttributeName : [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium]
+        };
+        CGFloat pw = ceil([text sizeWithAttributes:attrs].width) + 24.0;
+        CGFloat ph = 30.0;
+        NSScreen *scr = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+        CGRect work = scr ? scr.visibleFrame : CGRectMake(0, 0, 1440, 900);
+        CGFloat x = round(NSMidX(work) - pw / 2.0);
+        CGFloat y = round(NSMinY(work) + 28.0);
+        noticeView.text = text;
+        [noticePanel setFrame:NSMakeRect(x, y, pw, ph) display:NO];
+        noticeView.needsDisplay = YES;
+        [noticePanel orderFrontRegardless];
+        uint64_t tok = ++noticeToken;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (noticeToken == tok)
+                [noticePanel orderOut:nil];
+        });
+    });
 }
 
 id SNRecording(NSDictionary *args) {

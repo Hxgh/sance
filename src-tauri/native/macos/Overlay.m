@@ -1305,16 +1305,16 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     [self refresh];
 }
 - (void)scrollWheel:(NSEvent *)e {
-    if (!e.scrollingDeltaY)
+    if (!e.scrollingDeltaY || e.momentumPhase != NSEventPhaseNone)
         return;
     SNCaptureSession *s = self.capture;
     if (s.locked && s.activeTool == SNToolMosaic && s.mosaicStyle != SNRedactSolid) {
-        CGFloat step = e.hasPreciseScrollingDeltas ? (e.scrollingDeltaY * 0.005)
+        CGFloat step = e.hasPreciseScrollingDeltas ? (e.scrollingDeltaY * 0.0025)
                                                    : (e.scrollingDeltaY > 0 ? 0.05 : -0.05);
         [self adjustStrength:s.redactStrength + step];
         return;
     }
-    if (s.locked || self.parents.count < 2 || e.momentumPhase != NSEventPhaseNone)
+    if (s.locked || self.parents.count < 2)
         return;
     if (e.hasPreciseScrollingDeltas) {
         if (e.phase == NSEventPhaseBegan)

@@ -1233,10 +1233,22 @@ fn copy(c: &DesktopCtx, id: &str) -> Result<(), String> {
 }
 fn save_as(c: &DesktopCtx, id: &str) -> Result<bool, String> {
     let e = entry(c, id)?;
-    let png = original(c, id)?
-        .apply_transform(e.transform)
-        .to_png_bytes()?;
-    c.platform.save_png_dialog("Sance.png", &png)
+    match e.media_kind {
+        MediaKind::Mp4 => {
+            let path = entry_path(c, id)?;
+            c.platform.save_file_dialog("Sance.mp4", "mp4", &path)
+        }
+        MediaKind::Gif => {
+            let path = entry_path(c, id)?;
+            c.platform.save_file_dialog("Sance.gif", "gif", &path)
+        }
+        _ => {
+            let png = original(c, id)?
+                .apply_transform(e.transform)
+                .to_png_bytes()?;
+            c.platform.save_png_dialog("Sance.png", &png)
+        }
+    }
 }
 fn create(
     c: &DesktopCtx,
@@ -1685,7 +1697,7 @@ fn commit_completed(
     r: &RecordingRequest,
     done: RecordingCompleted,
 ) -> Result<(), String> {
-    let (seconds, bytes, side) = r.prefs.format.limits();
+    let (seconds, bytes, side) = r.prefs.limits();
     if done.width.max(done.height) > side
         || done.width.min(done.height) == 0
         || done.duration_ms > seconds * 1000
@@ -1721,12 +1733,28 @@ fn commit_completed(
         .lock()
         .unwrap()
         .commit_recording(&e, &r.staged_path, &done.thumb_png)?;
+    let zh = c.prefs.lock().unwrap().language.starts_with("zh");
     match r.prefs.post_action {
-        RecordingPostAction::CopyFile => {
-            c.platform.copy_file_to_clipboard(&entry_path(c, &r.id)?)?
+        RecordingPostAction::CopyAndOpen => {
+            let _ = c.platform.copy_file_to_clipboard(&entry_path(c, &r.id)?);
+            open_detail(app, c, &r.id);
         }
         RecordingPostAction::OpenLibrary => open_detail(app, c, &r.id),
-        RecordingPostAction::LibraryOnly => {}
+        RecordingPostAction::CopyFile => {
+            c.platform.copy_file_to_clipboard(&entry_path(c, &r.id)?)?;
+            c.platform.show_record_notice(if zh {
+                "✓ 录制已保存并复制文件"
+            } else {
+                "✓ Recording saved & copied"
+            });
+        }
+        RecordingPostAction::LibraryOnly => {
+            c.platform.show_record_notice(if zh {
+                "✓ 录制已保存到图库"
+            } else {
+                "✓ Recording saved to library"
+            });
+        }
     }
     cleanup(c, false)?;
     Ok(())
@@ -2587,14 +2615,28 @@ pub async fn convert_entry_to_gif(
         (entry.source_app, new_id, staged)
     };
     let platform = ctx.platform.clone();
-    let (max_secs, max_bytes, max_side) = RecordingFormat::Gif.limits();
-    let fps = crate::core::recording::GIF_FPS;
+    let rec_prefs = ctx
+        .prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .recording;
+    let (max_secs, max_bytes, _) = RecordingFormat::Gif.limits();
+    let max_side = rec_prefs.quality.max_side(RecordingFormat::Gif);
+    let fps = rec_prefs.gif_fps();
     let dst = staged_path.clone();
-    let completed = tauri::async_runtime::spawn_blocking(move || {
+    let converted = tauri::async_runtime::spawn_blocking(move || {
         platform.convert_mp4_to_gif(&mp4_path, &dst, max_side, fps, max_secs, max_bytes)
     })
     .await
-    .map_err(|_| "gif_convert_failed".to_owned())??;
+    .map_err(|_| "gif_convert_failed".to_owned())
+    .and_then(|res| res);
+    let completed = match converted {
+        Ok(ok) => ok,
+        Err(err) => {
+            let _ = std::fs::remove_file(&staged_path);
+            return Err(err);
+        }
+    };
 
     let now = now_epoch_secs();
     let file_size = std::fs::metadata(&staged_path)
@@ -2619,9 +2661,13 @@ pub async fn convert_entry_to_gif(
         opacity: 1.,
         ..Default::default()
     };
-    {
+    let commit = {
         let db = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
-        db.commit_recording(&entry, &staged_path, &completed.thumb_png)?;
+        db.commit_recording(&entry, &staged_path, &completed.thumb_png)
+    };
+    if let Err(err) = commit {
+        let _ = std::fs::remove_file(&staged_path);
+        return Err(err);
     }
     let _ = cleanup(&ctx, false);
     changed(&app, &ctx);

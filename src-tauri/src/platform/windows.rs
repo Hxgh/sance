@@ -319,6 +319,18 @@ impl WindowsPlatform {
         let bytes = png_bytes.to_vec();
         ui(move |_| system::save(&name, &bytes))
     }
+    pub fn save_file_dialog(
+        &self,
+        default_name: &str,
+        ext: &str,
+        src_path: &std::path::Path,
+    ) -> Result<bool, String> {
+        let name = default_name.to_owned();
+        let ext = ext.to_owned();
+        let src = src_path.to_path_buf();
+        ui(move |_| system::save_file(&name, &ext, &src))
+    }
+    pub fn show_record_notice(&self, _text: &str) {}
     pub fn open_system_settings(&self, _pane: &str) -> Result<(), String> {
         Ok(())
     }

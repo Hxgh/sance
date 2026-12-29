@@ -630,55 +630,107 @@ export function createSettingsDialog(
   for (const ctrl of poolControls) ctrl.onchange = commitPools;
 
   // Recording preferences controls (in sec-capture)
+  const recSectionHeading = el("h3", "sance-pool-heading");
   const recFormatSelect = el("select");
   const optFmtMp4 = el("option"); optFmtMp4.value = "mp4";
   const optFmtGif = el("option"); optFmtGif.value = "gif";
   recFormatSelect.append(optFmtMp4, optFmtGif);
 
   const recFpsSelect = el("select");
-  const optFps30 = el("option"); optFps30.value = "30";
-  const optFps60 = el("option"); optFps60.value = "60";
-  recFpsSelect.append(optFps30, optFps60);
+  const recQualitySelect = el("select");
+  const optQualCompact = el("option"); optQualCompact.value = "compact";
+  const optQualStandard = el("option"); optQualStandard.value = "standard";
+  const optQualHigh = el("option"); optQualHigh.value = "high";
+  recQualitySelect.append(optQualCompact, optQualStandard, optQualHigh);
 
   const recCursorToggle = switchInput("Show cursor");
 
   const recPostSelect = el("select");
-  const optPostLib = el("option"); optPostLib.value = "library_only";
-  const optPostCopy = el("option"); optPostCopy.value = "copy_file";
   const optPostOpen = el("option"); optPostOpen.value = "open_library";
-  recPostSelect.append(optPostLib, optPostCopy, optPostOpen);
+  const optPostCopyOpen = el("option"); optPostCopyOpen.value = "copy_and_open";
+  const optPostCopy = el("option"); optPostCopy.value = "copy_file";
+  const optPostLib = el("option"); optPostLib.value = "library_only";
+  recPostSelect.append(optPostOpen, optPostCopyOpen, optPostCopy, optPostLib);
 
-  const recControls = [recFormatSelect, recFpsSelect, recCursorToggle, recPostSelect];
+  const recControls = [recFormatSelect, recFpsSelect, recQualitySelect, recCursorToggle, recPostSelect];
   const recFormatLabel = el("div", "");
   const recFormatDesc = el("p", "");
   const recFpsLabel = el("div", "");
   const recFpsDesc = el("p", "");
+  const recQualityLabel = el("div", "");
+  const recQualityDesc = el("p", "");
   const recCursorLabel = el("div", "");
   const recCursorDesc = el("p", "");
   const recPostLabel = el("div", "");
   const recPostDesc = el("p", "");
 
+  const populateFpsOptions = (fmt: "mp4" | "gif", supports60: boolean, selectedFps: number) => {
+    const items: Array<{ val: number; label: string }> =
+      fmt === "gif"
+        ? [
+            { val: 10, label: t("recFps10") },
+            { val: 15, label: t("recFps15Rec") },
+            { val: 20, label: t("recFps20") },
+          ]
+        : [
+            { val: 15, label: t("recFps15") },
+            { val: 24, label: t("recFps24") },
+            { val: 30, label: t("recFps30") },
+            ...(supports60 ? [{ val: 60, label: t("recFps60") }] : []),
+          ];
+    recFpsSelect.replaceChildren();
+    for (const item of items) {
+      const opt = el("option", "", item.label);
+      opt.value = String(item.val);
+      recFpsSelect.append(opt);
+    }
+    const valid = items.some((i) => i.val === selectedFps)
+      ? selectedFps
+      : fmt === "gif"
+        ? 15
+        : 30;
+    recFpsSelect.value = String(valid);
+  };
+
   const recFpsRow = el("div", "kit-row", el("div", "", recFpsLabel, recFpsDesc), selectWrap(recFpsSelect));
+  const recQualityRow = el(
+    "div",
+    "kit-row",
+    el("div", "", recQualityLabel, recQualityDesc),
+    selectWrap(recQualitySelect),
+  );
 
   const renderRecordingPrefs = () => {
     if (!lastBackend) return;
     const rec = lastBackend.recording;
-    recFormatSelect.value = rec.format === "gif" ? "gif" : "mp4";
-    recFpsSelect.value = lastBackend.supports_60fps && rec.fps === 60 ? "60" : "30";
-    recFpsRow.hidden = rec.format === "gif" || !lastBackend.supports_60fps;
+    const fmt = rec.format === "gif" ? "gif" : "mp4";
+    recFormatSelect.value = fmt;
+    populateFpsOptions(fmt, lastBackend.supports_60fps, rec.fps);
+    recQualitySelect.value =
+      rec.quality === "compact" || rec.quality === "high" ? rec.quality : "standard";
     recCursorToggle.checked = Boolean(rec.show_cursor);
-    recPostSelect.value = rec.post_action || "library_only";
+    recPostSelect.value = rec.post_action || "open_library";
   };
 
-  const commitRecordingPrefs = () => {
+  const commitRecordingPrefs = (changedCtrl?: HTMLElement) => {
     if (!lastBackend) return;
+    const fmt = recFormatSelect.value === "gif" ? "gif" : "mp4";
+    const supports60 = lastBackend.supports_60fps;
+    if (changedCtrl === recFormatSelect) {
+      populateFpsOptions(fmt, supports60, fmt === "gif" ? 15 : 30);
+    }
+    const fps = Number(recFpsSelect.value) || (fmt === "gif" ? 15 : 30);
+    const quality =
+      recQualitySelect.value === "compact" || recQualitySelect.value === "high"
+        ? recQualitySelect.value
+        : "standard";
     const next: RecordingPrefs = {
-      format: recFormatSelect.value === "gif" ? "gif" : "mp4",
-      fps: lastBackend.supports_60fps && recFpsSelect.value === "60" ? 60 : 30,
+      format: fmt,
+      fps,
+      quality,
       show_cursor: recCursorToggle.checked,
       post_action: recPostSelect.value as RecordingPrefs["post_action"],
     };
-    recFpsRow.hidden = next.format === "gif" || !lastBackend.supports_60fps;
     recControls.forEach((c) => { c.disabled = true; });
     void handlers
       .onRecordingPrefsChange(next)
@@ -694,7 +746,7 @@ export function createSettingsDialog(
       });
   };
 
-  for (const ctrl of recControls) ctrl.onchange = commitRecordingPrefs;
+  for (const ctrl of recControls) ctrl.onchange = () => commitRecordingPrefs(ctrl);
 
   const controlSnapToggle = switchInput("UI element snapping");
   controlSnapToggle.onchange = () => handlers.onControlSnapChange(controlSnapToggle.checked);
@@ -844,8 +896,14 @@ export function createSettingsDialog(
       el("div", "kit-row", el("div", "", strengthLabel, strengthDesc), el("div", "sance-strength", strength, percent)),
       el("div", "kit-row", el("div", "", rememberLabel, rememberDesc), remember),
       el("div", "kit-row sance-row-status-host", el("div", "", snapLabel, snapDesc), controlSnapToggle, accStatusRow),
+    ),
+    recSectionHeading,
+    el(
+      "div",
+      "kit-group",
       el("div", "kit-row", el("div", "", recFormatLabel, recFormatDesc), selectWrap(recFormatSelect)),
       recFpsRow,
+      recQualityRow,
       el("div", "kit-row", el("div", "", recCursorLabel, recCursorDesc), recCursorToggle),
       el("div", "kit-row", el("div", "", recPostLabel, recPostDesc), selectWrap(recPostSelect)),
     ),
@@ -1475,6 +1533,7 @@ export function createSettingsDialog(
     recItemsSelect.setAttribute("aria-label", `${t("poolRecordingsTitle")} · ${t("maxItems")}`);
     recBytesSelect.setAttribute("aria-label", `${t("poolRecordingsTitle")} · ${t("maxBudget")}`);
 
+    recSectionHeading.textContent = t("recSectionTitle");
     recFormatLabel.textContent = t("recFormat");
     recFormatDesc.textContent = t("recFormatDesc");
     optFmtMp4.textContent = t("recFormatMp4");
@@ -1482,17 +1541,22 @@ export function createSettingsDialog(
     recFormatSelect.setAttribute("aria-label", t("recFormat"));
     recFpsLabel.textContent = t("recFps");
     recFpsDesc.textContent = t("recFpsDesc");
-    optFps30.textContent = t("recFps30");
-    optFps60.textContent = t("recFps60");
     recFpsSelect.setAttribute("aria-label", t("recFps"));
+    recQualityLabel.textContent = t("recQuality");
+    recQualityDesc.textContent = t("recQualityDesc");
+    optQualCompact.textContent = t("recQualityCompact");
+    optQualStandard.textContent = t("recQualityStandard");
+    optQualHigh.textContent = t("recQualityHigh");
+    recQualitySelect.setAttribute("aria-label", t("recQuality"));
     recCursorLabel.textContent = t("recShowCursor");
     recCursorDesc.textContent = t("recShowCursorDesc");
     recCursorToggle.setAttribute("aria-label", t("recShowCursor"));
     recPostLabel.textContent = t("recPostAction");
     recPostDesc.textContent = t("recPostActionDesc");
-    optPostLib.textContent = t("recPostLibraryOnly");
-    optPostCopy.textContent = t("recPostCopyFile");
     optPostOpen.textContent = t("recPostOpenLibrary");
+    optPostCopyOpen.textContent = t("recPostCopyAndOpen");
+    optPostCopy.textContent = t("recPostCopyFile");
+    optPostLib.textContent = t("recPostLibraryOnly");
     recPostSelect.setAttribute("aria-label", t("recPostAction"));
 
     renderStorageAndPools();

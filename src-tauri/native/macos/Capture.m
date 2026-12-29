@@ -148,7 +148,10 @@ static NSData *pixels(CGImageRef image) {
     if ([event[@"kind"] isEqual:@"record"])
         recordingEnglish = self.english;
     NSMutableDictionary *result = event.mutableCopy;
-    if (self.rememberTools && event[@"kind"])
+    NSString *kind = event[@"kind"];
+    BOOL committed = [kind isEqual:@"copy"] || [kind isEqual:@"pin"] || [kind isEqual:@"save"] ||
+                     [kind isEqual:@"record"];
+    if (self.rememberTools && committed)
         result[@"tools"] = @{@"remember_capture_tools":@YES, @"default_redact_style":@(_mosaicStyle),
             @"default_redact_brush":@(_mosaicBrush), @"default_redact_strength":@(_redactStrength),
             @"default_annotation_size":@(_activeSize), @"default_annotation_color":@(_activeColor)};

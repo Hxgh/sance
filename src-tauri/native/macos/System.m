@@ -124,12 +124,38 @@ bool sn_accessibility_access(void) { return AXIsProcessTrusted(); }
 
 static id mainCall(NSDictionary *a, NSData *bytes) {
     NSString *op = a[@"op"];
+    if ([op isEqual:@"recordNotice"]) {
+        SNShowRecordNotice(SNValue(a[@"text"]));
+        return @YES;
+    }
     if ([op hasPrefix:@"record"])
         return SNRecording(a);
     if ([op hasPrefix:@"capture"])
         return SNCapture(a);
     if ([op hasPrefix:@"pin"])
         return SNPin(a, bytes);
+    if ([op isEqual:@"saveFile"]) {
+        NSString *srcPath = SNValue(a[@"src"]);
+        if (!srcPath.length)
+            return SNError(@"file_not_found");
+        NSURL *srcUrl = [NSURL fileURLWithPath:srcPath];
+        NSString *ext = [SNValue(a[@"ext"]) lowercaseString] ?: @"";
+        UTType *type = [ext isEqual:@"mp4"]   ? UTTypeMPEG4Movie
+                       : [ext isEqual:@"gif"] ? UTTypeGIF
+                                              : UTTypePNG;
+        NSSavePanel *panel = NSSavePanel.savePanel;
+        panel.allowedContentTypes = @[ type ];
+        panel.nameFieldStringValue = SNValue(a[@"name"]) ?: @"Sance";
+        if ([panel runModal] != NSModalResponseOK || !panel.URL)
+            return @NO;
+        NSError *error = nil;
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if ([fm fileExistsAtPath:panel.URL.path])
+            [fm removeItemAtURL:panel.URL error:nil];
+        return [fm copyItemAtURL:srcUrl toURL:panel.URL error:&error]
+                   ? @YES
+                   : SNError(error.localizedDescription ?: @"save_failed");
+    }
     if (a[@"file"]) {
         NSURL *url = [NSURL fileURLWithPath:a[@"file"]];
         if ([op isEqual:@"reveal"]) {
@@ -196,11 +222,12 @@ char *sn_call(const char *json, const uint8_t *bytes, size_t count) {
               else
                   result = mainCall(args, data);
           } @catch (NSException *exception) {
-              result = SNError(exception.name);
+              result = SNError(exception.reason.length ? exception.reason : exception.name);
           }
         };
         if ([args[@"op"] isEqual:@"secret"] || [args[@"op"] isEqual:@"recognize"] ||
-            [args[@"op"] isEqual:@"screen"] || NSThread.isMainThread)
+            [args[@"op"] isEqual:@"recordConvertGif"] || [args[@"op"] isEqual:@"screen"] ||
+            NSThread.isMainThread)
             invoke();
         else
             dispatch_sync(dispatch_get_main_queue(), invoke);

@@ -313,6 +313,39 @@ pub(super) fn save(name: &str, bytes: &[u8]) -> Result<bool, String> {
     Ok(true)
 }
 
+pub(super) fn save_file(name: &str, ext: &str, src: &std::path::Path) -> Result<bool, String> {
+    let mut buf = wide(name);
+    buf.resize(32768, 0);
+    buf[32767] = 0;
+    let (filter_str, def_ext) = match ext.to_ascii_lowercase().as_str() {
+        "mp4" => ("MP4 (*.mp4)\0*.mp4\0", "mp4"),
+        "gif" => ("GIF (*.gif)\0*.gif\0", "gif"),
+        _ => ("PNG (*.png)\0*.png\0", "png"),
+    };
+    let filter = wide(filter_str);
+    let ext_w = wide(def_ext);
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: filter.as_ptr(),
+        lpstrDefExt: ext_w.as_ptr(),
+        lpstrFile: buf.as_mut_ptr(),
+        nMaxFile: buf.len() as u32,
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
+        let code = unsafe { CommDlgExtendedError() };
+        return if code == 0 {
+            Ok(false)
+        } else {
+            Err(format!("save_dialog: {code}"))
+        };
+    }
+    let end = buf.iter().position(|&v| v == 0).unwrap_or(buf.len());
+    std::fs::copy(src, OsString::from_wide(&buf[..end])).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub(super) fn copy_file(path: &std::path::Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     // DROPFILES: 20-byte header, fWide=TRUE, double-NUL terminated UTF-16 list.

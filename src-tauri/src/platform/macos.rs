@@ -533,7 +533,7 @@ impl RecordingBackend for MacosPlatform {
         sink: RecordingEventSink,
     ) -> Result<(), String> {
         request.prefs.normalize(self.supports_60fps());
-        let (seconds, bytes, side) = request.prefs.format.limits();
+        let (seconds, bytes, side) = request.prefs.limits();
         let session = request.session;
         let args = json!({"op":"recordStart", "session":session, "rect":request.rect,
             "display_id":request.display_id, "prefs":request.prefs, "path":request.staged_path,
@@ -674,6 +674,20 @@ impl MacosPlatform {
     }
     pub fn save_png_dialog(&self, default_name: &str, png_bytes: &[u8]) -> Result<bool, String> {
         Ok(call(json!({"op":"save","name":default_name}), png_bytes)? == true)
+    }
+    pub fn save_file_dialog(
+        &self,
+        default_name: &str,
+        ext: &str,
+        src_path: &std::path::Path,
+    ) -> Result<bool, String> {
+        Ok(call(
+            json!({"op":"saveFile","name":default_name,"ext":ext,"src":src_path}),
+            &[],
+        )? == true)
+    }
+    pub fn show_record_notice(&self, text: &str) {
+        let _ = call(json!({"op":"recordNotice","text":text}), &[]);
     }
     pub fn cleanup_temp_drag_files(&self) {
         cleanup_temp_drag_files()
