@@ -25,6 +25,8 @@ pub struct MacosPlatform;
 unsafe extern "C" {
     fn sn_call(json: *const c_char, bytes: *const u8, count: usize) -> *mut c_char;
     fn sn_free(response: *mut c_char);
+    fn sn_screen_capture_access() -> bool;
+    fn sn_accessibility_access() -> bool;
 }
 
 fn call(args: Value, bytes: &[u8]) -> Result<Value, String> {
@@ -508,10 +510,12 @@ impl SecretStore for MacosPlatform {
 }
 impl PermissionService for MacosPlatform {
     fn permissions(&self) -> PermissionState {
-        call(json!({"op":"permissions"}), &[])
-            .ok()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default()
+        // Read C bools independently. Boxing AX Boolean or a C logical expression
+        // as NSNumber produces JSON 0/1, not the booleans expected by serde.
+        PermissionState {
+            screen_capture: unsafe { sn_screen_capture_access() },
+            accessibility: unsafe { sn_accessibility_access() },
+        }
     }
     fn request_screen_capture(&self) -> Result<(), String> {
         call(json!({"op":"screen"}), &[]).map(drop)
@@ -574,6 +578,22 @@ unsafe extern "C" fn sn_drop_path(path: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn permission_snapshot_matches_independent_system_checks() {
+        unsafe extern "C" {
+            fn CGPreflightScreenCaptureAccess() -> bool;
+            fn AXIsProcessTrusted() -> u8;
+        }
+        let permissions = MacosPlatform.permissions();
+        // These preflights do not request access or need an interactive session.
+        let screen = unsafe { CGPreflightScreenCaptureAccess() };
+        let ax = unsafe { AXIsProcessTrusted() } != 0;
+        assert_eq!(
+            json!(permissions),
+            json!({"screen_capture": screen, "accessibility": ax})
+        );
+    }
+
     #[test]
     fn quartz_top_left() {
         assert_eq!(sn_flip(900., 800., 100.), 0.);

@@ -120,9 +120,7 @@ BOOL SNOpenPrivacyPane(NSString *pane) {
     return [NSWorkspace.sharedWorkspace openURL:url];
 }
 
-static BOOL hasAccessibility(void) {
-    return AXIsProcessTrusted() || CGPreflightPostEventAccess();
-}
+bool sn_accessibility_access(void) { return AXIsProcessTrusted(); }
 
 static id mainCall(NSDictionary *a, NSData *bytes) {
     NSString *op = a[@"op"];
@@ -147,17 +145,12 @@ static id mainCall(NSDictionary *a, NSData *bytes) {
                    ? @YES
                    : SNError(error.localizedDescription);
     }
-    if ([op isEqual:@"permissions"])
-        return @{
-            @"screen_capture" : @(SNHasScreenCapturePermission()),
-            @"accessibility" : @(hasAccessibility())
-        };
     if ([op isEqual:@"ax"]) {
-        if (hasAccessibility())
+        if (sn_accessibility_access())
             return @YES;
         AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)
                                           @{(__bridge id)kAXTrustedCheckOptionPrompt : @YES});
-        if (hasAccessibility())
+        if (sn_accessibility_access())
             return @YES;
         SNOpenPrivacyPane(@"Accessibility");
         return @NO;
@@ -195,7 +188,7 @@ char *sn_call(const char *json, const uint8_t *bytes, size_t count) {
           }
         };
         if ([args[@"op"] isEqual:@"secret"] || [args[@"op"] isEqual:@"recognize"] ||
-            [args[@"op"] isEqual:@"screen"] || [args[@"op"] isEqual:@"permissions"] || NSThread.isMainThread)
+            [args[@"op"] isEqual:@"screen"] || NSThread.isMainThread)
             invoke();
         else
             dispatch_sync(dispatch_get_main_queue(), invoke);

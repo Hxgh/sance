@@ -23,6 +23,7 @@ import {
   api,
   appWindow,
   onLibraryChanged,
+  onScreenCaptureAccess,
   onShortcutTrigger,
   onSnapState,
   onUpdateState,
@@ -31,7 +32,7 @@ import {
 import { createDetailDialog } from "./dialogs/detail";
 import { createSettingsDialog } from "./dialogs/settings";
 import { createUpdateDialog } from "./dialogs/update";
-import type { AppSnapshot, LibrarySnapshot, UpdateState } from "./model/types";
+import type { AppSnapshot, LibrarySnapshot, PermissionState, UpdateState } from "./model/types";
 import { createLibraryView } from "./views/library";
 import { createTopbar } from "./views/topbar";
 
@@ -146,25 +147,38 @@ const renderBackend = () => {
   updateDialog.render(backend.update, backend.current_version);
 };
 
-const applyBackendSnapshot = (next: AppSnapshot | null) => {
-  if (!next) return;
-  const prevUpdate = backend ? backend.update : pendingUpdate;
-  backend = prevUpdate ? { ...next, update: prevUpdate } : next;
+const applyBackendSnapshot = (next: AppSnapshot) => {
+  // Settings commands can finish after a newer permission probe or capture.
+  backend = { ...next, permissions: backend?.permissions ?? next.permissions };
   renderBackend();
 };
 
+let permissionCheck = 0;
+const applyPermissions = (next: PermissionState | undefined) => {
+  if (!backend || !next) return;
+  if (
+    backend.permissions?.screen_capture === next.screen_capture &&
+    backend.permissions.accessibility === next.accessibility
+  ) return;
+  backend.permissions = next;
+  libraryView.render(library, backend);
+  settingsDialog.render(backend, prefs);
+};
+
 const checkPermissionsLive = async (silent: boolean) => {
+  const check = ++permissionCheck;
   try {
     const next = await api.checkPermissions();
-    applyBackendSnapshot(next);
+    if (check === permissionCheck) applyPermissions(next.permissions);
   } catch (err) {
     if (!silent) throw err;
   }
 };
 
 const authorizePermissionLive = async (permission: "screen_capture" | "accessibility") => {
+  const check = ++permissionCheck;
   const next = await api.authorizePermission(permission);
-  applyBackendSnapshot(next);
+  if (check === permissionCheck) applyPermissions(next.permissions);
 };
 
 const openSystemSettingsPane = (pane: "screen_capture" | "accessibility") => {
@@ -253,10 +267,7 @@ const settingsDialog = createSettingsDialog(t, {
     applyHeaderStyle(style);
     void api
       .setHeader(style)
-      .then((next) => {
-        backend = next;
-        renderBackend();
-      })
+      .then(applyBackendSnapshot)
       .catch(() => {});
   },
   onResetWindow: () => {
@@ -273,19 +284,13 @@ const settingsDialog = createSettingsDialog(t, {
   onTrayChange: (enabled) => {
     void api
       .setTray(enabled)
-      .then((next) => {
-        backend = next;
-        renderBackend();
-      })
+      .then(applyBackendSnapshot)
       .catch((e) => settingsDialog.showToast(t("actionFailed", { msg: String(e) })));
   },
   onLoginChange: (enabled) => {
     void api
       .setLogin(enabled)
-      .then((next) => {
-        backend = next;
-        renderBackend();
-      })
+      .then(applyBackendSnapshot)
       .catch((e) => {
         renderBackend();
         settingsDialog.showToast(t("actionFailed", { msg: String(e) }));
@@ -294,10 +299,7 @@ const settingsDialog = createSettingsDialog(t, {
   onAutoFallbackChange: (enabled) => {
     void api
       .setAutoFallback(enabled)
-      .then((next) => {
-        backend = next;
-        renderBackend();
-      })
+      .then(applyBackendSnapshot)
       .catch(() => {});
   },
   onShortcutRecording: (active) => {
@@ -305,20 +307,17 @@ const settingsDialog = createSettingsDialog(t, {
   },
   onSetShortcut: async (action, value) => {
     const next = await api.setShortcut(action, value);
-    backend = next;
-    renderBackend();
+    applyBackendSnapshot(next);
   },
   onRestoreShortcut: async (action) => {
     const next = await api.restoreDefaultShortcut(action);
-    backend = next;
-    renderBackend();
+    applyBackendSnapshot(next);
   },
   onRetentionChange: (days, maxMb) => {
     void api
       .setRetention(days, maxMb)
       .then((next) => {
-        backend = next;
-        renderBackend();
+        applyBackendSnapshot(next);
         refreshLibrary();
       })
       .catch(() => {});
@@ -335,10 +334,7 @@ const settingsDialog = createSettingsDialog(t, {
   onControlSnapChange: (enabled) => {
     void api
       .setControlSnap(enabled)
-      .then((next) => {
-        backend = next;
-        renderBackend();
-      })
+      .then(applyBackendSnapshot)
       .catch(() => {});
   },
   onCheckPermissions: checkPermissionsLive,
@@ -355,13 +351,11 @@ const settingsDialog = createSettingsDialog(t, {
       libreEndpoint,
       targetLang,
     );
-    backend = next;
-    renderBackend();
+    applyBackendSnapshot(next);
   },
   onSaveApiKey: async (apiKey) => {
     const next = await api.setTranslateApiKey(apiKey);
-    backend = next;
-    renderBackend();
+    applyBackendSnapshot(next);
   },
   onCheckUpdate: async () => {
     try {
@@ -486,21 +480,17 @@ const unlistenShortcut = onShortcutTrigger(() => {
 });
 
 const onWindowFocus = () => {
-  if (
-    !settingsDialog.dialog.open &&
-    backend?.platform === "macos" &&
-    (!backend.permissions?.screen_capture || !backend.permissions?.accessibility)
-  ) {
+  if (!settingsDialog.dialog.open && backend?.platform === "macos") {
     void checkPermissionsLive(true);
   }
 };
 window.addEventListener("focus", onWindowFocus);
 
-const unlistenLibrary = onLibraryChanged(() => {
-  refreshLibrary();
-  if (backend?.platform === "macos" && !backend.permissions?.screen_capture) {
-    void checkPermissionsLive(true);
-  }
+const unlistenLibrary = onLibraryChanged(refreshLibrary);
+const unlistenCaptureAccess = onScreenCaptureAccess((screen_capture) => {
+  if (backend?.platform !== "macos" || !backend.permissions) return;
+  ++permissionCheck;
+  applyPermissions({ ...backend.permissions, screen_capture });
 });
 
 const onLangChange = () => syncDocumentMeta(true);
@@ -512,8 +502,7 @@ const stopUpdateLifecycle = startUpdateLifecycle<UpdateState>({
       if (!next) return null;
       const prevUpdate = backend ? backend.update : pendingUpdate;
       pendingUpdate = null;
-      backend = prevUpdate ? { ...next, update: prevUpdate } : next;
-      renderBackend();
+      applyBackendSnapshot(prevUpdate ? { ...next, update: prevUpdate } : next);
       void api.setLanguage(locale).catch(() => {});
       return next.update;
     }),
@@ -547,6 +536,7 @@ window.addEventListener(
     void unlistenSize.then((fn) => fn());
     void unlistenShortcut.then((fn) => fn());
     void unlistenLibrary.then((fn) => fn());
+    void unlistenCaptureAccess.then((fn) => fn());
   },
   { once: true },
 );

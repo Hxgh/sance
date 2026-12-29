@@ -11,8 +11,15 @@ mkdir -p "$out"
 tmp="$(mktemp -d "$out/.build-icons.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
+# Rasterize each rounded plate once at 4x before deriving the small sizes.
+png=(-depth 8 -define png:exclude-chunks=date,time,pHYs)
+for icon in icon-mac icon-win; do
+  magick -background none -density 384 "$src/$icon.svg" -filter box -resize 1024x1024 \
+    "${png[@]}" "PNG32:$tmp/$icon.png"
+done
+
 render() {
-  magick -background none "$src/$1.svg" -resize "${2}x${2}" -depth 8 -define png:exclude-chunks=date,time "PNG32:$3"
+  magick "$tmp/$1.png" -resize "${2}x${2}" "${png[@]}" "PNG32:$3"
 }
 
 for size in 32 128; do
@@ -20,7 +27,9 @@ for size in 32 128; do
 done
 render icon-mac 256 "$out/128x128@2x.png"
 render icon-mac 512 "$out/icon.png"
-render tray-template 36 "$out/tray-template.png"
+# Sample the axis-aligned template at pixel centers, not both ends of each edge.
+magick -background none -density 768 "$src/tray-template.svg" -filter point -resize 36x36 \
+  "${png[@]}" "PNG32:$out/tray-template.png"
 
 frames=()
 for size in 16 24 32 48 64 128 256; do

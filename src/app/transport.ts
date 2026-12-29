@@ -116,6 +116,10 @@ export function onShortcutTrigger(cb: (action: ShortcutAction) => void): Promise
   });
 }
 
+export function onScreenCaptureAccess(cb: (granted: boolean) => void): Promise<UnlistenFn> {
+  return listen<boolean>("sance-screen-capture-access", ({ payload }) => cb(payload));
+}
+
 export function onLibraryChanged(cb: (revision: number) => void): Promise<UnlistenFn> {
   return listen<number>("sance-library-changed", ({ payload }) => {
     cb(typeof payload === "number" ? payload : 0);

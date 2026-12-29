@@ -87,12 +87,12 @@ export function svgIcon(paths: string[], viewBox = "0 0 24 24", fill = false): S
 
 export function brandMark(): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", "0 0 64 64");
+  svg.setAttribute("viewBox", "3 3 58 58");
   svg.setAttribute("aria-hidden", "true");
   svg.setAttribute("fill", "currentColor");
   const p1 = document.createElementNS(SVG_NS, "path");
   p1.setAttribute("d", "M8 10H44V22H20V42H8Z");
-  p1.setAttribute("fill-opacity", "0.44");
+  p1.setAttribute("fill-opacity", "0.72");
   const p2 = document.createElementNS(SVG_NS, "path");
   p2.setAttribute("d", "M56 54H20V42H44V22H56Z");
   svg.append(p1, p2);

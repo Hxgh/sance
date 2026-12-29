@@ -4,70 +4,58 @@
 #import <unistd.h>
 
 static SNCaptureSession *current; // main queue only
-static _Atomic BOOL gScreenCaptureVerified = NO;
+// Only bridge a stale negative preflight after an actual grant. Once preflight
+// catches up, a later revocation must not be hidden by an old successful capture.
+static atomic_bool verifiedWhilePreflightPending = false;
 
-BOOL SNIsScreenCaptureVerified(void) { return atomic_load(&gScreenCaptureVerified); }
-void SNMarkScreenCaptureVerified(BOOL verified) { atomic_store(&gScreenCaptureVerified, verified); }
-
-static NSArray *onScreenWindows(void) {
-    return CFBridgingRelease(CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+bool sn_screen_capture_access(void) {
+    if (!CGPreflightScreenCaptureAccess())
+        return atomic_load(&verifiedWhilePreflightPending);
+    atomic_store(&verifiedWhilePreflightPending, false);
+    return true;
 }
 
-BOOL SNHasScreenCapturePermission(void) {
-    if (CGPreflightScreenCaptureAccess() || SNIsScreenCaptureVerified())
-        return YES;
+static void captureGranted(void) {
+    atomic_store(&verifiedWhilePreflightPending, !CGPreflightScreenCaptureAccess());
+}
 
-    // Other apps' titles are redacted without access. Never cache this passive signal.
-    NSArray *excluded = @[ @"Window Server", @"Dock", @"Control Center", @"Notification Center",
-                           @"Spotlight", @"SystemUIServer", @"loginwindow" ];
-    for (NSDictionary *w in onScreenWindows()) {
-        NSString *owner = w[(__bridge id)kCGWindowOwnerName];
-        NSString *title = w[(__bridge id)kCGWindowName];
-        if ([w[(__bridge id)kCGWindowLayer] intValue] == 0 &&
-            [w[(__bridge id)kCGWindowOwnerPID] intValue] != getpid() &&
-            [w[(__bridge id)kCGWindowAlpha] doubleValue] > 0.01 &&
-            ![excluded containsObject:owner] && title.length > 0)
-            return YES;
-    }
-    return NO;
+static BOOL captureDenied(NSError *error) {
+    if (![error.domain isEqualToString:SCStreamErrorDomain] || error.code != SCStreamErrorUserDeclined)
+        return NO;
+    atomic_store(&verifiedWhilePreflightPending, false);
+    return YES;
 }
 
 id SNRequestScreenCapture(void) {
-    if (SNHasScreenCapturePermission()) {
-        SNMarkScreenCaptureVerified(YES);
+    if (sn_screen_capture_access())
+        return @YES;
+    if (CGRequestScreenCaptureAccess()) {
+        captureGranted();
         return @YES;
     }
-    CGRequestScreenCaptureAccess();
-    // On macOS 15+, CGPreflightScreenCaptureAccess can stay cached as NO inside a running process
-    // even after TCC grants ScreenCaptureKit access; probe SCShareableContent off the main thread.
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block BOOL granted = NO;
+    // Only an explicit user request may prompt. The settings panel rechecks
+    // asynchronously; a slow reply is not a denial.
     [SCShareableContent
         getShareableContentExcludingDesktopWindows:NO
                                onScreenWindowsOnly:YES
                                  completionHandler:^(SCShareableContent *content, NSError *error) {
-                                   if (!error && content.displays.count > 0) {
-                                       granted = YES;
+                                   if (!error && content.displays.count) {
+                                       captureGranted();
+                                   } else if (captureDenied(error)) {
+                                       dispatch_async(dispatch_get_main_queue(), ^{
+                                         if (!sn_screen_capture_access())
+                                             SNOpenPrivacyPane(@"ScreenCapture");
+                                       });
                                    }
-                                   dispatch_semaphore_signal(sem);
                                  }];
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2000 * NSEC_PER_MSEC)) == 0 &&
-        granted) {
-        SNMarkScreenCaptureVerified(YES);
-        return @YES;
-    }
-    if (SNHasScreenCapturePermission())
-        return @YES;
-    dispatch_async(dispatch_get_main_queue(), ^{
-      SNOpenPrivacyPane(@"ScreenCapture");
-    });
-    return @NO;
+    return @YES;
 }
 
 static NSArray *windows(void) {
+    NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
     NSMutableArray *result = [NSMutableArray array];
-    for (NSDictionary *w in onScreenWindows()) {
+    for (NSDictionary *w in list) {
         NSNumber *pid = w[(__bridge id)kCGWindowOwnerPID];
         CGRect r;
         if (pid.intValue == getpid() || [w[(__bridge id)kCGWindowAlpha] doubleValue] <= 0.01 ||
@@ -136,13 +124,8 @@ static NSData *pixels(CGImageRef image) {
         getShareableContentExcludingDesktopWindows:NO
                                onScreenWindowsOnly:YES
                                  completionHandler:^(SCShareableContent *content, NSError *error) {
-                                   if (!content.displays.count) {
-                                       BOOL denied =
-                                           ([error.domain isEqualToString:SCStreamErrorDomain] &&
-                                            error.code == SCStreamErrorUserDeclined) ||
-                                           !CGPreflightScreenCaptureAccess();
-                                       if (denied)
-                                           SNMarkScreenCaptureVerified(NO);
+                                   if (error || !content.displays.count) {
+                                       BOOL denied = captureDenied(error);
                                        NSString *reason =
                                            denied ? @"permission_denied:screen_capture"
                                                   : (error.localizedDescription ?: @"no_displays");
@@ -151,7 +134,6 @@ static NSData *pixels(CGImageRef image) {
                                        });
                                        return;
                                    }
-                                   SNMarkScreenCaptureVerified(YES);
                                    NSMutableArray *excluded = [NSMutableArray array];
                                    for (SCWindow *w in content.windows)
                                        if (w.owningApplication.processID == getpid())
@@ -183,14 +165,16 @@ static NSData *pixels(CGImageRef image) {
                                                     if (!self.active)
                                                         return;
                                                     if (!ok) {
-                                                        [self
-                                                            finish:SNError(failure.localizedDescription
-                                                                               ?: @"display_capture_failed")];
+                                                        NSString *reason = captureDenied(failure)
+                                                            ? @"permission_denied:screen_capture"
+                                                            : (failure.localizedDescription ?: @"display_capture_failed");
+                                                        [self finish:SNError(reason)];
                                                         return;
                                                     }
                                                     frames[key] = data;
                                                     sizes[key] = [NSValue valueWithSize:NSMakeSize(w, h)];
                                                     if (frames.count == content.displays.count) {
+                                                        captureGranted();
                                                         SNEmit(ctx, @{
                                                             @"kind" : @"frozen",
                                                             @"candidates" : self.windows
@@ -213,7 +197,7 @@ id SNCapture(NSDictionary *a) {
         current = [SNCaptureSession new];
         current.session = session;
         current.ctx = [a[@"ctx"] unsignedLongLongValue];
-        current.ax = [a[@"ax"] boolValue] && AXIsProcessTrusted();
+        current.ax = [a[@"ax"] boolValue] && sn_accessibility_access();
         [current start];
         return @YES;
     }

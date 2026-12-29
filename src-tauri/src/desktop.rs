@@ -1205,6 +1205,14 @@ fn finish_capture(c: &DesktopCtx, session: u64) -> bool {
     let mut current = c.active_capture_session.lock().unwrap();
     current.take_if(|s| *s == session).is_some()
 }
+fn capture_access_changed(app: &AppHandle, c: &DesktopCtx, granted: bool) {
+    if !granted {
+        let _ = c.shell.open_or_focus(app);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("sance-screen-capture-access", granted);
+    }
+}
 fn shortcut(app: &AppHandle, c: &DesktopCtx, action: ShortcutAction) -> Result<(), String> {
     match action {
         ShortcutAction::Capture => {
@@ -1220,7 +1228,7 @@ fn shortcut(app: &AppHandle, c: &DesktopCtx, action: ShortcutAction) -> Result<(
             if let Err(code) = c.platform.start_capture(session, snap, sink(app)) {
                 finish_capture(c, session);
                 if code == "permission_denied:screen_capture" {
-                    let _ = c.shell.open_or_focus(app);
+                    capture_access_changed(app, c, false);
                 }
                 return Err(code);
             }
@@ -1267,6 +1275,7 @@ fn mark_closed(c: &DesktopCtx, id: &str) -> Result<(), String> {
 fn handle_native_event(app: &AppHandle, c: &DesktopCtx, event: NativeEvent) -> Result<(), String> {
     match event {
         NativeEvent::Frozen(_) => {
+            capture_access_changed(app, c, true);
             changed(app, c);
         }
         NativeEvent::CaptureCommitted {
@@ -1317,7 +1326,7 @@ fn handle_native_event(app: &AppHandle, c: &DesktopCtx, event: NativeEvent) -> R
             if session.is_some_and(|s| finish_capture(c, s))
                 && code == "permission_denied:screen_capture"
             {
-                let _ = c.shell.open_or_focus(app);
+                capture_access_changed(app, c, false);
             }
         }
         NativeEvent::Pin {
@@ -1942,6 +1951,27 @@ pub async fn install_update(
 mod tests {
     use super::*;
     use crate::core::history::tests::sample;
+
+    #[test]
+    fn tray_template_is_centered_and_legible_at_18pt() {
+        let icon = image::load_from_memory(include_bytes!("../icons/tray-template.png"))
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(icon.dimensions(), (36, 36));
+        let mut bounds = (36, 36, 0, 0);
+        for (x, y, pixel) in icon.enumerate_pixels() {
+            if pixel[3] >= 128 {
+                bounds.0 = bounds.0.min(x);
+                bounds.1 = bounds.1.min(y);
+                bounds.2 = bounds.2.max(x);
+                bounds.3 = bounds.3.max(y);
+            }
+        }
+        assert_eq!(bounds, (3, 4, 32, 31));
+        assert!(icon.get_pixel(6, 8)[3] >= 180);
+        assert_eq!(icon.get_pixel(18, 18)[3], 0);
+        assert_eq!(icon.get_pixel(29, 28)[3], 255);
+    }
 
     #[test]
     fn tray_is_localized_and_never_previews_text() {
