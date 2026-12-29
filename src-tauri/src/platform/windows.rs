@@ -25,6 +25,7 @@ mod inspector;
 mod overlay;
 mod pin;
 mod recognition;
+mod recording;
 mod system;
 
 #[derive(Default)]
@@ -326,7 +327,6 @@ impl WindowsPlatform {
     }
 }
 
-impl super::RecordingBackend for WindowsPlatform {}
 impl WindowsPlatform {
     pub fn copy_file_to_clipboard(&self, path: &std::path::Path) -> Result<(), String> {
         system::copy_file(path)

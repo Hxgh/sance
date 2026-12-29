@@ -256,7 +256,7 @@ impl Overlay {
                 })
             })?;
         let b = area(self.desktop.frozen.frames[i].bounds);
-        let width = (440. * self.desktop.scales[i]) as i32;
+        let width = ((528. * self.desktop.scales[i]) as i32).min(b.right - b.left);
         let y = if r.bottom + 40 < b.bottom {
             r.bottom + 6
         } else {
@@ -354,12 +354,13 @@ impl Overlay {
                 } else {
                     format!("贴图 {}", self.pin_shortcut)
                 };
-                let labels: [String; 5] = if self.english {
+                let labels: [String; 6] = if self.english {
                     [
                         "Copy Enter".into(),
                         pin_label,
                         "Save Ctrl+S".into(),
                         "OCR".into(),
+                        "Record".into(),
                         "Cancel Esc".into(),
                     ]
                 } else {
@@ -368,10 +369,11 @@ impl Overlay {
                         pin_label,
                         "保存 Ctrl+S".into(),
                         "OCR".into(),
+                        "录制".into(),
                         "取消 Esc".into(),
                     ]
                 };
-                let width = (t.right - t.left) / 5;
+                let width = (t.right - t.left) / 6;
                 for (k, s) in labels.iter().enumerate() {
                     label(
                         dc,
@@ -484,7 +486,33 @@ fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
             if let Some((_, t)) = o.toolbar()
                 && contains(t, p)
             {
-                let k = ((p.x - t.left) * 5 / (t.right - t.left)) as usize;
+                let k = ((p.x - t.left) * 6 / (t.right - t.left)) as usize;
+                if k == TOOLS.len() {
+                    let rect = o.selection;
+                    let r = area(rect);
+                    let frame = o.desktop.frozen.frames.iter().find(|f| {
+                        let b = area(f.bounds);
+                        rect.width >= 16.
+                            && rect.height >= 16.
+                            && r.left >= b.left
+                            && r.right <= b.right
+                            && r.top >= b.top
+                            && r.bottom <= b.bottom
+                    })?;
+                    let event = NativeEvent::RecordingRequested {
+                        session,
+                        rect,
+                        display_id: Some(frame.display_id.clone()),
+                        source_app: resolve_source_app(&o.desktop.frozen.candidates, rect),
+                    };
+                    let sink = o.sink.clone();
+                    recording::ENGLISH.set(o.english);
+                    drop(o);
+                    ACTIVE.replace(None);
+                    drop(active);
+                    emit(&sink, event);
+                    return Some(0);
+                }
                 done = Some(TOOLS.get(k).map(|v| v.1));
             } else {
                 if !o.locked && (o.point.x != p.x || o.point.y != p.y) {

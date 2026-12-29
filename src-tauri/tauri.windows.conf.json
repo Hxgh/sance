@@ -1,4 +1,8 @@
 {
+  "bundle": {
+    "resources": [],
+    "windows": { "nsis": { "installerHooks": "nsis/hooks.nsh" } }
+  },
   "app": {
     "windows": [
       {
