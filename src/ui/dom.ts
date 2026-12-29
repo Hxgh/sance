@@ -34,16 +34,11 @@ export function brandMark(): SVGSVGElement {
   svg.setAttribute("aria-hidden", "true");
   svg.setAttribute("fill", "currentColor");
   const p1 = document.createElementNS(SVG_NS, "path");
-  p1.setAttribute("d", "M10 10H28V16H16V28H10Z");
+  p1.setAttribute("d", "M8 10H44V22H20V42H8Z");
+  p1.setAttribute("fill-opacity", "0.44");
   const p2 = document.createElementNS(SVG_NS, "path");
-  p2.setAttribute("d", "M54 54H36V48H48V36H54Z");
-  const r = document.createElementNS(SVG_NS, "rect");
-  r.setAttribute("x", "22");
-  r.setAttribute("y", "22");
-  r.setAttribute("width", "20");
-  r.setAttribute("height", "20");
-  r.setAttribute("rx", "2.5");
-  svg.append(p1, p2, r);
+  p2.setAttribute("d", "M56 54H20V42H44V22H56Z");
+  svg.append(p1, p2);
   return svg;
 }
 
