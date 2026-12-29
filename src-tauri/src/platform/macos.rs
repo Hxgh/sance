@@ -1,7 +1,4 @@
-use super::{CaptureBackend, CapturedFrame, OcrProvider, OcrResult, PinWindowBackend};
-use crate::core::history::TransformState;
-use crate::core::snap::{LogicalRect, SnapCandidate};
-
+use super::*;
 /// macOS native adapter boundary:
 /// - Capture: ScreenCaptureKit / CGWindowListCopyWindowInfo
 /// - Pin window: NSPanel (borderless, nonactivatingPanel, floating, canJoinAllSpaces)
@@ -10,35 +7,53 @@ use crate::core::snap::{LogicalRect, SnapCandidate};
 pub struct MacosPlatform;
 
 impl CaptureBackend for MacosPlatform {
-    fn list_window_candidates(&self) -> Result<Vec<SnapCandidate>, String> {
-        Err("not_implemented".to_owned())
+    fn start_capture(&self, _: u64, _: bool, _: EventSink) -> Result<(), String> {
+        Err("not_implemented".into())
     }
-
-    fn capture_region(&self, _rect: LogicalRect) -> Result<CapturedFrame, String> {
-        Err("not_implemented".to_owned())
+    fn cancel_capture(&self, _: u64) -> Result<(), String> {
+        Err("not_implemented".into())
     }
 }
-
 impl PinWindowBackend for MacosPlatform {
-    fn open_pin(&self, _id: &str, _png_bytes: &[u8], _rect: LogicalRect) -> Result<(), String> {
-        Err("not_implemented".to_owned())
+    fn open_pin(&self, _: PinSpec, _: EventSink) -> Result<(), String> {
+        Err("not_implemented".into())
     }
-
-    fn apply_transform(&self, _id: &str, _transform: TransformState) -> Result<(), String> {
-        Err("not_implemented".to_owned())
+    fn patch_pin(&self, _: &str, _: u64, _: PinPatch) -> Result<(), String> {
+        Err("not_implemented".into())
     }
-
-    fn set_click_through(&self, _id: &str, _enabled: bool) -> Result<(), String> {
-        Err("not_implemented".to_owned())
-    }
-
-    fn close_pin(&self, _id: &str) -> Result<(), String> {
-        Err("not_implemented".to_owned())
+    fn close_pin(&self, _: &str, _: u64) -> Result<(), String> {
+        Err("not_implemented".into())
     }
 }
-
 impl OcrProvider for MacosPlatform {
-    fn recognize(&self, _png_bytes: &[u8], _languages: &[String]) -> Result<OcrResult, String> {
-        Err("not_implemented".to_owned())
+    fn recognize(&self, _: &Raster, _: &[String]) -> Result<OcrResult, String> {
+        Err("not_implemented".into())
+    }
+}
+impl ClipboardProvider for MacosPlatform {
+    fn read_clipboard(&self) -> Result<Option<ClipboardPayload>, String> {
+        Err("not_implemented".into())
+    }
+    fn write_clipboard(&self, _: &ClipboardPayload) -> Result<(), String> {
+        Err("not_implemented".into())
+    }
+}
+impl SecretStore for MacosPlatform {
+    fn read_secret(&self, _: &str) -> Result<Option<String>, String> {
+        Err("not_implemented".into())
+    }
+    fn write_secret(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+        Err("not_implemented".into())
+    }
+}
+impl PermissionService for MacosPlatform {
+    fn permissions(&self) -> PermissionState {
+        PermissionState::default()
+    }
+    fn request_screen_capture(&self) -> Result<(), String> {
+        Err("not_implemented".into())
+    }
+    fn request_accessibility(&self) -> Result<(), String> {
+        Err("not_implemented".into())
     }
 }

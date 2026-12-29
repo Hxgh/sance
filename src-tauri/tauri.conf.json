@@ -10,6 +10,7 @@
   },
   "bundle": {
     "active": true,
+    "macOS": { "minimumSystemVersion": "15.0" },
     "targets": "all",
     "icon": [
       "icons/32x32.png",
@@ -22,7 +23,7 @@
   "app": {
     "withGlobalTauri": true,
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'",
+      "csp": "default-src 'self'; img-src 'self' data: asset: http://asset.localhost sance-media: http://sance-media.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'",
       "capabilities": [
         {
           "identifier": "main-capability",

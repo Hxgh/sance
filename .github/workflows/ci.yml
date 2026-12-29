@@ -44,7 +44,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: Hxgh/tauri-kit
-          ref: e96768cf42a546c00f48cdc80547987eb0e97d87
+          ref: e9f9aaaea0e6451b22b6f09d97a966cd12d14f5b
           path: _tauri-kit
           persist-credentials: false
 
@@ -73,6 +73,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
       NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

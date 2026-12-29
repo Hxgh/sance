@@ -1,9 +1,10 @@
 use crate::core::history::{
-    DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, DEFAULT_RETENTION_DAYS, HistoryStore, LibraryFilter,
-    LibrarySnapshot, RetentionPolicy,
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, DEFAULT_RETENTION_DAYS, LibraryFilter, LibrarySnapshot,
+    RetentionPolicy,
 };
 use crate::core::pin_state::PinRegistry;
 use crate::core::translate::{CustomTranslateKind, TranslateConfig};
+use crate::core::{media, storage::LibraryDb, translate::validate_endpoint};
 use crate::kit::hotkey::{ShortcutRuntime, ShortcutStatus};
 #[cfg(target_os = "macos")]
 use crate::kit::macos;
@@ -165,7 +166,7 @@ pub struct DesktopCtx {
     capture_hotkey: Arc<ShortcutRuntime>,
     pin_hotkey: Arc<ShortcutRuntime>,
     restore_hotkey: Arc<ShortcutRuntime>,
-    history: Mutex<HistoryStore>,
+    history: Mutex<LibraryDb>,
     pins: Mutex<PinRegistry>,
     updater: ManagerState,
 }
@@ -290,19 +291,18 @@ fn emit_shortcut_trigger(app: &AppHandle, action: ShortcutAction) {
     let _ = app.emit("sance-shortcut", ShortcutTriggerEvent { action });
 }
 
-fn validate_endpoint(endpoint: &str) -> Result<String, String> {
-    let trimmed = endpoint.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let allowed = lower.starts_with("https://")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost");
-    if !allowed {
-        return Err("invalid_endpoint".to_owned());
-    }
-    Ok(trimmed.to_owned())
+pub fn media_request(
+    app: &AppHandle,
+    request: tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let Some(ctx) = app.try_state::<DesktopCtx>() else {
+        return tauri::http::Response::builder()
+            .status(503)
+            .body(Vec::new())
+            .unwrap();
+    };
+    let history = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
+    media::handle(&history, &request)
 }
 
 pub fn setup(
@@ -314,7 +314,6 @@ pub fn setup(
     let data_dir = app.path().app_data_dir()?;
     let prefs_path = cfg_dir.join("settings.json");
     let bounds_path = cfg_dir.join("window.json");
-    let history_path = data_dir.join("library").join("index.json");
 
     let mut prefs: StoredPrefs = std::fs::read(&prefs_path)
         .ok()
@@ -368,12 +367,13 @@ pub fn setup(
     .with_minisign_pubkey(UPDATE_PUBKEY)
     .map_err(|e| tauri::Error::Io(std::io::Error::other(e)))?;
 
-    let mut history = HistoryStore::load(history_path);
     let pins = PinRegistry::default();
     let policy = retention_policy_from(&prefs);
-    if history.cleanup(now_epoch_secs(), &policy, &pins.active_ids()) > 0 {
-        let _ = history.persist();
-    }
+    let now = now_epoch_secs();
+    let history = LibraryDb::open(&data_dir, now, &policy).map_err(std::io::Error::other)?;
+    history
+        .cleanup(now, &policy, &pins.active_ids())
+        .map_err(std::io::Error::other)?;
 
     let capture_hotkey = ShortcutRuntime::new();
     let init_cap = capture_hotkey.init(
@@ -481,7 +481,11 @@ async fn make_snapshot(app: &AppHandle, ctx: &DesktopCtx) -> AppSnapshot {
     }
 }
 
-fn library_snapshot(ctx: &DesktopCtx, filter: LibraryFilter, search: &str) -> LibrarySnapshot {
+fn library_snapshot(
+    ctx: &DesktopCtx,
+    filter: LibraryFilter,
+    search: &str,
+) -> Result<LibrarySnapshot, String> {
     let policy = {
         let guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
         retention_policy_from(&guard)
@@ -701,7 +705,7 @@ pub fn list_library(
     ctx: State<'_, DesktopCtx>,
     filter: Option<LibraryFilter>,
     search: Option<String>,
-) -> LibrarySnapshot {
+) -> Result<LibrarySnapshot, String> {
     library_snapshot(
         &ctx,
         filter.unwrap_or_default(),
@@ -725,66 +729,54 @@ pub async fn set_retention(
         save_prefs(&ctx.prefs_path, &guard);
         retention_policy_from(&guard)
     };
-    let active_ids = ctx
-        .pins
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .active_ids();
     {
-        let mut history = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
-        if history.cleanup(now_epoch_secs(), &policy, &active_ids) > 0 {
-            let _ = history.persist();
+        let mut pins = ctx.pins.lock().unwrap_or_else(|e| e.into_inner());
+        let history = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
+        for id in history.cleanup(now_epoch_secs(), &policy, &pins.active_ids())? {
+            pins.remove_closed_id(&id)
         }
     }
     Ok(make_snapshot(&app, &ctx).await)
 }
 
 #[tauri::command]
-pub fn toggle_saved(ctx: State<'_, DesktopCtx>, id: String) -> LibrarySnapshot {
+pub fn toggle_saved(ctx: State<'_, DesktopCtx>, id: String) -> Result<LibrarySnapshot, String> {
     let policy = {
         let guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
         retention_policy_from(&guard)
     };
-    {
-        let mut history = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
-        if history
-            .toggle_saved(&id, now_epoch_secs(), &policy)
-            .is_some()
-        {
-            let _ = history.persist();
-        }
-    }
-    library_snapshot(&ctx, LibraryFilter::All, "")
-}
-
-#[tauri::command]
-pub fn delete_entry(ctx: State<'_, DesktopCtx>, id: String) -> LibrarySnapshot {
-    {
-        let mut pins = ctx.pins.lock().unwrap_or_else(|e| e.into_inner());
-        pins.close(&id);
-    }
-    {
-        let mut history = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
-        if history.delete(&id) {
-            let _ = history.persist();
-        }
-    }
-    library_snapshot(&ctx, LibraryFilter::All, "")
-}
-
-#[tauri::command]
-pub fn clear_unpinned_unsaved(ctx: State<'_, DesktopCtx>) -> usize {
-    let active_ids = ctx
-        .pins
+    ctx.history
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .active_ids();
-    let mut history = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
-    let removed = history.clear_unpinned_unsaved(&active_ids);
-    if removed > 0 {
-        let _ = history.persist();
+        .toggle_saved(&id, now_epoch_secs(), &policy)?;
+    library_snapshot(&ctx, LibraryFilter::All, "")
+}
+
+#[tauri::command]
+pub fn delete_entry(ctx: State<'_, DesktopCtx>, id: String) -> Result<LibrarySnapshot, String> {
+    {
+        let mut pins = ctx.pins.lock().unwrap_or_else(|e| e.into_inner());
+        ctx.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delete_entry(&id)?;
+        pins.forget(&id);
     }
-    removed
+    library_snapshot(&ctx, LibraryFilter::All, "")
+}
+
+#[tauri::command]
+pub fn clear_unpinned_unsaved(ctx: State<'_, DesktopCtx>) -> Result<usize, String> {
+    let mut pins = ctx.pins.lock().unwrap_or_else(|e| e.into_inner());
+    let removed = ctx
+        .history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_unpinned_unsaved(&pins.active_ids())?;
+    for id in &removed {
+        pins.remove_closed_id(id)
+    }
+    Ok(removed.len())
 }
 
 #[tauri::command]
@@ -817,7 +809,11 @@ pub async fn set_translate_config(
     custom_kind: CustomTranslateKind,
     custom_endpoint: String,
 ) -> Result<AppSnapshot, String> {
-    let endpoint = validate_endpoint(&custom_endpoint)?;
+    let endpoint = if custom_endpoint.trim().is_empty() {
+        String::new()
+    } else {
+        validate_endpoint(&custom_endpoint)?
+    };
     {
         let mut guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
         guard.translate.free_chain_enabled = free_chain_enabled;

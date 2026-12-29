@@ -40,6 +40,44 @@ pub struct PinRegistry {
 
 #[allow(dead_code)]
 impl PinRegistry {
+    pub fn get(&self, id: &str) -> Option<&PinRecord> {
+        self.active.get(id)
+    }
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut PinRecord> {
+        self.active.get_mut(id)
+    }
+    pub fn forget(&mut self, id: &str) -> bool {
+        let len = self.recently_closed.len();
+        self.remove_closed_id(id);
+        self.active.remove(id).is_some() || self.recently_closed.len() != len
+    }
+    pub fn remove_closed_id(&mut self, id: &str) {
+        self.recently_closed.retain(|p| p.history_id != id)
+    }
+    pub fn click_through_count(&self) -> usize {
+        self.active.values().filter(|p| p.click_through).count()
+    }
+    pub fn update_geometry(&mut self, id: &str, x: f64, y: f64, scale: f64) -> bool {
+        let Some(p) = self.get_mut(id) else {
+            return false;
+        };
+        (p.x, p.y, p.scale) = (x, y, scale);
+        true
+    }
+    pub fn update_opacity(&mut self, id: &str, opacity: f64) -> bool {
+        let Some(p) = self.get_mut(id) else {
+            return false;
+        };
+        p.opacity = opacity.clamp(0., 1.);
+        true
+    }
+    pub fn update_transform(&mut self, id: &str, t: TransformState) -> bool {
+        let Some(p) = self.get_mut(id) else {
+            return false;
+        };
+        p.transform = t;
+        true
+    }
     pub fn active_ids(&self) -> HashSet<String> {
         self.active.keys().cloned().collect()
     }
@@ -70,6 +108,7 @@ impl PinRegistry {
     }
 
     pub fn insert(&mut self, record: PinRecord) {
+        self.remove_closed_id(&record.history_id);
         self.active.insert(record.history_id.clone(), record);
     }
 
@@ -113,6 +152,14 @@ impl PinRegistry {
 mod tests {
     use super::*;
 
+    #[test]
+    fn forget_prevents_restore() {
+        let mut r = PinRegistry::default();
+        r.insert(PinRecord::new("a".into(), 0., 0.));
+        r.close("a");
+        assert!(r.forget("a"));
+        assert!(r.pop_recently_closed().is_none());
+    }
     #[test]
     fn stagger_avoids_overlapping_pins() {
         let mut reg = PinRegistry::default();

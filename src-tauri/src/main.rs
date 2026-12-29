@@ -48,6 +48,9 @@ fn main() {
     let autostart_launch = std::env::args().any(|a| a == "--autostart");
 
     let app = tauri::Builder::default()
+        .register_uri_scheme_protocol("sance-media", |ctx, req| {
+            desktop::media_request(ctx.app_handle(), req)
+        })
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(move |app| {
             desktop::setup(app.handle(), Some(instance.clone()), autostart_launch)?;
@@ -87,4 +90,32 @@ fn main() {
     app.run(|app_handle, event| {
         desktop::handle_run_event(app_handle, &event);
     });
+}
+#[cfg(all(test, unix))]
+#[test]
+fn media_rejects_symlink() {
+    use crate::core::{
+        frame::new_entry_id,
+        history::{RetentionPolicy, tests::sample},
+        media,
+        storage::LibraryDb,
+    };
+    let dir = std::env::temp_dir().join(new_entry_id());
+    let db = LibraryDb::open(&dir, 1, &RetentionPolicy::default()).unwrap();
+    let id = new_entry_id();
+    db.insert_entry(&sample(&id, 1, 1), Some(b"original"), None)
+        .unwrap();
+    let root = db.root().unwrap();
+    std::os::unix::fs::symlink(
+        root.join(format!("originals/{id}.png")),
+        root.join(format!("thumbs/{id}.png")),
+    )
+    .unwrap();
+    let req = tauri::http::Request::builder()
+        .uri(format!("sance-media://localhost/thumb-{id}.png"))
+        .body(vec![])
+        .unwrap();
+    assert_eq!(media::handle(&db, &req).status(), 404);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }

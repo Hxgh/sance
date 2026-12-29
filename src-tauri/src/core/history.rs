@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+fn opaque() -> f64 {
+    1.0
+}
 pub const DEFAULT_RETENTION_DAYS: u32 = 7;
 pub const DEFAULT_MAX_BYTES: u64 = 500 * 1024 * 1024;
 pub const DEFAULT_MAX_ITEMS: usize = 500;
@@ -69,6 +72,24 @@ impl RetentionPolicy {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryEntry {
+    #[serde(default)]
+    pub payload: Option<String>,
+    #[serde(default)]
+    pub qr_payloads: Vec<String>,
+    #[serde(default)]
+    pub ocr_transform_key: Option<String>,
+    #[serde(default)]
+    pub display_key: Option<String>,
+    #[serde(default)]
+    pub base_width: Option<f64>,
+    #[serde(default)]
+    pub base_height: Option<f64>,
+    #[serde(default)]
+    pub click_through: bool,
+    #[serde(default)]
+    pub translate_target_lang: Option<String>,
+    #[serde(default = "opaque")]
+    pub opacity: f64,
     pub id: String,
     pub created_at: u64,
     pub closed_at: Option<u64>,
@@ -103,7 +124,6 @@ pub struct LibraryEntryView {
     #[serde(flatten)]
     pub entry: HistoryEntry,
     pub is_pinned: bool,
-    pub click_through: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -111,6 +131,7 @@ pub struct LibrarySnapshot {
     pub entries: Vec<LibraryEntryView>,
     pub total_bytes: u64,
     pub total_count: usize,
+    pub click_through_count: usize,
     pub pinned_count: usize,
     pub saved_count: usize,
     pub retention_days: Option<u32>,
@@ -119,8 +140,8 @@ pub struct LibrarySnapshot {
 
 #[derive(Default)]
 pub struct HistoryStore {
-    index_path: Option<PathBuf>,
-    entries: Vec<HistoryEntry>,
+    pub(super) index_path: Option<PathBuf>,
+    pub(super) entries: Vec<HistoryEntry>,
 }
 
 #[allow(dead_code)]
@@ -214,19 +235,28 @@ impl HistoryStore {
 
         let mut total_bytes: u64 = self.entries.iter().map(|e| e.file_size).sum();
         if self.entries.len() > policy.max_items || total_bytes > policy.max_bytes {
-            // Entries are sorted newest-first; evict oldest unprotected entries first.
-            let mut idx = self.entries.len();
-            while idx > 0
-                && (self.entries.len() > policy.max_items || total_bytes > policy.max_bytes)
-            {
-                idx -= 1;
-                let protected =
-                    self.entries[idx].is_saved || active_ids.contains(&self.entries[idx].id);
-                if !protected {
-                    total_bytes = total_bytes.saturating_sub(self.entries[idx].file_size);
-                    self.entries.remove(idx);
+            let mut order: Vec<_> = self
+                .entries
+                .iter()
+                .filter(|e| !e.is_saved && !active_ids.contains(&e.id))
+                .collect();
+            order.sort_by_key(|e| {
+                (
+                    e.closed_at.or(e.expires_at).unwrap_or(e.created_at),
+                    e.created_at,
+                )
+            });
+            let mut evict = HashSet::new();
+            for e in order {
+                if self.entries.len() - evict.len() <= policy.max_items
+                    && total_bytes <= policy.max_bytes
+                {
+                    break;
                 }
+                total_bytes = total_bytes.saturating_sub(e.file_size);
+                evict.insert(e.id.clone());
             }
+            self.entries.retain(|e| !evict.contains(&e.id));
         }
 
         before - self.entries.len()
@@ -240,7 +270,7 @@ impl HistoryStore {
         click_through_ids: &HashSet<String>,
         policy: &RetentionPolicy,
     ) -> LibrarySnapshot {
-        let needle = search.trim().to_ascii_lowercase();
+        let needle = search.trim().to_lowercase();
         let mut entries = Vec::new();
         let mut pinned_count = 0usize;
         let mut saved_count = 0usize;
@@ -282,9 +312,11 @@ impl HistoryStore {
             }
 
             entries.push(LibraryEntryView {
-                entry: e.clone(),
+                entry: HistoryEntry {
+                    click_through: click_through_ids.contains(&e.id),
+                    ..e.clone()
+                },
                 is_pinned,
-                click_through: click_through_ids.contains(&e.id),
             });
         }
 
@@ -292,6 +324,7 @@ impl HistoryStore {
             entries,
             total_bytes,
             total_count: self.entries.len(),
+            click_through_count: click_through_ids.intersection(active_ids).count(),
             pinned_count,
             saved_count,
             retention_days: policy.days,
@@ -311,10 +344,10 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn sample(id: &str, created_at: u64, size: u64) -> HistoryEntry {
+    pub(crate) fn sample(id: &str, created_at: u64, size: u64) -> HistoryEntry {
         HistoryEntry {
             id: id.to_owned(),
             created_at,
@@ -334,6 +367,15 @@ mod tests {
             last_y: None,
             last_scale: Some(1.0),
             thumb_path: None,
+            payload: None,
+            qr_payloads: vec![],
+            ocr_transform_key: None,
+            display_key: None,
+            base_width: None,
+            base_height: None,
+            opacity: 1.,
+            click_through: false,
+            translate_target_lang: None,
         }
     }
 
