@@ -79,8 +79,8 @@ static void testHover(SNOverlay *view) {
 }
 
 static void testRedaction(SNOverlay *view) {
-    assert(mosaicBlockForStrength(.15) == 8 && mosaicBlockForStrength(.32) == 12 &&
-           mosaicBlockForStrength(1) == 22);
+    assert(mosaicBlockForStrength(.15) == 9 && mosaicBlockForStrength(.32) == 13 &&
+           mosaicBlockForStrength(1) == 24);
     SNCaptureSession *s = view.capture;
     s.selection = view.screen;
     s.mosaicStyle = SNRedactFrosted;
@@ -116,8 +116,32 @@ static void testRedaction(SNOverlay *view) {
     for (size_t i = 3; i < preview.length; i += 4)
         p[i] = 255;
     assert([preview isEqualToData:baked]);
-    assert(p[0] < 16 && p[preview.length - 4] > 239);
+    assert(p[0] < 32 && p[preview.length - 4] > 235);
     assert(p[120 * 480 * 4] > 80 && p[120 * 480 * 4] < 210);
+    // Screen-locked frosted redaction must stay byte-identical across different box origins/sizes (zero flicker & zero seam).
+    SNAnnotation *subAnn = [SNAnnotation new];
+    subAnn.kind = SNToolMosaic;
+    subAnn.redactStyle = SNRedactFrosted;
+    subAnn.mosaicRect = YES;
+    subAnn.redactStrength = .68;
+    subAnn.start = CGPointMake(view.screen.origin.x + 20, view.screen.origin.y + 16);
+    subAnn.end = CGPointMake(view.screen.origin.x + 180, view.screen.origin.y + 100);
+    NSMutableData *subBuf = [NSMutableData dataWithLength:source.length];
+    CGColorSpaceRef sp2 = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef cg2 = CGBitmapContextCreate(subBuf.mutableBytes, 480, 240, 8, 480 * 4, sp2,
+                                             kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
+    CGColorSpaceRelease(sp2);
+    CGContextTranslateCTM(cg2, 0, 240);
+    CGContextScaleCTM(cg2, 2, -2);
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:cg2 flipped:YES];
+    drawAnnotation(subAnn, s, view.screen.origin);
+    NSGraphicsContext.currentContext = nil;
+    CGContextRelease(cg2);
+    const uint8_t *q = subBuf.bytes;
+    size_t overlapOff = (100 * 480 + 160) * 4;
+    assert(abs((int)p[overlapOff] - (int)q[overlapOff]) <= 1 &&
+           abs((int)p[overlapOff + 1] - (int)q[overlapOff + 1]) <= 1 &&
+           abs((int)p[overlapOff + 2] - (int)q[overlapOff + 2]) <= 1);
     [view adjustStrength:.20];
     assert(!ann.cachedRedaction && SNPrepareCommit(s) && ![preview isEqualToData:baked]);
     ann.redactStyle = SNRedactMosaic;
