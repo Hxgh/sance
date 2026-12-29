@@ -14,10 +14,12 @@ import {
   ICONS,
   isExpiringSoon,
   isImageSource,
+  kitSelectWrap,
   renderKeycaps,
   safeCssColor,
   sourceLabel,
   svgIcon,
+  syncKitSelects,
 } from "../ui/dom";
 
 const PLAY_ICON = ["M8 5.5v13l10-6.5z"] as const;
@@ -137,7 +139,7 @@ export function createLibraryView(
     sourceApp = next ? next : null;
     emitQuery();
   };
-  const appFilterWrap = el("div", "kit-select sance-app-filter", appSelect, svgIcon(["m6 9 6 6 6-6"]));
+  const appFilterWrap = kitSelectWrap(appSelect, "sance-app-filter");
   appFilterWrap.hidden = true;
 
   const restoreCountEl = el("span", "mono kit-value");
@@ -183,6 +185,7 @@ export function createLibraryView(
     }
     appSelect.replaceChildren(...options);
     appSelect.value = sourceApp ?? "";
+    syncKitSelects(appFilterWrap);
   };
 
   const applyStaticLabels = () => {

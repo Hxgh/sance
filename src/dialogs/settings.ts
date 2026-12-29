@@ -20,7 +20,16 @@ import type {
   TranslatePriority,
   UpdateState,
 } from "../model/types";
-import { el, ICONS, renderKeycaps, svgIcon } from "../ui/dom";
+import {
+  closeActiveKitMenu,
+  el,
+  ICONS,
+  kitMoreMenu,
+  kitSelectWrap,
+  renderKeycaps,
+  svgIcon,
+  syncKitSelects,
+} from "../ui/dom";
 import { RELEASES_URL } from "./update";
 
 const MIB = 1024 * 1024;
@@ -69,7 +78,7 @@ export interface SettingsDialogView {
 }
 
 function selectWrap(selectEl: HTMLSelectElement) {
-  return el("div", "kit-select", selectEl, svgIcon(["m6 9 6 6 6-6"]));
+  return kitSelectWrap(selectEl);
 }
 
 function switchInput(label: string) {
@@ -364,29 +373,29 @@ export function createSettingsDialog(
       }
     };
 
-    const optEmpty = el("option"); optEmpty.value = ""; optEmpty.hidden = true;
     const optRestore = el("option"); optRestore.value = "restore";
     const optClear = el("option"); optClear.value = "clear";
-    const menuSelect = el("select", "", optEmpty, optRestore, optClear);
-    menuSelect.setAttribute("aria-label", action);
-    menuSelect.onchange = () => {
-      const cmd = menuSelect.value;
-      menuSelect.value = "";
-      stopRecording(!cmd);
-      if (cmd === "restore") {
-        void handlers.onRestoreShortcut(action).then(
-          () => { shortcutFeedback.delete(action); },
-          (err) => handleShortcutErr(action, err),
-        );
-      } else if (cmd === "clear") {
-        void handlers.onSetShortcut(action, "").then(
-          () => { shortcutFeedback.delete(action); },
-          (err) => handleShortcutErr(action, err),
-        );
-      }
-    };
-
-    const more = el("div", "kit-more", el("span", "", "⋯"), menuSelect);
+    const more = kitMoreMenu(
+      () => [
+        { label: optRestore.textContent || "", value: "restore" },
+        { label: optClear.textContent || "", value: "clear" },
+      ],
+      (cmd) => {
+        stopRecording(!cmd);
+        if (cmd === "restore") {
+          void handlers.onRestoreShortcut(action).then(
+            () => { shortcutFeedback.delete(action); },
+            (err) => handleShortcutErr(action, err),
+          );
+        } else if (cmd === "clear") {
+          void handlers.onSetShortcut(action, "").then(
+            () => { shortcutFeedback.delete(action); },
+            (err) => handleShortcutErr(action, err),
+          );
+        }
+      },
+      action,
+    );
     const actions = el("div", "kit-actions", keyBtn, more);
     const status = el("p", "kit-status");
     status.hidden = true;
@@ -1279,6 +1288,7 @@ export function createSettingsDialog(
   dialog.setAttribute("aria-labelledby", "panelTitle");
 
   dialog.addEventListener("close", () => {
+    closeActiveKitMenu();
     disarmReset();
     stopRecording(true);
     clearDelayedPermChecks();
@@ -1552,6 +1562,7 @@ export function createSettingsDialog(
     verLabel.textContent = t("currentVersion");
     releasesLabel.textContent = t("releasesPage");
     openRelBtn.textContent = t("openGithub");
+    syncKitSelects(dialog);
   };
 
   applyStaticLabels();
@@ -1591,6 +1602,7 @@ export function createSettingsDialog(
       headerSelect.value = prefs.header;
       if (!backend) {
         renderStorageAndPools();
+        syncKitSelects(dialog);
         return;
       }
 
@@ -1655,6 +1667,7 @@ export function createSettingsDialog(
       renderPermissions();
       renderShortcuts(backend);
       renderUpdateInline(backend.update, backend.current_version);
+      syncKitSelects(dialog);
     },
     showToast,
     setTranslator: (nextT) => {

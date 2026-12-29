@@ -186,12 +186,67 @@ body {
   height: 32px;
   flex: 0 1 auto;
 }
-.sance-app-filter select {
+.sance-app-filter .sance-select-trigger {
   height: 32px;
   padding: 0 26px 0 9px;
   background: var(--kit-card);
   border-color: var(--kit-border);
   font-size: 12px;
+}
+
+.sance-select-trigger {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 32px;
+  padding: 0 28px 0 10px;
+  border: 1px solid var(--kit-edge);
+  border-radius: 7px;
+  background: var(--kit-bg);
+  color: var(--kit-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--kit-dur) var(--kit-ease), border-color var(--kit-dur) var(--kit-ease);
+}
+.sance-select-trigger:hover:not(:disabled) {
+  background: var(--kit-soft);
+}
+.sance-select-trigger[aria-expanded="true"] {
+  border-color: var(--kit-text);
+}
+.sance-select-trigger:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.sance-select-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sance-kit-menu {
+  z-index: 55;
+  max-height: 248px;
+  overflow-y: auto;
+}
+.sance-kit-menu button {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sance-kit-menu button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.sance-more-btn {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 
 .lib-restore-btn {
@@ -1274,6 +1329,7 @@ body {
   .sance-detail-img,
   .sance-icon-action,
   .sance-input,
+  .sance-select-trigger,
   .sance-color-field,
   .sance-color-picker-btn,
   .sance-swatch-btn {

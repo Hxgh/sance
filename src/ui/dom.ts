@@ -287,3 +287,236 @@ export function initFlatTooltips(): () => void {
     window.removeEventListener("blur", hide);
   };
 }
+
+let activeMenuClose: (() => void) | null = null;
+
+export function closeActiveKitMenu() {
+  if (activeMenuClose) {
+    const fn = activeMenuClose;
+    activeMenuClose = null;
+    fn();
+  }
+}
+
+function openAnchoredKitMenu(
+  trigger: HTMLButtonElement,
+  items: Array<{ label: string; value: string; checked?: boolean; disabled?: boolean }>,
+  onSelect: (value: string) => void,
+  alignRight = false,
+) {
+  const wasOpen = trigger.getAttribute("aria-expanded") === "true";
+  closeActiveKitMenu();
+  if (wasOpen) return;
+
+  const menu = el("div", "kit-menu sance-kit-menu");
+  menu.setAttribute("role", "menu");
+  const btns: HTMLButtonElement[] = [];
+
+  const ac = new AbortController();
+  const { signal } = ac;
+
+  const close = () => {
+    ac.abort();
+    menu.remove();
+    trigger.setAttribute("aria-expanded", "false");
+    if (activeMenuClose === close) activeMenuClose = null;
+  };
+  activeMenuClose = close;
+
+  for (const item of items) {
+    const b = el("button", "", item.label);
+    b.type = "button";
+    b.setAttribute("role", item.checked !== undefined ? "menuitemradio" : "menuitem");
+    if (item.checked !== undefined) b.setAttribute("aria-checked", String(item.checked));
+    if (item.disabled) b.disabled = true;
+    b.onclick = () => {
+      close();
+      onSelect(item.value);
+      trigger.focus({ preventScroll: true });
+    };
+    btns.push(b);
+    menu.append(b);
+  }
+
+  const host = (trigger.closest("dialog[open]") as HTMLElement) || document.body;
+  host.append(menu);
+  trigger.setAttribute("aria-expanded", "true");
+
+  const position = () => {
+    const box = trigger.getBoundingClientRect();
+    const minW = Math.max(alignRight ? 136 : box.width, 136);
+    menu.style.minWidth = `${Math.round(minW)}px`;
+    const mw = menu.offsetWidth || minW;
+    const mh = menu.offsetHeight || 160;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = alignRight ? box.right - mw : box.left;
+    left = Math.max(8, Math.min(left, vw - mw - 8));
+    let top = box.bottom + 5;
+    if (top + mh > vh - 8 && box.top - mh - 5 >= 8) {
+      top = box.top - mh - 5;
+    } else if (top + mh > vh - 8) {
+      top = Math.max(8, vh - mh - 8);
+    }
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+    menu.style.right = "auto";
+  };
+  position();
+
+  const initial = btns.find((b) => b.getAttribute("aria-checked") === "true" && !b.disabled) ?? btns.find((b) => !b.disabled);
+  initial?.focus({ preventScroll: true });
+
+  document.addEventListener(
+    "pointerdown",
+    (e) => {
+      const target = e.target as Node | null;
+      if (!target || (!menu.contains(target) && !trigger.contains(target))) {
+        close();
+      }
+    },
+    { capture: true, signal },
+  );
+  window.addEventListener("resize", close, { signal });
+  window.addEventListener("blur", close, { signal });
+  document.addEventListener(
+    "scroll",
+    (e) => {
+      if (e.target !== menu) close();
+    },
+    { capture: true, signal },
+  );
+  menu.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key === "Escape" || e.key === "Tab") {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+        trigger.focus({ preventScroll: true });
+        return;
+      }
+      const enabled = btns.filter((b) => !b.disabled);
+      if (!enabled.length) return;
+      const cur = enabled.indexOf(document.activeElement as HTMLButtonElement);
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        enabled[(cur + delta + enabled.length) % enabled.length]?.focus({ preventScroll: true });
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        enabled[0]?.focus({ preventScroll: true });
+      } else if (e.key === "End") {
+        e.preventDefault();
+        enabled[enabled.length - 1]?.focus({ preventScroll: true });
+      }
+    },
+    { signal },
+  );
+}
+
+const kitSelectSyncers = new WeakMap<HTMLElement, () => void>();
+
+export function syncKitSelects(root: ParentNode) {
+  if (root instanceof HTMLElement) {
+    kitSelectSyncers.get(root)?.();
+  }
+  root.querySelectorAll<HTMLElement>("[data-kit-select-wrap]").forEach((node) => {
+    kitSelectSyncers.get(node)?.();
+  });
+}
+
+export function kitSelectWrap(selectEl: HTMLSelectElement, extraClass = ""): HTMLDivElement {
+  selectEl.hidden = true;
+  selectEl.tabIndex = -1;
+  selectEl.setAttribute("aria-hidden", "true");
+
+  const labelSpan = el("span", "sance-select-label");
+  const trigger = el("button", "sance-select-trigger", labelSpan);
+  trigger.type = "button";
+  trigger.setAttribute("aria-haspopup", "menu");
+  trigger.setAttribute("aria-expanded", "false");
+
+  const sync = () => {
+    const selected =
+      selectEl.selectedOptions[0] ??
+      Array.from(selectEl.options).find((o) => o.value === selectEl.value && !o.hidden) ??
+      Array.from(selectEl.options).find((o) => !o.hidden);
+    labelSpan.textContent = selected?.textContent ?? "";
+    trigger.disabled = selectEl.disabled;
+    const aria = selectEl.getAttribute("aria-label");
+    if (aria) trigger.setAttribute("aria-label", aria);
+    const tip = selectEl.getAttribute("title");
+    if (tip) {
+      trigger.setAttribute("data-tip", tip);
+      selectEl.removeAttribute("title");
+    }
+  };
+
+  trigger.onclick = () => {
+    if (selectEl.disabled) return;
+    sync();
+    const opts = Array.from(selectEl.options)
+      .filter((o) => !o.hidden)
+      .map((o) => ({
+        label: o.textContent ?? o.value,
+        value: o.value,
+        checked: o.value === selectEl.value,
+        disabled: o.disabled,
+      }));
+    openAnchoredKitMenu(
+      trigger,
+      opts,
+      (next) => {
+        if (selectEl.value !== next) {
+          selectEl.value = next;
+          sync();
+          selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      },
+      false,
+    );
+  };
+
+  trigger.onkeydown = (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      trigger.click();
+    }
+  };
+
+  selectEl.addEventListener("change", sync);
+
+  const wrap = el(
+    "div",
+    `kit-select${extraClass ? ` ${extraClass}` : ""}`,
+    selectEl,
+    trigger,
+    svgIcon(["m6 9 6 6 6-6"]),
+  );
+  wrap.dataset.kitSelectWrap = "1";
+  kitSelectSyncers.set(wrap, sync);
+  sync();
+  return wrap;
+}
+
+export function kitMoreMenu(
+  getItems: () => Array<{ label: string; value: string }>,
+  onPick: (value: string) => void,
+  ariaLabel: string,
+): HTMLButtonElement {
+  const btn = el("button", "kit-more sance-more-btn", el("span", "", "⋯"));
+  btn.type = "button";
+  btn.setAttribute("aria-label", ariaLabel);
+  btn.setAttribute("aria-haspopup", "menu");
+  btn.setAttribute("aria-expanded", "false");
+  btn.onclick = () => {
+    openAnchoredKitMenu(
+      btn,
+      getItems().map((it) => ({ label: it.label, value: it.value })),
+      onPick,
+      true,
+    );
+  };
+  return btn;
+}
