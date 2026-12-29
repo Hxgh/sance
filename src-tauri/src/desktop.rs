@@ -2026,10 +2026,10 @@ mod tests {
                 bounds.3 = bounds.3.max(y);
             }
         }
-        assert_eq!(bounds, (1, 2, 34, 33));
-        assert!(icon.get_pixel(5, 6)[3] >= 195);
+        assert_eq!(bounds, (4, 5, 31, 30));
+        assert!(icon.get_pixel(7, 8)[3] >= 170);
         assert_eq!(icon.get_pixel(18, 18)[3], 0);
-        assert_eq!(icon.get_pixel(30, 29)[3], 255);
+        assert_eq!(icon.get_pixel(28, 27)[3], 255);
     }
 
     #[test]

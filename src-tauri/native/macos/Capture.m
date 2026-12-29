@@ -125,6 +125,8 @@ static NSData *pixels(CGImageRef image) {
     self.activeTool = 0;
     self.activeSize = 1;
     self.activeColor = 0;
+    self.mosaicStyle = 0;
+    self.mosaicBrush = NO;
     uint64_t ctx = self.ctx;
     [SCShareableContent
         getShareableContentExcludingDesktopWindows:NO

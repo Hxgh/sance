@@ -46,13 +46,22 @@ typedef NS_ENUM(NSInteger, SNTool) {
     SNToolText = 5,
 };
 
+typedef NS_ENUM(NSInteger, SNRedactStyle) {
+    SNRedactMosaic = 0,  // Quantized + dithered coarse mosaic (anti-Depix)
+    SNRedactFrosted = 1, // Downsampled + quantized + multi-pass frosted blur + grain
+    SNRedactSolid = 2,   // Irreversible opaque fill
+};
+
 @interface SNAnnotation : NSObject
 @property SNTool kind;
+@property SNRedactStyle redactStyle;
 @property NSInteger sizeIndex, colorIndex;
 @property CGPoint start, end;
 @property BOOL mosaicRect;
 @property(strong) NSMutableArray<NSValue *> *points;
 @property(copy) NSString *text;
+@property(strong) NSImage *cachedFrosted;
+@property CGRect cachedBounds;
 @end
 @implementation SNAnnotation
 @end
@@ -73,6 +82,18 @@ static NSColor *paletteColor(NSInteger index) {
     return colors[clamped];
 }
 
+static NSColor *solidRedactColor(NSInteger sizeIndex) {
+    static NSArray<NSColor *> *shades;
+    if (!shades) {
+        shades = @[
+            [NSColor colorWithSRGBRed:0.08 green:0.08 blue:0.09 alpha:1.0],
+            [NSColor colorWithSRGBRed:0.38 green:0.39 blue:0.42 alpha:1.0],
+            [NSColor colorWithSRGBRed:0.95 green:0.95 blue:0.96 alpha:1.0],
+        ];
+    }
+    return shades[MAX(0, MIN(sizeIndex, 2))];
+}
+
 static CGFloat strokeWidthFor(NSInteger sizeIndex) {
     const CGFloat widths[3] = {2.0, 3.5, 6.0};
     return widths[MAX(0, MIN(sizeIndex, 2))];
@@ -81,13 +102,31 @@ static CGFloat fontSizeFor(NSInteger sizeIndex) {
     const CGFloat sizes[3] = {15.0, 20.0, 28.0};
     return sizes[MAX(0, MIN(sizeIndex, 2))];
 }
+// Coarse block sizes chosen to prevent Depix / super-resolution text reconstruction.
 static CGFloat mosaicBlockFor(NSInteger sizeIndex) {
-    const CGFloat blocks[3] = {8.0, 12.0, 18.0};
+    const CGFloat blocks[3] = {12.0, 18.0, 26.0};
     return blocks[MAX(0, MIN(sizeIndex, 2))];
 }
 static CGFloat mosaicBrushRadiusFor(NSInteger sizeIndex) {
-    const CGFloat radii[3] = {10.0, 18.0, 28.0};
+    const CGFloat radii[3] = {14.0, 22.0, 34.0};
     return radii[MAX(0, MIN(sizeIndex, 2))];
+}
+static CGFloat frostedCellFor(NSInteger sizeIndex) {
+    const CGFloat cells[3] = {10.0, 16.0, 24.0};
+    return cells[MAX(0, MIN(sizeIndex, 2))];
+}
+
+static uint32_t mixHash(int64_t a, int64_t b, uint32_t salt) {
+    uint32_t x = (uint32_t)(a * 374761393LL) ^ (uint32_t)(b * 668265263LL) ^ (salt * 2246822519U);
+    x = (x ^ (x >> 13)) * 1274126177U;
+    return x ^ (x >> 16);
+}
+
+static uint8_t quantizeAndDither(double channel, uint32_t h, int step, int jitter) {
+    int q = ((int)llround(channel) / step) * step + step / 2;
+    int delta = (int)(h % (uint32_t)(jitter * 2 + 1)) - jitter;
+    int v = q + delta;
+    return (uint8_t)MAX(0, MIN(255, v));
 }
 
 static NSDictionary *pillAttrs(BOOL mono, CGFloat size, NSColor *color) {
@@ -123,6 +162,8 @@ static void drawSymbolTinted(NSString *name, CGRect box, CGFloat pt, NSColor *ti
     NSImage *base = SNSymbol(name, pt, NSFontWeightMedium);
     if (!base && [name isEqual:@"checkerboard.rectangle"])
         base = SNSymbol(@"squareshape.split.2x2", pt, NSFontWeightMedium);
+    if (!base && [name isEqual:@"aqi.medium"])
+        base = SNSymbol(@"circle.dotted", pt, NSFontWeightMedium);
     if (!base)
         return;
     NSImage *tinted = [base copy];
@@ -164,6 +205,8 @@ static const CGFloat kSubH = 28.0;
 @property CGPoint start;
 @property int drag;
 @property NSInteger hoveredAction;
+@property(copy) NSString *hoveredSubTip;
+@property CGRect hoveredSubRect;
 @property BOOL down;
 @property(strong) SNAnnotation *draft;
 @property(strong) NSTextField *textEditor;
@@ -175,7 +218,8 @@ static const CGFloat kSubH = 28.0;
 - (void)cancelTextEditor;
 @end
 
-static NSColor *sampleCellColor(SNCaptureSession *session, CGRect cellRect) {
+static void sampleMeanRGB(SNCaptureSession *session, CGRect cellRect, double *outR, double *outG,
+                          double *outB) {
     CGPoint mid = CGPointMake(CGRectGetMidX(cellRect), CGRectGetMidY(cellRect));
     SNOverlay *owner = nil;
     for (NSPanel *panel in session.panels) {
@@ -185,8 +229,10 @@ static NSColor *sampleCellColor(SNCaptureSession *session, CGRect cellRect) {
             break;
         }
     }
-    if (!owner || !owner.data.length || owner.pixels.width <= 0 || owner.pixels.height <= 0)
-        return [NSColor colorWithWhite:0.5 alpha:1.0];
+    if (!owner || !owner.data.length || owner.pixels.width <= 0 || owner.pixels.height <= 0) {
+        *outR = *outG = *outB = 128.0;
+        return;
+    }
     CGFloat sx = owner.pixels.width / owner.screen.size.width;
     CGFloat sy = owner.pixels.height / owner.screen.size.height;
     const uint8_t *bytes = (const uint8_t *)owner.data.bytes;
@@ -208,22 +254,66 @@ static NSColor *sampleCellColor(SNCaptureSession *session, CGRect cellRect) {
             count++;
         }
     }
-    return [NSColor colorWithSRGBRed:(rSum / count) / 255.0
-                               green:(gSum / count) / 255.0
-                                blue:(bSum / count) / 255.0
-                               alpha:1.0];
+    *outR = rSum / count;
+    *outG = gSum / count;
+    *outB = bSum / count;
 }
 
-static void drawMosaic(SNAnnotation *ann, SNCaptureSession *session, CGPoint origin) {
+static CGRect redactBounds(SNAnnotation *ann) {
+    if (ann.mosaicRect) {
+        return CGRectStandardize(
+            CGRectMake(ann.start.x, ann.start.y, ann.end.x - ann.start.x, ann.end.y - ann.start.y));
+    }
+    if (!ann.points.count)
+        return CGRectZero;
+    CGFloat rad = mosaicBrushRadiusFor(ann.sizeIndex);
+    CGPoint first = ann.points.firstObject.pointValue;
+    CGFloat minX = first.x, maxX = first.x, minY = first.y, maxY = first.y;
+    for (NSValue *val in ann.points) {
+        CGPoint p = val.pointValue;
+        minX = MIN(minX, p.x);
+        maxX = MAX(maxX, p.x);
+        minY = MIN(minY, p.y);
+        maxY = MAX(maxY, p.y);
+    }
+    return CGRectMake(minX - rad, minY - rad, (maxX - minX) + rad * 2, (maxY - minY) + rad * 2);
+}
+
+static NSBezierPath *redactClipPath(SNAnnotation *ann, CGPoint origin) {
+    if (ann.mosaicRect) {
+        CGRect r = CGRectStandardize(CGRectMake(ann.start.x - origin.x, ann.start.y - origin.y,
+                                                ann.end.x - ann.start.x, ann.end.y - ann.start.y));
+        return [NSBezierPath bezierPathWithRect:r];
+    }
+    CGFloat rad = mosaicBrushRadiusFor(ann.sizeIndex);
+    NSBezierPath *path = [NSBezierPath bezierPath];
+    for (NSUInteger i = 0; i < ann.points.count; i++) {
+        CGPoint p0 = ann.points[i].pointValue;
+        CGPoint p1 = i + 1 < ann.points.count ? ann.points[i + 1].pointValue : p0;
+        CGFloat dist = hypot(p1.x - p0.x, p1.y - p0.y);
+        NSInteger steps = MAX(1, (NSInteger)ceil(dist / MAX(4.0, rad * 0.35)));
+        for (NSInteger s = 0; s <= steps; s++) {
+            CGFloat t = steps > 0 ? (CGFloat)s / steps : 0;
+            CGFloat px = p0.x + (p1.x - p0.x) * t - origin.x;
+            CGFloat py = p0.y + (p1.y - p0.y) * t - origin.y;
+            [path appendBezierPathWithOvalInRect:NSMakeRect(px - rad, py - rad, rad * 2, rad * 2)];
+        }
+    }
+    return path;
+}
+
+static void drawAntiReverseMosaic(SNAnnotation *ann, SNCaptureSession *session, CGPoint origin) {
     CGFloat block = mosaicBlockFor(ann.sizeIndex);
     NSMutableSet<NSString *> *cells = [NSMutableSet set];
     if (ann.mosaicRect) {
         CGRect rect = CGRectStandardize(
             CGRectMake(ann.start.x, ann.start.y, ann.end.x - ann.start.x, ann.end.y - ann.start.y));
+        if (CGRectIsEmpty(rect))
+            return;
         NSInteger x0 = (NSInteger)floor(CGRectGetMinX(rect) / block);
-        NSInteger x1 = (NSInteger)floor(CGRectGetMaxX(rect) / block);
+        NSInteger x1 = (NSInteger)floor((CGRectGetMaxX(rect) - 0.01) / block);
         NSInteger y0 = (NSInteger)floor(CGRectGetMinY(rect) / block);
-        NSInteger y1 = (NSInteger)floor(CGRectGetMaxY(rect) / block);
+        NSInteger y1 = (NSInteger)floor((CGRectGetMaxY(rect) - 0.01) / block);
         for (NSInteger cy = y0; cy <= y1; cy++) {
             for (NSInteger cx = x0; cx <= x1; cx++) {
                 [cells addObject:[NSString stringWithFormat:@"%ld,%ld", (long)cx, (long)cy]];
@@ -257,14 +347,178 @@ static void drawMosaic(SNAnnotation *ann, SNCaptureSession *session, CGPoint ori
             }
         }
     }
+    [NSGraphicsContext saveGraphicsState];
+    if (ann.mosaicRect) {
+        CGRect clip = CGRectStandardize(CGRectMake(ann.start.x - origin.x, ann.start.y - origin.y,
+                                                   ann.end.x - ann.start.x, ann.end.y - ann.start.y));
+        NSRectClip(clip);
+    }
+    uint32_t salt = (uint32_t)(session.session ^ 0x9E3779B9U);
     for (NSString *key in cells) {
         NSArray<NSString *> *parts = [key componentsSeparatedByString:@","];
         NSInteger cx = parts[0].integerValue;
         NSInteger cy = parts[1].integerValue;
         CGRect globalCell = CGRectMake(cx * block, cy * block, block, block);
-        [sampleCellColor(session, globalCell) setFill];
+        double r = 0, g = 0, b = 0;
+        sampleMeanRGB(session, globalCell, &r, &g, &b);
+        // Quantize mean RGB and add per-cell hash dithering to erase exact sub-character luminance averages.
+        uint32_t h1 = mixHash(cx, cy, salt);
+        uint32_t h2 = mixHash(cx, cy, salt ^ 0x51F2A3U);
+        uint32_t h3 = mixHash(cx, cy, salt ^ 0xC4B71DU);
+        uint8_t qr = quantizeAndDither(r, h1, 24, 14);
+        uint8_t qg = quantizeAndDither(g, h2, 24, 14);
+        uint8_t qb = quantizeAndDither(b, h3, 24, 14);
+        [[NSColor colorWithSRGBRed:qr / 255.0 green:qg / 255.0 blue:qb / 255.0 alpha:1.0] setFill];
         NSRectFill(CGRectOffset(globalCell, -origin.x, -origin.y));
     }
+    [NSGraphicsContext restoreGraphicsState];
+}
+
+// Anti-reversal frosted blur: severe downsampling + quantization + multi-pass blur + frosted grain.
+static NSImage *buildFrostedImage(SNCaptureSession *session, CGRect bounds, NSInteger sizeIndex) {
+    if (CGRectIsEmpty(bounds) || bounds.size.width < 2 || bounds.size.height < 2)
+        return nil;
+    CGFloat cell = frostedCellFor(sizeIndex);
+    // 1. Sample onto a coarse grid (irrecoverably discards character-scale detail).
+    NSInteger gw = MAX(2, (NSInteger)ceil(bounds.size.width / cell) + 2);
+    NSInteger gh = MAX(2, (NSInteger)ceil(bounds.size.height / cell) + 2);
+    gw = MIN(gw, 180);
+    gh = MIN(gh, 180);
+    NSMutableData *gridA = [NSMutableData dataWithLength:(size_t)(gw * gh * 3) * sizeof(double)];
+    NSMutableData *gridB = [NSMutableData dataWithLength:(size_t)(gw * gh * 3) * sizeof(double)];
+    double *a = (double *)gridA.mutableBytes;
+    double *b = (double *)gridB.mutableBytes;
+    uint32_t salt = (uint32_t)(session.session ^ 0xA511E9B3U);
+    for (NSInteger y = 0; y < gh; y++) {
+        for (NSInteger x = 0; x < gw; x++) {
+            CGRect sampleRect = CGRectMake(bounds.origin.x + (x - 1) * cell,
+                                           bounds.origin.y + (y - 1) * cell, cell, cell);
+            double r = 0, g = 0, bl = 0;
+            sampleMeanRGB(session, sampleRect, &r, &g, &bl);
+            uint32_t h = mixHash(x + (NSInteger)floor(bounds.origin.x / cell),
+                                 y + (NSInteger)floor(bounds.origin.y / cell), salt);
+            size_t idx = (size_t)(y * gw + x) * 3;
+            a[idx + 0] = quantizeAndDither(r, h, 20, 12);
+            a[idx + 1] = quantizeAndDither(g, h >> 5, 20, 12);
+            a[idx + 2] = quantizeAndDither(bl, h >> 10, 20, 12);
+        }
+    }
+    // 2. Two separable box-blur passes on the coarse grid (approximates heavy Gaussian).
+    for (int pass = 0; pass < 2; pass++) {
+        // Horizontal
+        for (NSInteger y = 0; y < gh; y++) {
+            for (NSInteger x = 0; x < gw; x++) {
+                double sr = 0, sg = 0, sb = 0;
+                int cnt = 0;
+                for (NSInteger dx = -2; dx <= 2; dx++) {
+                    NSInteger xx = MAX(0, MIN(gw - 1, x + dx));
+                    size_t si = (size_t)(y * gw + xx) * 3;
+                    sr += a[si];
+                    sg += a[si + 1];
+                    sb += a[si + 2];
+                    cnt++;
+                }
+                size_t di = (size_t)(y * gw + x) * 3;
+                b[di] = sr / cnt;
+                b[di + 1] = sg / cnt;
+                b[di + 2] = sb / cnt;
+            }
+        }
+        // Vertical
+        for (NSInteger y = 0; y < gh; y++) {
+            for (NSInteger x = 0; x < gw; x++) {
+                double sr = 0, sg = 0, sb = 0;
+                int cnt = 0;
+                for (NSInteger dy = -2; dy <= 2; dy++) {
+                    NSInteger yy = MAX(0, MIN(gh - 1, y + dy));
+                    size_t si = (size_t)(yy * gw + x) * 3;
+                    sr += b[si];
+                    sg += b[si + 1];
+                    sb += b[si + 2];
+                    cnt++;
+                }
+                size_t di = (size_t)(y * gw + x) * 3;
+                a[di] = sr / cnt;
+                a[di + 1] = sg / cnt;
+                a[di + 2] = sb / cnt;
+            }
+        }
+    }
+    // 3. Upsample smoothly into a fine frosted texture with micro film-grain noise.
+    NSInteger outW = MAX(4, MIN(480, (NSInteger)ceil(bounds.size.width * 0.5)));
+    NSInteger outH = MAX(4, MIN(480, (NSInteger)ceil(bounds.size.height * 0.5)));
+    NSMutableData *rgba = [NSMutableData dataWithLength:(size_t)(outW * outH * 4)];
+    uint8_t *dst = (uint8_t *)rgba.mutableBytes;
+    for (NSInteger py = 0; py < outH; py++) {
+        double fy = ((double)py + 0.5) * (double)(gh - 2) / (double)outH + 1.0;
+        NSInteger y0 = MAX(0, MIN(gh - 2, (NSInteger)floor(fy)));
+        double ty = clamp(fy - y0, 0.0, 1.0);
+        for (NSInteger px = 0; px < outW; px++) {
+            double fx = ((double)px + 0.5) * (double)(gw - 2) / (double)outW + 1.0;
+            NSInteger x0 = MAX(0, MIN(gw - 2, (NSInteger)floor(fx)));
+            double tx = clamp(fx - x0, 0.0, 1.0);
+            size_t i00 = (size_t)(y0 * gw + x0) * 3;
+            size_t i10 = (size_t)(y0 * gw + (x0 + 1)) * 3;
+            size_t i01 = (size_t)((y0 + 1) * gw + x0) * 3;
+            size_t i11 = (size_t)((y0 + 1) * gw + (x0 + 1)) * 3;
+            uint32_t grainHash = mixHash(px, py, salt ^ 0x7711U);
+            int grain = (int)(grainHash % 17U) - 8;
+            double ch[3];
+            for (int c = 0; c < 3; c++) {
+                double top = a[i00 + c] * (1.0 - tx) + a[i10 + c] * tx;
+                double bot = a[i01 + c] * (1.0 - tx) + a[i11 + c] * tx;
+                // Gentle frosted veil + fine micro grain
+                ch[c] = (top * (1.0 - ty) + bot * ty) * 0.94 + 245.0 * 0.06 + grain;
+            }
+            size_t di = (size_t)(py * outW + px) * 4;
+            dst[di + 0] = (uint8_t)MAX(0, MIN(255, (int)llround(ch[0])));
+            dst[di + 1] = (uint8_t)MAX(0, MIN(255, (int)llround(ch[1])));
+            dst[di + 2] = (uint8_t)MAX(0, MIN(255, (int)llround(ch[2])));
+            dst[di + 3] = 255;
+        }
+    }
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)rgba);
+    CGImageRef cg = CGImageCreate((size_t)outW, (size_t)outH, 8, 32, (size_t)outW * 4, space,
+                                  kCGBitmapByteOrderDefault | kCGImageAlphaNoneSkipLast, provider, NULL,
+                                  true, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(space);
+    CGDataProviderRelease(provider);
+    if (!cg)
+        return nil;
+    NSImage *img = [[NSImage alloc] initWithCGImage:cg size:bounds.size];
+    CGImageRelease(cg);
+    return img;
+}
+
+static void drawFrosted(SNAnnotation *ann, SNCaptureSession *session, CGPoint origin) {
+    CGRect bounds = redactBounds(ann);
+    if (CGRectIsEmpty(bounds) || bounds.size.width < 2 || bounds.size.height < 2)
+        return;
+    if (!ann.cachedFrosted || !CGRectEqualToRect(ann.cachedBounds, bounds)) {
+        ann.cachedFrosted = buildFrostedImage(session, bounds, ann.sizeIndex);
+        ann.cachedBounds = bounds;
+    }
+    if (!ann.cachedFrosted)
+        return;
+    [NSGraphicsContext saveGraphicsState];
+    [redactClipPath(ann, origin) addClip];
+    NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationHigh;
+    [ann.cachedFrosted drawInRect:CGRectOffset(bounds, -origin.x, -origin.y)
+                         fromRect:NSZeroRect
+                        operation:NSCompositingOperationSourceOver
+                         fraction:1.0
+                   respectFlipped:YES
+                            hints:nil];
+    [NSGraphicsContext restoreGraphicsState];
+}
+
+static void drawSolidRedact(SNAnnotation *ann, CGPoint origin) {
+    CGRect bounds = redactBounds(ann);
+    if (CGRectIsEmpty(bounds))
+        return;
+    [solidRedactColor(ann.sizeIndex) setFill];
+    [redactClipPath(ann, origin) fill];
 }
 
 static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint origin) {
@@ -337,7 +591,12 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         break;
     }
     case SNToolMosaic:
-        drawMosaic(ann, session, origin);
+        if (ann.redactStyle == SNRedactFrosted)
+            drawFrosted(ann, session, origin);
+        else if (ann.redactStyle == SNRedactSolid)
+            drawSolidRedact(ann, origin);
+        else
+            drawAntiReverseMosaic(ann, session, origin);
         break;
     case SNToolText: {
         if (!ann.text.length)
@@ -399,31 +658,80 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     }
     return -1;
 }
-- (BOOL)hitSubBar:(CGPoint)local sizeOut:(NSInteger *)sizeOut colorOut:(NSInteger *)colorOut {
+// Sub-bar hit test:
+// For Mosaic tool: [3 style icons] | [2 shape icons: rect/brush] | [3 strength/shade dots]
+// For other tools: [3 size dots] | [6 color dots]
+- (BOOL)hitSubBar:(CGPoint)local
+         styleOut:(NSInteger *)styleOut
+         brushOut:(NSInteger *)brushOut
+          sizeOut:(NSInteger *)sizeOut
+         colorOut:(NSInteger *)colorOut
+           tipOut:(NSString *__autoreleasing *)tipOut
+          rectOut:(CGRect *)rectOut {
+    if (styleOut) *styleOut = -1;
+    if (brushOut) *brushOut = -1;
+    if (sizeOut) *sizeOut = -1;
+    if (colorOut) *colorOut = -1;
+    if (tipOut) *tipOut = nil;
+    if (rectOut) *rectOut = CGRectZero;
     if (CGRectIsEmpty(self.subBar) || !contains(self.subBar, local))
         return NO;
+
+    SNCaptureSession *s = self.capture;
+    BOOL en = s.english;
+    if (s.activeTool == SNToolMosaic) {
+        CGFloat x = self.subBar.origin.x + 6;
+        NSArray *styleTips = en ? @[ @"Mosaic", @"Frosted blur", @"Solid mask" ]
+                                : @[ @"马赛克", @"毛玻璃模糊", @"纯色遮盖" ];
+        for (NSInteger i = 0; i < 3; i++) {
+            CGRect cell = CGRectMake(x + i * 26, self.subBar.origin.y + 3, 24, kSubH - 6);
+            if (contains(cell, local)) {
+                if (styleOut) *styleOut = i;
+                if (tipOut) *tipOut = styleTips[i];
+                if (rectOut) *rectOut = cell;
+                return YES;
+            }
+        }
+        CGFloat sx = x + 3 * 26 + 9;
+        NSArray *shapeTips = en ? @[ @"Box redact", @"Brush redact" ]
+                                : @[ @"框选打码", @"涂抹打码" ];
+        for (NSInteger i = 0; i < 2; i++) {
+            CGRect cell = CGRectMake(sx + i * 26, self.subBar.origin.y + 3, 24, kSubH - 6);
+            if (contains(cell, local)) {
+                if (brushOut) *brushOut = i;
+                if (tipOut) *tipOut = shapeTips[i];
+                if (rectOut) *rectOut = cell;
+                return YES;
+            }
+        }
+        CGFloat dx = sx + 2 * 26 + 9;
+        for (NSInteger i = 0; i < 3; i++) {
+            CGRect cell = CGRectMake(dx + i * 22, self.subBar.origin.y, 22, kSubH);
+            if (contains(cell, local)) {
+                if (sizeOut) *sizeOut = i;
+                if (rectOut) *rectOut = cell;
+                return YES;
+            }
+        }
+        return NO;
+    }
+
     CGFloat x = self.subBar.origin.x + 8;
     for (NSInteger i = 0; i < 3; i++) {
         CGRect cell = CGRectMake(x + i * 22, self.subBar.origin.y, 22, kSubH);
         if (contains(cell, local)) {
-            if (sizeOut)
-                *sizeOut = i;
-            if (colorOut)
-                *colorOut = -1;
+            if (sizeOut) *sizeOut = i;
+            if (rectOut) *rectOut = cell;
             return YES;
         }
     }
-    if (self.capture.activeTool != SNToolMosaic) {
-        CGFloat cx = x + 3 * 22 + 9;
-        for (NSInteger i = 0; i < 6; i++) {
-            CGRect cell = CGRectMake(cx + i * 22, self.subBar.origin.y, 22, kSubH);
-            if (contains(cell, local)) {
-                if (sizeOut)
-                    *sizeOut = -1;
-                if (colorOut)
-                    *colorOut = i;
-                return YES;
-            }
+    CGFloat cx = x + 3 * 22 + 9;
+    for (NSInteger i = 0; i < 6; i++) {
+        CGRect cell = CGRectMake(cx + i * 22, self.subBar.origin.y, 22, kSubH);
+        if (contains(cell, local)) {
+            if (colorOut) *colorOut = i;
+            if (rectOut) *rectOut = cell;
+            return YES;
         }
     }
     return NO;
@@ -448,7 +756,9 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         return;
     }
     if (s.locked) {
-        if ([self hitAction:local] >= 0 || [self hitSubBar:local sizeOut:NULL colorOut:NULL]) {
+        if ([self hitAction:local] >= 0 ||
+            [self hitSubBar:local styleOut:NULL brushOut:NULL sizeOut:NULL colorOut:NULL tipOut:NULL
+                    rectOut:NULL]) {
             [NSCursor.pointingHandCursor set];
             return;
         }
@@ -511,7 +821,8 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     CGFloat fontSize = fontSizeFor(self.capture.activeSize);
     CGFloat fieldH = ceil(fontSize * 1.45) + 6;
     CGFloat maxW = MAX(100, CGRectGetMaxX(selLocal) - local.x - 4);
-    CGFloat x = clamp(local.x, CGRectGetMinX(selLocal) + 4, MAX(CGRectGetMinX(selLocal) + 4, CGRectGetMaxX(selLocal) - 100));
+    CGFloat x = clamp(local.x, CGRectGetMinX(selLocal) + 4,
+                      MAX(CGRectGetMinX(selLocal) + 4, CGRectGetMaxX(selLocal) - 100));
     CGFloat y = clamp(local.y - fieldH / 2, CGRectGetMinY(selLocal) + 4,
                       MAX(CGRectGetMinY(selLocal) + 4, CGRectGetMaxY(selLocal) - fieldH));
     _textAnchor = CGPointMake(x + _screen.origin.x, y + _screen.origin.y);
@@ -566,9 +877,13 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         return;
     if (!self.window.keyWindow)
         [self.window makeKeyWindow];
-    NSInteger nextAction = [self hitAction:local];
-    if (nextAction != _hoveredAction)
-        _hoveredAction = nextAction;
+    _hoveredAction = [self hitAction:local];
+    NSString *subTip = nil;
+    CGRect subRect = CGRectZero;
+    [self hitSubBar:local styleOut:NULL brushOut:NULL sizeOut:NULL colorOut:NULL tipOut:&subTip
+            rectOut:&subRect];
+    _hoveredSubTip = subTip;
+    _hoveredSubRect = subRect;
     [self updateCursorForLocal:local global:p];
     NSUInteger revision = ++s.revision;
     if (s.locked) {
@@ -659,8 +974,13 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     self.initial = s.selection;
     CGPoint local = [self convertPoint:e.locationInWindow fromView:nil];
 
-    NSInteger subSize = -1, subColor = -1;
-    if ([self hitSubBar:local sizeOut:&subSize colorOut:&subColor]) {
+    NSInteger subStyle = -1, subBrush = -1, subSize = -1, subColor = -1;
+    if ([self hitSubBar:local styleOut:&subStyle brushOut:&subBrush sizeOut:&subSize colorOut:&subColor
+                 tipOut:NULL rectOut:NULL]) {
+        if (subStyle >= 0)
+            s.mosaicStyle = subStyle;
+        if (subBrush >= 0)
+            s.mosaicBrush = (subBrush == 1);
         if (subSize >= 0)
             s.activeSize = subSize;
         if (subColor >= 0)
@@ -704,11 +1024,15 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         }
         SNAnnotation *ann = [SNAnnotation new];
         ann.kind = (SNTool)s.activeTool;
+        ann.redactStyle = (SNRedactStyle)s.mosaicStyle;
         ann.sizeIndex = s.activeSize;
         ann.colorIndex = s.activeColor;
         ann.start = p;
         ann.end = p;
-        ann.mosaicRect = (ann.kind == SNToolMosaic && (e.modifierFlags & NSEventModifierFlagShift) != 0);
+        // Default to box redaction; Shift temporarily toggles between box and brush.
+        BOOL shift = (e.modifierFlags & NSEventModifierFlagShift) != 0;
+        BOOL useBrush = s.mosaicBrush ? !shift : shift;
+        ann.mosaicRect = (ann.kind == SNToolMosaic && !useBrush);
         if (ann.kind == SNToolPen || (ann.kind == SNToolMosaic && !ann.mosaicRect)) {
             ann.points = [NSMutableArray arrayWithObject:[NSValue valueWithPoint:p]];
         }
@@ -734,6 +1058,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     self.down = YES;
     self.drag = -1;
     _hoveredAction = -1;
+    _hoveredSubTip = nil;
     _latchX = _latchY = NAN;
     if (s.locked) {
         int h = [self hitHandle:p rect:self.initial];
@@ -769,6 +1094,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         CGPoint clamped = CGPointMake(clamp(p.x, CGRectGetMinX(s.selection), CGRectGetMaxX(s.selection)),
                                       clamp(p.y, CGRectGetMinY(s.selection), CGRectGetMaxY(s.selection)));
         _draft.end = clamped;
+        _draft.cachedFrosted = nil;
         if (_draft.points) {
             CGPoint prev = _draft.points.lastObject.pointValue;
             if (hypot(clamped.x - prev.x, clamped.y - prev.y) >= 2.0)
@@ -919,13 +1245,13 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     NSString *pinKey = s.pinShortcut.length ? s.pinShortcut : @"F3";
     if (s.english) {
         NSArray *tips = @[
-            @"Rect 1", @"Arrow 2", @"Pen 3", @"Mosaic 4 (⇧ Rect)", @"Text 5", @"Undo ⌘Z",
+            @"Rect 1", @"Arrow 2", @"Pen 3", @"Redact 4", @"Text 5", @"Undo ⌘Z",
             @"Copy ↵", [NSString stringWithFormat:@"Pin %@", pinKey], @"Save ⌘S", @"OCR", @"Cancel Esc"
         ];
         return index >= 0 && index < kBarCount ? tips[index] : nil;
     }
     NSArray *tips = @[
-        @"矩形 1", @"箭头 2", @"画笔 3", @"打码 4 (⇧ 框选)", @"文字 5", @"撤销 ⌘Z",
+        @"矩形 1", @"箭头 2", @"画笔 3", @"打码 4", @"文字 5", @"撤销 ⌘Z",
         @"复制 ↵", [NSString stringWithFormat:@"贴图 %@", pinKey], @"保存 ⌘S", @"识字", @"取消 Esc"
     ];
     return index >= 0 && index < kBarCount ? tips[index] : nil;
@@ -948,8 +1274,19 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         NSRectClip(r);
         for (SNAnnotation *ann in s.annotations)
             drawAnnotation(ann, s, _screen.origin);
-        if (_draft)
+        if (_draft) {
             drawAnnotation(_draft, s, _screen.origin);
+            // Crisp hairline preview frame while dragging a box redaction.
+            if (_draft.kind == SNToolMosaic && _draft.mosaicRect) {
+                CGRect dr = CGRectStandardize(
+                    CGRectMake(_draft.start.x - _screen.origin.x, _draft.start.y - _screen.origin.y,
+                               _draft.end.x - _draft.start.x, _draft.end.y - _draft.start.y));
+                [[NSColor colorWithWhite:1.0 alpha:0.85] setStroke];
+                NSBezierPath *guide = [NSBezierPath bezierPathWithRect:dr];
+                guide.lineWidth = 1.0;
+                [guide stroke];
+            }
+        }
         [NSGraphicsContext restoreGraphicsState];
     }
 
@@ -1042,28 +1379,100 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
             }
 
             if (s.activeTool != SNToolNone) {
-                BOOL showColors = (s.activeTool != SNToolMosaic);
-                CGFloat subW = 16 + 3 * 22 + (showColors ? (9 + 6 * 22) : 0);
                 CGFloat subY = placedBelow ? NSMaxY(self.bar) + 6 : NSMinY(self.bar) - kSubH - 6;
                 subY = clamp(subY, NSMinY(work), NSMaxY(work) - kSubH);
-                CGFloat subX = clamp(NSMinX(self.bar), NSMinX(work), NSMaxX(work) - subW);
-                self.subBar = CGRectMake(subX, subY, subW, kSubH);
-                plate(self.subBar, 7);
 
-                CGFloat x = subX + 8;
-                const CGFloat radii[3] = {3.0, 4.5, 6.2};
-                for (NSInteger i = 0; i < 3; i++) {
-                    CGFloat cx = x + i * 22 + 11;
-                    CGFloat cy = subY + kSubH / 2;
-                    if (s.activeSize == i) {
-                        [[NSColor colorWithWhite:1.0 alpha:0.20] setFill];
-                        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 9, cy - 9, 18, 18)] fill];
+                if (s.activeTool == SNToolMosaic) {
+                    CGFloat subW = 12 + 3 * 26 + 9 + 2 * 26 + 9 + 3 * 22 + 4;
+                    CGFloat subX = clamp(NSMinX(self.bar), NSMinX(work), NSMaxX(work) - subW);
+                    self.subBar = CGRectMake(subX, subY, subW, kSubH);
+                    plate(self.subBar, 7);
+
+                    // 3 redaction styles: Mosaic / Frosted blur / Solid mask
+                    CGFloat x = subX + 6;
+                    NSArray<NSString *> *styleIcons = @[
+                        @"checkerboard.rectangle", @"aqi.medium", @"rectangle.fill"
+                    ];
+                    for (NSInteger i = 0; i < 3; i++) {
+                        CGRect cell = CGRectMake(x + i * 26, subY + 3, 24, kSubH - 6);
+                        if (s.mosaicStyle == i) {
+                            [NSColor.controlAccentColor setFill];
+                            [[NSBezierPath bezierPathWithRoundedRect:cell xRadius:5 yRadius:5] fill];
+                        }
+                        drawSymbolTinted(styleIcons[i], cell, 12.0, NSColor.whiteColor);
                     }
-                    CGFloat rad = radii[i];
-                    [NSColor.whiteColor setFill];
-                    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - rad, cy - rad, rad * 2, rad * 2)] fill];
-                }
-                if (showColors) {
+                    // Divider
+                    [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
+                    NSRectFill(NSMakeRect(round(x + 3 * 26 + 4), subY + 6, 1, kSubH - 12));
+
+                    // 2 shapes: Box (default) / Brush
+                    CGFloat sx = x + 3 * 26 + 9;
+                    NSArray<NSString *> *shapeIcons = @[ @"rectangle.dashed", @"paintbrush.pointed" ];
+                    for (NSInteger i = 0; i < 2; i++) {
+                        CGRect cell = CGRectMake(sx + i * 26, subY + 3, 24, kSubH - 6);
+                        BOOL selected = (i == 0 && !s.mosaicBrush) || (i == 1 && s.mosaicBrush);
+                        if (selected) {
+                            [[NSColor colorWithWhite:1.0 alpha:0.22] setFill];
+                            [[NSBezierPath bezierPathWithRoundedRect:cell xRadius:5 yRadius:5] fill];
+                        }
+                        drawSymbolTinted(shapeIcons[i], cell, 12.0, NSColor.whiteColor);
+                    }
+                    // Divider
+                    [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
+                    NSRectFill(NSMakeRect(round(sx + 2 * 26 + 4), subY + 6, 1, kSubH - 12));
+
+                    // 3 strength dots (for Mosaic/Frosted) or 3 shade dots (for Solid)
+                    CGFloat dx = sx + 2 * 26 + 9;
+                    const CGFloat radii[3] = {3.2, 4.7, 6.2};
+                    for (NSInteger i = 0; i < 3; i++) {
+                        CGFloat cx = dx + i * 22 + 11;
+                        CGFloat cy = subY + kSubH / 2;
+                        if (s.mosaicStyle == SNRedactSolid) {
+                            if (s.activeSize == i) {
+                                [NSColor.whiteColor setStroke];
+                                NSBezierPath *ring =
+                                    [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 8, cy - 8, 16, 16)];
+                                ring.lineWidth = 1.5;
+                                [ring stroke];
+                            }
+                            [solidRedactColor(i) setFill];
+                            NSBezierPath *dot =
+                                [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 5.5, cy - 5.5, 11, 11)];
+                            [dot fill];
+                            [[NSColor colorWithWhite:1.0 alpha:0.35] setStroke];
+                            dot.lineWidth = 1;
+                            [dot stroke];
+                        } else {
+                            if (s.activeSize == i) {
+                                [[NSColor colorWithWhite:1.0 alpha:0.22] setFill];
+                                [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 9, cy - 9, 18, 18)] fill];
+                            }
+                            CGFloat rad = radii[i];
+                            [NSColor.whiteColor setFill];
+                            [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - rad, cy - rad, rad * 2, rad * 2)]
+                                fill];
+                        }
+                    }
+                } else {
+                    CGFloat subW = 16 + 3 * 22 + 9 + 6 * 22;
+                    CGFloat subX = clamp(NSMinX(self.bar), NSMinX(work), NSMaxX(work) - subW);
+                    self.subBar = CGRectMake(subX, subY, subW, kSubH);
+                    plate(self.subBar, 7);
+
+                    CGFloat x = subX + 8;
+                    const CGFloat radii[3] = {3.0, 4.5, 6.2};
+                    for (NSInteger i = 0; i < 3; i++) {
+                        CGFloat cx = x + i * 22 + 11;
+                        CGFloat cy = subY + kSubH / 2;
+                        if (s.activeSize == i) {
+                            [[NSColor colorWithWhite:1.0 alpha:0.20] setFill];
+                            [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 9, cy - 9, 18, 18)] fill];
+                        }
+                        CGFloat rad = radii[i];
+                        [NSColor.whiteColor setFill];
+                        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - rad, cy - rad, rad * 2, rad * 2)]
+                            fill];
+                    }
                     [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
                     NSRectFill(NSMakeRect(round(x + 3 * 22 + 4), subY + 6, 1, kSubH - 12));
                     CGFloat cx0 = x + 3 * 22 + 9;
@@ -1091,15 +1500,21 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
             }
 
             NSString *tip = [self tooltipForAction:_hoveredAction];
+            CGRect tipAnchor = _hoveredAction >= 0 ? [self barButtonRect:_hoveredAction] : CGRectZero;
+            if (!tip.length && _hoveredSubTip.length) {
+                tip = _hoveredSubTip;
+                tipAnchor = _hoveredSubRect;
+            }
             if (tip.length) {
                 NSDictionary *tipAttrs = pillAttrs(NO, 11, NSColor.whiteColor);
                 CGFloat tipW = ceil([tip sizeWithAttributes:tipAttrs].width) + 18;
-                CGRect btn = [self barButtonRect:_hoveredAction];
-                CGFloat tipX = clamp(NSMidX(btn) - tipW / 2, NSMinX(work), NSMaxX(work) - tipW);
-                CGFloat tipY = placedBelow ? (NSMinY(self.bar) - 28) : (NSMaxY(self.bar) + 6);
-                if (tipY < NSMinY(work) || CGRectIntersectsRect(CGRectMake(tipX, tipY, tipW, 22), self.subBar))
-                    tipY = placedBelow ? (NSMaxY(CGRectIsEmpty(self.subBar) ? self.bar : self.subBar) + 6)
-                                       : (NSMinY(CGRectIsEmpty(self.subBar) ? self.bar : self.subBar) - 28);
+                CGFloat tipX = clamp(NSMidX(tipAnchor) - tipW / 2, NSMinX(work), NSMaxX(work) - tipW);
+                CGRect group = CGRectIsEmpty(self.subBar) ? self.bar : CGRectUnion(self.bar, self.subBar);
+                CGFloat tipY = placedBelow ? (NSMinY(group) - 28) : (NSMaxY(group) + 6);
+                if (tipY < NSMinY(work))
+                    tipY = NSMaxY(group) + 6;
+                if (tipY + 22 > NSMaxY(work))
+                    tipY = NSMinY(group) - 28;
                 CGRect tipRect = CGRectMake(tipX, clamp(tipY, NSMinY(work), NSMaxY(work) - 22), tipW, 22);
                 plate(tipRect, 5);
                 drawText(tip, tipRect, tipAttrs);
@@ -1188,7 +1603,6 @@ void SNPrepareCommit(SNCaptureSession *self) {
     if (!cg)
         return;
 
-    // Set up flipped logical coordinates scaled to physical output pixels.
     CGContextTranslateCTM(cg, 0, outH);
     CGContextScaleCTM(cg, (CGFloat)outW / sel.size.width, -(CGFloat)outH / sel.size.height);
 
