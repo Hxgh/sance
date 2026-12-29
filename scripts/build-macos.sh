@@ -58,7 +58,13 @@ app="src-tauri/target/$profile/bundle/macos/Sance.app"
 
 sign=(--timestamp=none --sign -)
 if ! $unsigned; then
-  sign=(--timestamp --options runtime --sign "$APPLE_SIGNING_IDENTITY")
+  if [[ "$APPLE_SIGNING_IDENTITY" == "Developer ID Application:"* ]]; then
+    sign=(--timestamp --options runtime --sign "$APPLE_SIGNING_IDENTITY")
+  else
+    # Local self-signed code signing certificate: keeps a stable Designated Requirement
+    # so macOS TCC permissions persist across local rebuilds without Apple timestamping.
+    sign=(--timestamp=none --sign "$APPLE_SIGNING_IDENTITY")
+  fi
 fi
 codesign --force "${sign[@]}" "$app"
 codesign --verify --deep --strict "$app"

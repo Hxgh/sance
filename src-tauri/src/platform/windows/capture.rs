@@ -159,7 +159,7 @@ unsafe extern "system" fn candidate(h: HWND, l: LPARAM) -> i32 {
     std::panic::catch_unwind(|| unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(h, &mut pid);
-        if pid == GetCurrentProcessId() || IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+        if IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
             return 1;
         }
         let mut cloaked = 0u32;

@@ -57,8 +57,9 @@ static NSArray *windows(void) {
     NSMutableArray *result = [NSMutableArray array];
     for (NSDictionary *w in list) {
         NSNumber *pid = w[(__bridge id)kCGWindowOwnerPID];
+        NSInteger layer = [w[(__bridge id)kCGWindowLayer] integerValue];
         CGRect r;
-        if (pid.intValue == getpid() || [w[(__bridge id)kCGWindowAlpha] doubleValue] <= 0.01 ||
+        if (layer >= NSScreenSaverWindowLevel || [w[(__bridge id)kCGWindowAlpha] doubleValue] <= 0.01 ||
             !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge id)kCGWindowBounds],
                                                     &r) ||
             r.size.width < 4 || r.size.height < 4)
@@ -126,6 +127,7 @@ static NSData *pixels(CGImageRef image) {
     self.activeSize = 1;
     self.activeColor = 0;
     self.mosaicStyle = 0;
+    self.redactStrength = 0.55;
     self.mosaicBrush = NO;
     uint64_t ctx = self.ctx;
     [SCShareableContent
@@ -142,16 +144,13 @@ static NSData *pixels(CGImageRef image) {
                                        });
                                        return;
                                    }
-                                   NSMutableArray *excluded = [NSMutableArray array];
-                                   for (SCWindow *w in content.windows)
-                                       if (w.owningApplication.processID == getpid())
-                                           [excluded addObject:w];
+                                   // Capture happens before overlay panels exist, so include Sance's own windows.
                                    NSMutableDictionary *frames = [NSMutableDictionary dictionary],
                                                        *sizes = [NSMutableDictionary dictionary];
                                    for (SCDisplay *display in content.displays) {
                                        SCContentFilter *filter =
                                            [[SCContentFilter alloc] initWithDisplay:display
-                                                                   excludingWindows:excluded];
+                                                                   excludingWindows:@[]];
                                        SCStreamConfiguration *config = [SCStreamConfiguration new];
                                        CGRect bounds = display.frame;
                                        config.width = lround(bounds.size.width * filter.pointPixelScale);

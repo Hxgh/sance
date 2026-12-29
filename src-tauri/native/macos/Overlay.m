@@ -56,6 +56,7 @@ typedef NS_ENUM(NSInteger, SNRedactStyle) {
 @property SNTool kind;
 @property SNRedactStyle redactStyle;
 @property NSInteger sizeIndex, colorIndex;
+@property CGFloat redactStrength;
 @property CGPoint start, end;
 @property BOOL mosaicRect;
 @property(strong) NSMutableArray<NSValue *> *points;
@@ -102,18 +103,19 @@ static CGFloat fontSizeFor(NSInteger sizeIndex) {
     const CGFloat sizes[3] = {15.0, 20.0, 28.0};
     return sizes[MAX(0, MIN(sizeIndex, 2))];
 }
-// Coarse block sizes chosen to prevent Depix / super-resolution text reconstruction.
-static CGFloat mosaicBlockFor(NSInteger sizeIndex) {
-    const CGFloat blocks[3] = {12.0, 18.0, 26.0};
-    return blocks[MAX(0, MIN(sizeIndex, 2))];
+// Coarse block/cell sizes driven by continuous strength [0.20..1.00] (default 0.55)
+// to prevent Depix / super-resolution text reconstruction even at the lowest setting.
+static CGFloat mosaicBlockForStrength(CGFloat strength) {
+    CGFloat s = clamp(strength, 0.20, 1.00);
+    return round(10.0 + (s - 0.20) * 25.0); // 10..30 pt (default 0.55 -> ~19 pt)
 }
-static CGFloat mosaicBrushRadiusFor(NSInteger sizeIndex) {
-    const CGFloat radii[3] = {14.0, 22.0, 34.0};
-    return radii[MAX(0, MIN(sizeIndex, 2))];
+static CGFloat mosaicBrushRadiusForStrength(CGFloat strength) {
+    CGFloat s = clamp(strength, 0.20, 1.00);
+    return round(14.0 + (s - 0.20) * 28.0); // 14..36 pt
 }
-static CGFloat frostedCellFor(NSInteger sizeIndex) {
-    const CGFloat cells[3] = {10.0, 16.0, 24.0};
-    return cells[MAX(0, MIN(sizeIndex, 2))];
+static CGFloat frostedCellForStrength(CGFloat strength) {
+    CGFloat s = clamp(strength, 0.20, 1.00);
+    return round(9.0 + (s - 0.20) * 24.0); // 9..28 pt (default 0.55 -> ~17 pt)
 }
 
 static uint32_t mixHash(int64_t a, int64_t b, uint32_t salt) {
@@ -201,13 +203,13 @@ static const CGFloat kSubH = 28.0;
 @property(strong) NSImage *image;
 @property(strong) NSData *data;
 @property CGSize pixels;
-@property CGRect screen, work, initial, bar, subBar;
+@property CGRect screen, work, initial, bar, subBar, sliderRect;
 @property CGPoint start;
 @property int drag;
 @property NSInteger hoveredAction;
 @property(copy) NSString *hoveredSubTip;
 @property CGRect hoveredSubRect;
-@property BOOL down;
+@property BOOL down, draggingSlider;
 @property(strong) SNAnnotation *draft;
 @property(strong) NSTextField *textEditor;
 @property CGPoint textAnchor;
@@ -266,7 +268,7 @@ static CGRect redactBounds(SNAnnotation *ann) {
     }
     if (!ann.points.count)
         return CGRectZero;
-    CGFloat rad = mosaicBrushRadiusFor(ann.sizeIndex);
+    CGFloat rad = mosaicBrushRadiusForStrength(ann.redactStrength);
     CGPoint first = ann.points.firstObject.pointValue;
     CGFloat minX = first.x, maxX = first.x, minY = first.y, maxY = first.y;
     for (NSValue *val in ann.points) {
@@ -285,7 +287,7 @@ static NSBezierPath *redactClipPath(SNAnnotation *ann, CGPoint origin) {
                                                 ann.end.x - ann.start.x, ann.end.y - ann.start.y));
         return [NSBezierPath bezierPathWithRect:r];
     }
-    CGFloat rad = mosaicBrushRadiusFor(ann.sizeIndex);
+    CGFloat rad = mosaicBrushRadiusForStrength(ann.redactStrength);
     NSBezierPath *path = [NSBezierPath bezierPath];
     for (NSUInteger i = 0; i < ann.points.count; i++) {
         CGPoint p0 = ann.points[i].pointValue;
@@ -303,7 +305,7 @@ static NSBezierPath *redactClipPath(SNAnnotation *ann, CGPoint origin) {
 }
 
 static void drawAntiReverseMosaic(SNAnnotation *ann, SNCaptureSession *session, CGPoint origin) {
-    CGFloat block = mosaicBlockFor(ann.sizeIndex);
+    CGFloat block = mosaicBlockForStrength(ann.redactStrength);
     NSMutableSet<NSString *> *cells = [NSMutableSet set];
     if (ann.mosaicRect) {
         CGRect rect = CGRectStandardize(
@@ -320,7 +322,7 @@ static void drawAntiReverseMosaic(SNAnnotation *ann, SNCaptureSession *session, 
             }
         }
     } else {
-        CGFloat rad = mosaicBrushRadiusFor(ann.sizeIndex);
+        CGFloat rad = mosaicBrushRadiusForStrength(ann.redactStrength);
         NSArray<NSValue *> *pts = ann.points;
         for (NSUInteger i = 0; i < pts.count; i++) {
             CGPoint p0 = pts[i].pointValue;
@@ -375,10 +377,10 @@ static void drawAntiReverseMosaic(SNAnnotation *ann, SNCaptureSession *session, 
 }
 
 // Anti-reversal frosted blur: severe downsampling + quantization + multi-pass blur + frosted grain.
-static NSImage *buildFrostedImage(SNCaptureSession *session, CGRect bounds, NSInteger sizeIndex) {
+static NSImage *buildFrostedImage(SNCaptureSession *session, CGRect bounds, CGFloat strength) {
     if (CGRectIsEmpty(bounds) || bounds.size.width < 2 || bounds.size.height < 2)
         return nil;
-    CGFloat cell = frostedCellFor(sizeIndex);
+    CGFloat cell = frostedCellForStrength(strength);
     // 1. Sample onto a coarse grid (irrecoverably discards character-scale detail).
     NSInteger gw = MAX(2, (NSInteger)ceil(bounds.size.width / cell) + 2);
     NSInteger gh = MAX(2, (NSInteger)ceil(bounds.size.height / cell) + 2);
@@ -403,8 +405,9 @@ static NSImage *buildFrostedImage(SNCaptureSession *session, CGRect bounds, NSIn
             a[idx + 2] = quantizeAndDither(bl, h >> 10, 20, 12);
         }
     }
-    // 2. Two separable box-blur passes on the coarse grid (approximates heavy Gaussian).
-    for (int pass = 0; pass < 2; pass++) {
+    // 2. Separable box-blur passes on the coarse grid (2 passes normally, 3 passes at high strength).
+    int passes = strength >= 0.75 ? 3 : 2;
+    for (int pass = 0; pass < passes; pass++) {
         // Horizontal
         for (NSInteger y = 0; y < gh; y++) {
             for (NSInteger x = 0; x < gw; x++) {
@@ -496,7 +499,7 @@ static void drawFrosted(SNAnnotation *ann, SNCaptureSession *session, CGPoint or
     if (CGRectIsEmpty(bounds) || bounds.size.width < 2 || bounds.size.height < 2)
         return;
     if (!ann.cachedFrosted || !CGRectEqualToRect(ann.cachedBounds, bounds)) {
-        ann.cachedFrosted = buildFrostedImage(session, bounds, ann.sizeIndex);
+        ann.cachedFrosted = buildFrostedImage(session, bounds, ann.redactStrength);
         ann.cachedBounds = bounds;
     }
     if (!ann.cachedFrosted)
@@ -705,13 +708,21 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
             }
         }
         CGFloat dx = sx + 2 * 26 + 9;
-        for (NSInteger i = 0; i < 3; i++) {
-            CGRect cell = CGRectMake(dx + i * 22, self.subBar.origin.y, 22, kSubH);
-            if (contains(cell, local)) {
-                if (sizeOut) *sizeOut = i;
-                if (rectOut) *rectOut = cell;
-                return YES;
+        if (s.mosaicStyle == SNRedactSolid) {
+            for (NSInteger i = 0; i < 3; i++) {
+                CGRect cell = CGRectMake(dx + i * 22, self.subBar.origin.y, 22, kSubH);
+                if (contains(cell, local)) {
+                    if (sizeOut) *sizeOut = i;
+                    if (rectOut) *rectOut = cell;
+                    return YES;
+                }
             }
+        } else if (!CGRectIsEmpty(self.sliderRect) && contains(NSInsetRect(self.sliderRect, -6, -6), local)) {
+            if (tipOut) {
+                *tipOut = [NSString stringWithFormat:@"%ld%%", (long)lround(s.redactStrength * 100.0)];
+            }
+            if (rectOut) *rectOut = self.sliderRect;
+            return YES;
         }
         return NO;
     }
@@ -944,7 +955,19 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     [self refresh];
 }
 - (void)scrollWheel:(NSEvent *)e {
-    if (self.capture.locked || !self.parents.count || !e.scrollingDeltaY)
+    if (!e.scrollingDeltaY)
+        return;
+    SNCaptureSession *s = self.capture;
+    if (s.locked && s.activeTool == SNToolMosaic && s.mosaicStyle != SNRedactSolid) {
+        CGFloat step = e.hasPreciseScrollingDeltas ? (e.scrollingDeltaY * 0.005)
+                                                   : (e.scrollingDeltaY > 0 ? 0.05 : -0.05);
+        s.redactStrength = clamp(s.redactStrength + step, 0.20, 1.00);
+        _hoveredSubTip = [NSString stringWithFormat:@"%ld%%", (long)lround(s.redactStrength * 100.0)];
+        _hoveredSubRect = self.sliderRect;
+        [self refresh];
+        return;
+    }
+    if (s.locked || !self.parents.count)
         return;
     [self cycleDepth:e.scrollingDeltaY < 0 ? 1 : -1];
 }
@@ -973,6 +996,19 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     s.cursor = p;
     self.initial = s.selection;
     CGPoint local = [self convertPoint:e.locationInWindow fromView:nil];
+
+    if (!CGRectIsEmpty(self.sliderRect) && s.activeTool == SNToolMosaic &&
+        s.mosaicStyle != SNRedactSolid && contains(NSInsetRect(self.sliderRect, -6, -6), local)) {
+        CGFloat t = clamp((local.x - CGRectGetMinX(self.sliderRect)) / MAX(1.0, self.sliderRect.size.width),
+                          0.0, 1.0);
+        s.redactStrength = 0.20 + t * 0.80;
+        self.down = YES;
+        self.draggingSlider = YES;
+        _hoveredSubTip = [NSString stringWithFormat:@"%ld%%", (long)lround(s.redactStrength * 100.0)];
+        _hoveredSubRect = self.sliderRect;
+        [self refresh];
+        return;
+    }
 
     NSInteger subStyle = -1, subBrush = -1, subSize = -1, subColor = -1;
     if ([self hitSubBar:local styleOut:&subStyle brushOut:&subBrush sizeOut:&subSize colorOut:&subColor
@@ -1025,6 +1061,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         SNAnnotation *ann = [SNAnnotation new];
         ann.kind = (SNTool)s.activeTool;
         ann.redactStyle = (SNRedactStyle)s.mosaicStyle;
+        ann.redactStrength = s.redactStrength;
         ann.sizeIndex = s.activeSize;
         ann.colorIndex = s.activeColor;
         ann.start = p;
@@ -1088,6 +1125,16 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     if (!self.down)
         return;
     SNCaptureSession *s = self.capture;
+    if (self.draggingSlider) {
+        CGPoint local = [self convertPoint:e.locationInWindow fromView:nil];
+        CGFloat t = clamp((local.x - CGRectGetMinX(self.sliderRect)) / MAX(1.0, self.sliderRect.size.width),
+                          0.0, 1.0);
+        s.redactStrength = 0.20 + t * 0.80;
+        _hoveredSubTip = [NSString stringWithFormat:@"%ld%%", (long)lround(s.redactStrength * 100.0)];
+        _hoveredSubRect = self.sliderRect;
+        [self refresh];
+        return;
+    }
     CGPoint p = [self point:e];
     s.cursor = p;
     if (self.drag == -2 && _draft) {
@@ -1138,6 +1185,11 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     if (!self.down)
         return;
     self.down = NO;
+    if (self.draggingSlider) {
+        self.draggingSlider = NO;
+        [self refresh];
+        return;
+    }
     if (self.drag == -2 && _draft) {
         BOOL valid = _draft.points ? _draft.points.count > 0
                                    : hypot(_draft.end.x - _draft.start.x, _draft.end.y - _draft.start.y) >= 3.0;
@@ -1297,6 +1349,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     [mask fill];
     self.bar = CGRectZero;
     self.subBar = CGRectZero;
+    self.sliderRect = CGRectZero;
 
     if (!CGRectIsEmpty(r) && CGRectIntersectsRect(self.bounds, r)) {
         CGFloat line = MAX(1.0, 1.5 / self.window.backingScaleFactor);
@@ -1326,7 +1379,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         plate(pill, 6);
         drawText(title, pill, dimAttrs);
 
-        if (s.locked && !self.down) {
+        if (s.locked && (!self.down || self.draggingSlider)) {
             CGFloat extraH = s.activeTool != SNToolNone ? (kSubH + 6) : 0;
             CGFloat y = NSMaxY(r) + 10;
             BOOL placedBelow = YES;
@@ -1383,7 +1436,8 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
                 subY = clamp(subY, NSMinY(work), NSMaxY(work) - kSubH);
 
                 if (s.activeTool == SNToolMosaic) {
-                    CGFloat subW = 12 + 3 * 26 + 9 + 2 * 26 + 9 + 3 * 22 + 4;
+                    CGFloat rightW = (s.mosaicStyle == SNRedactSolid) ? (3 * 22 + 4) : 112;
+                    CGFloat subW = 12 + 3 * 26 + 9 + 2 * 26 + 9 + rightW;
                     CGFloat subX = clamp(NSMinX(self.bar), NSMinX(work), NSMaxX(work) - subW);
                     self.subBar = CGRectMake(subX, subY, subW, kSubH);
                     plate(self.subBar, 7);
@@ -1421,13 +1475,11 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
                     [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
                     NSRectFill(NSMakeRect(round(sx + 2 * 26 + 4), subY + 6, 1, kSubH - 12));
 
-                    // 3 strength dots (for Mosaic/Frosted) or 3 shade dots (for Solid)
                     CGFloat dx = sx + 2 * 26 + 9;
-                    const CGFloat radii[3] = {3.2, 4.7, 6.2};
-                    for (NSInteger i = 0; i < 3; i++) {
-                        CGFloat cx = dx + i * 22 + 11;
-                        CGFloat cy = subY + kSubH / 2;
-                        if (s.mosaicStyle == SNRedactSolid) {
+                    if (s.mosaicStyle == SNRedactSolid) {
+                        for (NSInteger i = 0; i < 3; i++) {
+                            CGFloat cx = dx + i * 22 + 11;
+                            CGFloat cy = subY + kSubH / 2;
                             if (s.activeSize == i) {
                                 [NSColor.whiteColor setStroke];
                                 NSBezierPath *ring =
@@ -1442,16 +1494,25 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
                             [[NSColor colorWithWhite:1.0 alpha:0.35] setStroke];
                             dot.lineWidth = 1;
                             [dot stroke];
-                        } else {
-                            if (s.activeSize == i) {
-                                [[NSColor colorWithWhite:1.0 alpha:0.22] setFill];
-                                [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 9, cy - 9, 18, 18)] fill];
-                            }
-                            CGFloat rad = radii[i];
-                            [NSColor.whiteColor setFill];
-                            [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - rad, cy - rad, rad * 2, rad * 2)]
-                                fill];
                         }
+                    } else {
+                        // Continuous blur/mosaic strength slider [20%..100%] + numeric readout.
+                        CGFloat trackW = 64.0;
+                        CGFloat cy = subY + kSubH / 2.0;
+                        self.sliderRect = CGRectMake(dx + 4, cy - 6, trackW, 12);
+                        CGRect track = CGRectMake(dx + 4, cy - 1.5, trackW, 3);
+                        [[NSColor colorWithWhite:1.0 alpha:0.22] setFill];
+                        [[NSBezierPath bezierPathWithRoundedRect:track xRadius:1.5 yRadius:1.5] fill];
+                        CGFloat norm = clamp((s.redactStrength - 0.20) / 0.80, 0.0, 1.0);
+                        CGRect fill = CGRectMake(dx + 4, cy - 1.5, trackW * norm, 3);
+                        [NSColor.controlAccentColor setFill];
+                        [[NSBezierPath bezierPathWithRoundedRect:fill xRadius:1.5 yRadius:1.5] fill];
+                        CGFloat kx = dx + 4 + trackW * norm;
+                        [NSColor.whiteColor setFill];
+                        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(kx - 5, cy - 5, 10, 10)] fill];
+                        NSString *pct = [NSString stringWithFormat:@"%ld%%", (long)lround(s.redactStrength * 100.0)];
+                        drawText(pct, CGRectMake(dx + 4 + trackW + 2, subY, 42, kSubH),
+                                 pillAttrs(YES, 10.5, [NSColor colorWithWhite:1.0 alpha:0.82]));
                     }
                 } else {
                     CGFloat subW = 16 + 3 * 22 + 9 + 6 * 22;
@@ -1521,7 +1582,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
             }
         }
     }
-    if (contains(_screen, s.cursor) && (!s.locked || (self.down && self.drag != -2))) {
+    if (contains(_screen, s.cursor) && (!s.locked || (self.down && self.drag != -2 && !self.draggingSlider))) {
         CGFloat x = s.cursor.x - _screen.origin.x, y = s.cursor.y - _screen.origin.y;
         CGRect loupe = CGRectMake(x + 158 > NSWidth(self.bounds) ? x - 158 : x + 18,
                                   y + 144 > NSHeight(self.bounds) ? y - 144 : y + 18, 140, 126);

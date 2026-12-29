@@ -66,6 +66,7 @@ void SNCloseInspector(uint64_t ctx);
 @property(strong) NSMutableArray<NSPanel *> *panels;
 @property(strong) NSMutableArray *annotations;
 @property NSInteger activeTool, activeSize, activeColor, mosaicStyle;
+@property CGFloat redactStrength;
 @property BOOL mosaicBrush;
 @property CGRect selection;
 @property(copy) NSString *source;
