@@ -3,14 +3,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=native/macos/SanceNative.h");
         let mut build = cc::Build::new();
-        for unit in [
-            "Capture",
-            "Overlay",
-            "PinPanel",
-            "Inspector",
-            "Recognition",
-            "System",
-        ] {
+        for unit in ["Capture", "Overlay", "PinPanel", "Recognition", "System"] {
             let path = format!("native/macos/{unit}.m");
             println!("cargo:rerun-if-changed={path}");
             build.file(path);

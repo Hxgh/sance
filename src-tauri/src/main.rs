@@ -96,6 +96,8 @@ fn main() {
             desktop::restore_all_interactive,
             desktop::set_control_snap,
             desktop::set_capture_frame_color,
+            desktop::set_capture_prefs,
+            desktop::reset_all_settings,
             desktop::set_translate_config,
             desktop::update_state,
             desktop::check_update,

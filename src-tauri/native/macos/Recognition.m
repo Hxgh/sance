@@ -5,12 +5,17 @@ id SNRecognize(NSDictionary *args, NSData *bytes) {
     CGImageRef image = SNImage(args, bytes);
     if (!image)
         return SNError(@"invalid_raster");
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+    id result = SNRecognizeImage(image, args[@"languages"]);
     CGImageRelease(image);
+    return result;
+}
+
+id SNRecognizeImage(CGImageRef image, NSArray *languages) {
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
     VNRecognizeTextRequest *text = [VNRecognizeTextRequest new];
     text.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
     text.usesLanguageCorrection = YES;
-    NSArray *languages = args[@"languages"];
+    text.automaticallyDetectsLanguage = YES;
     NSError *error = nil;
     if (languages.count) {
         NSArray *supported = [text supportedRecognitionLanguagesAndReturnError:&error];
@@ -28,7 +33,7 @@ id SNRecognize(NSDictionary *args, NSData *bytes) {
     if (![handler performRequests:@[ text, qr ] error:&error])
         return SNError(error.localizedDescription);
     NSMutableArray *lines = [NSMutableArray array], *codes = [NSMutableArray array],
-                   *blocks = [NSMutableArray array];
+                   *blocks = [NSMutableArray array], *boxes = [NSMutableArray array];
     for (VNRecognizedTextObservation *row in text.results) {
         NSString *line = [row topCandidates:1].firstObject.string;
         if (line.length) {
@@ -45,11 +50,15 @@ id SNRecognize(NSDictionary *args, NSData *bytes) {
         }
     }
     for (VNBarcodeObservation *code in qr.results)
-        if (code.payloadStringValue.length)
+        if (code.payloadStringValue.length) {
             [codes addObject:code.payloadStringValue];
+            CGRect b = code.boundingBox;
+            [boxes addObject:@{@"text":code.payloadStringValue, @"x":@(b.origin.x),
+                @"y":@(1-CGRectGetMaxY(b)), @"width":@(b.size.width), @"height":@(b.size.height)}];
+        }
     return @{
         @"text" : [lines componentsJoinedByString:@"\n"],
-        @"qr_payloads" : codes,
+        @"qr_payloads" : codes, @"codes": boxes,
         @"blocks" : blocks,
     };
 }

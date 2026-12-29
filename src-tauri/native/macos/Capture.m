@@ -126,6 +126,16 @@ static NSData *pixels(CGImageRef image) {
 }
 
 @implementation SNCaptureSession
+- (void)setSelection:(CGRect)selection {
+    if (!CGRectEqualToRect(_selection, selection)) {
+        _previewToken++;
+        _translations = nil;
+        _reader = nil;
+        _notice = nil;
+        _translated = _translating = NO;
+    }
+    _selection = selection;
+}
 - (BOOL)active {
     return current == self;
 }
@@ -133,6 +143,11 @@ static NSData *pixels(CGImageRef image) {
     if (!self.active)
         return;
     uint64_t ctx = self.ctx;
+    NSMutableDictionary *result = event.mutableCopy;
+    if (self.rememberTools && event[@"kind"])
+        result[@"tools"] = @{@"remember_capture_tools":@YES, @"default_redact_style":@(_mosaicStyle),
+            @"default_redact_brush":@(_mosaicBrush), @"default_redact_strength":@(_redactStrength),
+            @"default_annotation_size":@(_activeSize), @"default_annotation_color":@(_activeColor)};
     // Detach before ordering out: AppKit may synchronously re-enter a shortcut handler.
     NSArray *closing = self.panels.copy;
     [self.panels removeAllObjects];
@@ -140,7 +155,7 @@ static NSData *pixels(CGImageRef image) {
     for (NSPanel *p in closing)
         [p orderOut:nil];
     [NSCursor.arrowCursor set];
-    SNEmit(ctx, event);
+    SNEmit(ctx, result);
 }
 - (BOOL)commit:(NSString *)action {
     if (!self.active || CGRectIsEmpty(self.selection))
@@ -157,11 +172,7 @@ static NSData *pixels(CGImageRef image) {
     self.panels = [NSMutableArray array];
     self.annotations = [NSMutableArray array];
     self.activeTool = 0;
-    self.activeSize = 1;
-    self.activeColor = 0;
-    self.mosaicStyle = 0;
-    self.redactStrength = 0.68;
-    self.mosaicBrush = NO;
+    self.redoStack = [NSMutableArray array];
     uint64_t ctx = self.ctx;
     [SCShareableContent
         getShareableContentExcludingDesktopWindows:NO
@@ -250,11 +261,39 @@ id SNCapture(NSDictionary *a) {
         NSString *pinShortcut = SNValue(a[@"pin_shortcut"]);
         current.pinShortcut = pinShortcut.length ? pinShortcut : @"F3";
         current.frameColor = SNColorFromHex(SNValue(a[@"frame_color"]) ?: @"#C7A96B");
+        NSDictionary *tools = a[@"tools"];
+        current.rememberTools = [tools[@"remember_capture_tools"] boolValue];
+        current.activeSize = [tools[@"default_annotation_size"] ?: @1 integerValue];
+        current.activeColor = [tools[@"default_annotation_color"] integerValue];
+        current.mosaicStyle = [tools[@"default_redact_style"] integerValue];
+        current.mosaicBrush = [tools[@"default_redact_brush"] boolValue];
+        current.redactStrength = [tools[@"default_redact_strength"] ?: @0.32 doubleValue];
         [current start];
         return @YES;
     }
     if (!current || current.session != session)
         return @NO;
+    if ([a[@"op"] isEqual:@"captureOverlay"]) {
+        if (current.previewToken != [a[@"token"] unsignedIntegerValue])
+            return @NO;
+        NSDictionary *result = a[@"result"];
+        current.notice = nil;
+        if (current.translating) {
+            current.translating = NO;
+            current.translations = result[@"translations"];
+            current.translated = current.translations.count > 0;
+            if (!current.translated)
+                current.notice = current.english ? @"Translation unavailable" : @"暂无译文";
+        } else if (current.reader) {
+            current.reader.lines = result[@"blocks"];
+            current.reader.codes = result[@"codes"];
+            if (!current.reader.lines.count && !current.reader.codes.count)
+                current.notice = current.english ? @"No text found" : @"未识别到文字";
+        }
+        for (NSPanel *panel in current.panels)
+            panel.contentView.needsDisplay = YES;
+        return @YES;
+    }
     if ([a[@"op"] isEqual:@"capturePin"])
         return @([current commit:@"pin"]);
     [current finish:@{@"kind" : @"cancel"}];

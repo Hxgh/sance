@@ -53,7 +53,7 @@ static inline NSImage *SNSymbol(NSString *name, CGFloat pt, NSFontWeight weight)
     if (!img)
         return nil;
     NSImageSymbolConfiguration *cfg =
-        [NSImageSymbolConfiguration configurationWithPointSize:pt weight:weight];
+        [NSImageSymbolConfiguration configurationWithPointSize:pt weight:weight scale:NSImageSymbolScaleMedium];
     NSImage *styled = [img imageWithSymbolConfiguration:cfg];
     return styled ?: img;
 }
@@ -66,9 +66,22 @@ bool sn_accessibility_access(void);
 BOOL SNOpenPrivacyPane(NSString *pane);
 id SNRequestScreenCapture(void);
 id SNPin(NSDictionary *args, NSData *bytes);
-id SNInspector(NSDictionary *args, uint64_t ctx);
-void SNCloseInspector(uint64_t ctx);
 @interface SNKeyPanel : NSPanel
+@end
+
+void SNDrawTranslations(NSArray *blocks, CGRect rect);
+id SNRecognizeImage(CGImageRef image, NSArray *languages);
+@interface SNTextSelection : NSObject
+@property(copy) NSArray *lines, *codes;
+@property NSInteger anchor, focus;
+@property CGPoint start, end;
+@property BOOL dragged;
+@property(copy) NSString *copied;
+- (void)draw:(CGRect)rect;
+- (void)press:(CGPoint)p inRect:(CGRect)rect view:(NSView *)view;
+- (void)drag:(CGPoint)p inRect:(CGRect)rect;
+- (NSString *)selectedText;
+- (void)copySelection:(NSView *)view;
 @end
 
 @interface SNCaptureSession : NSObject
@@ -78,11 +91,16 @@ void SNCloseInspector(uint64_t ctx);
 @property(strong) NSColor *frameColor;
 @property(copy) NSArray<NSDictionary *> *windows;
 @property(strong) NSMutableArray<NSPanel *> *panels;
-@property(strong) NSMutableArray *annotations;
+@property(strong) NSMutableArray *annotations, *redoStack;
+@property(strong) SNTextSelection *reader;
+@property(copy) NSArray *translations;
+@property BOOL translating, translated, rememberTools;
+@property NSUInteger previewToken;
+@property(copy) NSString *notice;
 @property NSInteger activeTool, activeSize, activeColor, mosaicStyle;
 @property CGFloat redactStrength;
 @property BOOL mosaicBrush;
-@property CGRect selection;
+@property(nonatomic) CGRect selection;
 @property(copy) NSString *source;
 @property BOOL locked;
 @property CGPoint cursor;

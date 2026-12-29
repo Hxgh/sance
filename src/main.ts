@@ -24,6 +24,7 @@ import {
   appWindow,
   onLibraryChanged,
   onScreenCaptureAccess,
+  onCaptureTools,
   onShortcutTrigger,
   onSnapState,
   onUpdateState,
@@ -355,6 +356,19 @@ const settingsDialog = createSettingsDialog(t, {
       .then(applyBackendSnapshot)
       .catch(() => {});
   },
+  onResetAll: async () => {
+    const next = await api.resetAllSettings();
+    Object.assign(prefs, defaults, { header: "compact" });
+    savePrefs(prefs);
+    applyTheme(prefs.theme);
+    await appWindow.setTheme(null).catch(() => {});
+    applyBackendSnapshot(next);
+    syncDocumentMeta(true);
+    refreshLibrary();
+  },
+  onCapturePrefsChange: async (tools) => {
+    applyBackendSnapshot(await api.setCapturePrefs(tools));
+  },
   onCaptureFrameColorChange: async (color) => {
     const next = await api.setCaptureFrameColor(color);
     applyBackendSnapshot(next);
@@ -576,6 +590,9 @@ const onWindowFocus = () => {
 window.addEventListener("focus", onWindowFocus);
 
 const unlistenLibrary = onLibraryChanged(refreshLibrary);
+const unlistenTools = onCaptureTools((tools) => {
+  if (backend) applyBackendSnapshot({ ...backend, ...tools });
+});
 const unlistenCaptureAccess = onScreenCaptureAccess((screen_capture) => {
   if (backend?.platform !== "macos" || !backend.permissions) return;
   ++permissionCheck;
@@ -627,6 +644,7 @@ window.addEventListener(
     void unlistenSize.then((fn) => fn());
     void unlistenShortcut.then((fn) => fn());
     void unlistenLibrary.then((fn) => fn());
+    void unlistenTools.then((fn) => fn());
     void unlistenCaptureAccess.then((fn) => fn());
   },
   { once: true },

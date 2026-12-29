@@ -30,7 +30,11 @@ bool sn_frame(uint64_t ctx, uint32_t display, CGRect bounds, const uint8_t *byte
 }
 bool sn_accessibility_access(void) { return false; }
 BOOL SNOpenPrivacyPane(NSString *pane) { (void)pane; abort(); }
-void SNEmit(uint64_t ctx, NSDictionary *event) { (void)ctx; (void)event; abort(); }
+static NSDictionary *lastEvent;
+void SNEmit(uint64_t ctx, NSDictionary *event) {
+    assert(ctx == 1);
+    lastEvent = event;
+}
 
 static void testWindows(NSPanel *panel) {
     CGRect r = SNFlip(panel.frame);
@@ -75,7 +79,7 @@ static void testHover(SNOverlay *view) {
 }
 
 static void testRedaction(SNOverlay *view) {
-    assert(mosaicBlockForStrength(.20) == 7 && mosaicBlockForStrength(.68) == 12 &&
+    assert(mosaicBlockForStrength(.15) == 6 && mosaicBlockForStrength(.32) == 8 &&
            mosaicBlockForStrength(1) == 22);
     SNCaptureSession *s = view.capture;
     s.selection = view.screen;
@@ -123,6 +127,34 @@ static void testRedaction(SNOverlay *view) {
     assert(m[0] == m[1] && m[1] == m[2] && m[0] < 5 && m[baked.length - 4] > 240);
     acceptBake = NO;
     assert(!SNPrepareCommit(s));
+    acceptBake = YES;
+    s.redoStack = [NSMutableArray array];
+    [view undoAnnotation];
+    assert(!s.annotations.count && s.redoStack.lastObject == ann);
+    [view redoAnnotation];
+    assert(!s.redoStack.count && s.annotations.lastObject == ann);
+    [view undoAnnotation];
+    view.draft = ann;
+    [view finishDraft];
+    assert(!s.redoStack.count);
+    [s.annotations removeAllObjects];
+    s.translations = @[@{@"translated_text":@"Hello", @"x":@0.2, @"y":@0.2,
+        @"width":@0.4, @"height":@0.3, @"bg":@[@255,@0,@0], @"fg":@[@255,@255,@255]}];
+    s.translated = YES;
+    baked = nil;
+    assert(SNPrepareCommit(s) && baked.length == 480 * 240 * 4);
+    const uint8_t *translated = baked.bytes;
+    assert(translated[(60*480+100)*4+2] == 255);
+    s.selection = CGRectOffset(s.selection,1,0);
+    assert(!s.translated && !s.translations);
+    SNTextSelection *reader = [SNTextSelection new];
+    reader.lines = @[@{@"text":@"abcd",@"x":@0,@"y":@0,@"width":@1,@"height":@0.2},
+                     @{@"text":@"efgh",@"x":@0,@"y":@0.5,@"width":@1,@"height":@0.2}];
+    CGRect rect = CGRectMake(0,0,100,100);
+    [reader press:CGPointMake(25,10) inRect:rect view:view];
+    assert([reader.selectedText isEqual:@"abcd"]);
+    [reader drag:CGPointMake(50,60) inRect:rect];
+    assert([reader.selectedText isEqual:@"bcd\nef"]);
 }
 
 int main(void) {
@@ -143,6 +175,23 @@ int main(void) {
         current.panels = [NSMutableArray arrayWithObject:panel];
         testHover(view);
         testRedaction(view);
+        current.rememberTools = YES;
+        current.redactStrength = .32;
+        current.activeColor = 3;
+        current.mosaicBrush = YES;
+        [view preview:YES];
+        assert([lastEvent[@"kind"] isEqual:@"preview"] && current.translating);
+        NSNumber *token = lastEvent[@"token"];
+        [view preview:YES];
+        assert(!current.translating);
+        id stale = SNCapture(@{@"op":@"captureOverlay", @"session":@0, @"token":token,
+            @"result":@{@"translations":@[@{}]}});
+        assert(![stale boolValue] && !current.translated);
+        [view cancel];
+        assert([lastEvent[@"kind"] isEqual:@"cancel"]);
+        assert([lastEvent[@"tools"][@"default_annotation_color"] intValue] == 3);
+        assert([lastEvent[@"tools"][@"default_redact_brush"] boolValue]);
+        assert([lastEvent[@"tools"][@"default_redact_strength"] doubleValue] == .32);
     }
     return 0;
 }

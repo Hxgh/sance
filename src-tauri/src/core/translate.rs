@@ -131,15 +131,15 @@ pub fn detect_source_and_target(
     };
     (source.into(), target.into())
 }
-fn chunks(mut text: &str) -> Vec<&str> {
+fn chunks_max(mut text: &str, max_bytes: usize) -> Vec<&str> {
     let mut out = Vec::new();
-    while text.len() > 500 {
-        let mut end = 500;
+    while text.len() > max_bytes {
+        let mut end = max_bytes;
         while !text.is_char_boundary(end) {
             end -= 1
         }
         if let Some((i, c)) = text[..end]
-            .rmatch_indices(['。', '！', '？', '.', '!', '?', '\n', ' '])
+            .rmatch_indices(['\n', '。', '！', '？', '.', '!', '?', ' '])
             .next()
         {
             end = i + c.len()
@@ -152,6 +152,9 @@ fn chunks(mut text: &str) -> Vec<&str> {
     }
     out
 }
+fn chunks(text: &str) -> Vec<&str> {
+    chunks_max(text, 500)
+}
 
 #[derive(Default)]
 struct CircuitState {
@@ -162,6 +165,7 @@ pub struct TranslateEngine {
     normal: Client,
     local: Client,
     circuits: Mutex<HashMap<String, CircuitState>>,
+    google: String,
     mymemory: String,
 }
 #[derive(Debug)]
@@ -194,6 +198,7 @@ impl TranslateEngine {
             normal: builder().build().map_err(|e| e.to_string())?,
             local: builder().no_proxy().build().map_err(|e| e.to_string())?,
             circuits: Mutex::default(),
+            google: "https://translate.googleapis.com/translate_a/single".into(),
             mymemory: "https://api.mymemory.translated.net/get".into(),
         })
     }
@@ -299,6 +304,7 @@ impl TranslateEngine {
         let source = req.source_lang.as_deref().unwrap_or("auto");
         let target = &req.target_lang;
         let endpoint = match name {
+            "google" => &self.google,
             "mymemory" => &self.mymemory,
             "libretranslate" => &cfg.libre_endpoint,
             _ => &cfg.custom_endpoint,
@@ -306,6 +312,40 @@ impl TranslateEngine {
         let mut url = Url::parse(&validate_endpoint(endpoint).map_err(|_| Failure::Invalid)?)
             .map_err(|_| Failure::Invalid)?;
         let client = self.client(&url);
+        if name == "google" {
+            let sl = if source.is_empty() { "auto" } else { source };
+            let mut text = String::new();
+            for chunk in chunks_max(&req.text, 1600) {
+                let mut part = url.clone();
+                part.query_pairs_mut()
+                    .append_pair("client", "gtx")
+                    .append_pair("sl", sl)
+                    .append_pair("tl", target)
+                    .append_pair("dt", "t")
+                    .append_pair("q", chunk);
+                let data = Self::send(client.get(part)).await?;
+                let segments = data
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_array)
+                    .ok_or(Failure::Invalid)?;
+                let mut part_text = String::new();
+                for seg in segments {
+                    if let Some(s) = seg
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                    {
+                        part_text.push_str(s);
+                    }
+                }
+                if part_text.trim().is_empty() {
+                    return Err(Failure::Invalid);
+                }
+                text.push_str(&part_text);
+            }
+            return Ok(text);
+        }
         if name == "mymemory" {
             if source.is_empty() || source == "auto" {
                 return Err(Failure::Invalid);
@@ -403,6 +443,7 @@ impl TranslateEngine {
         }
         let mut providers = Vec::new();
         if cfg.free_chain_enabled {
+            providers.push("google");
             providers.push("mymemory");
             if !cfg.libre_endpoint.is_empty() {
                 providers.push("libretranslate")
@@ -516,15 +557,41 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn google_gtx_parses_segments_and_falls_back_to_mymemory() {
+        let mut engine = TranslateEngine::new().unwrap();
+        let (g_url, g_task) = fixture(
+            200,
+            r#"[[["开放人工智能 | ","OpenAI | ",null,null,3],["研究与部署","Research & Deployment",null,null,3]],null,"en"]"#,
+            1,
+        )
+        .await;
+        engine.google = g_url;
+        engine.mymemory = "http://localhost:1".into();
+        let res = engine
+            .translate(&TranslateConfig::default_keyless(), &request(), None, &[])
+            .await
+            .unwrap();
+        assert_eq!(res.provider, "google");
+        assert_eq!(res.text, "开放人工智能 | 研究与部署");
+        assert_eq!(g_task.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn chunked() {
         let mut engine = TranslateEngine::new().unwrap();
+        engine.google = "http://localhost:1".into();
         let (url, task) = fixture(200, r#"{"responseData":{"translatedText":"OK"}}"#, 2).await;
         engine.mymemory = url;
         let mut req = request();
         req.text = "文".repeat(200);
         assert_eq!(
             engine
-                .translate(&TranslateConfig::default_keyless(), &req, None, &[])
+                .translate(
+                    &TranslateConfig::default_keyless(),
+                    &req,
+                    None,
+                    &["google".into()]
+                )
                 .await
                 .unwrap()
                 .text,
@@ -551,19 +618,31 @@ mod tests {
             (200, r#"{"quotaFinished":true}"#),
         ] {
             let mut engine = TranslateEngine::new().unwrap();
+            engine.google = "http://localhost:1".into();
             let (url, task) = fixture(status, body, 1).await;
             engine.mymemory = url;
             let cfg = TranslateConfig::default_keyless();
-            assert!(engine.translate(&cfg, &request(), None, &[]).await.is_err());
+            assert!(
+                engine
+                    .translate(&cfg, &request(), None, &["google".into()])
+                    .await
+                    .is_err()
+            );
             task.await.unwrap();
             assert!(!engine.available("mymemory"));
-            assert!(engine.translate(&cfg, &request(), None, &[]).await.is_err());
+            assert!(
+                engine
+                    .translate(&cfg, &request(), None, &["google".into()])
+                    .await
+                    .is_err()
+            );
             assert!(!engine.available("mymemory"));
         }
     }
     #[tokio::test]
     async fn fallback_after_rate_limit() {
         let mut engine = TranslateEngine::new().unwrap();
+        engine.google = "http://localhost:1".into();
         let (url, limited) = fixture(429, "", 1).await;
         engine.mymemory = url;
         let (url, success) = fixture(200, r#"{"translatedText":"fallback"}"#, 2).await;
@@ -572,7 +651,10 @@ mod tests {
             ..TranslateConfig::default_keyless()
         };
         for _ in 0..2 {
-            let result = engine.translate(&cfg, &request(), None, &[]).await.unwrap();
+            let result = engine
+                .translate(&cfg, &request(), None, &["google".into()])
+                .await
+                .unwrap();
             assert_eq!(result.provider, "libretranslate");
             assert_eq!(result.text, "fallback");
         }
@@ -584,6 +666,7 @@ mod tests {
     #[tokio::test]
     async fn providers() {
         let mut engine = TranslateEngine::new().unwrap();
+        engine.google = "http://localhost:1".into();
         engine.mymemory = "http://localhost:1".into();
         let (url, task) = fixture(200, r#"{"translatedText":"ok"}"#, 1).await;
         let mut cfg = TranslateConfig {
@@ -592,7 +675,12 @@ mod tests {
         };
         assert_eq!(
             engine
-                .translate(&cfg, &request(), None, &["mymemory".into()])
+                .translate(
+                    &cfg,
+                    &request(),
+                    None,
+                    &["google".into(), "mymemory".into()]
+                )
                 .await
                 .unwrap()
                 .provider,

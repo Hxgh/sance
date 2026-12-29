@@ -303,7 +303,14 @@ unsafe extern "C" fn sn_event(ctx: u64, json: *const c_char) {
         let event = match &mut context.target {
             Target::Capture(d, annotated) => {
                 let session = d.session;
-                if kind == "frozen" {
+                if kind == "preview" {
+                    NativeEvent::CapturePreview {
+                        desktop: d.clone(),
+                        rect: serde_json::from_value(v["rect"].clone()).ok()?,
+                        token: v["token"].as_u64()?,
+                        translate: v["translate"].as_bool()?,
+                    }
+                } else if kind == "frozen" {
                     let desktop = Arc::get_mut(d)?;
                     desktop.candidates = serde_json::from_value(v["candidates"].clone()).ok()?;
                     desktop
@@ -315,6 +322,9 @@ unsafe extern "C" fn sn_event(ctx: u64, json: *const c_char) {
                     let baked = annotated.take();
                     registry.remove(&ctx);
                     drop(registry);
+                    if let Ok(tools) = serde_json::from_value(v["tools"].clone()) {
+                        sink(NativeEvent::CaptureTools(tools));
+                    }
                     let event = match kind {
                         "cancel" => NativeEvent::CaptureCancelled { session },
                         "color" => NativeEvent::CaptureColorCopied {
@@ -322,13 +332,12 @@ unsafe extern "C" fn sn_event(ctx: u64, json: *const c_char) {
                             hex: v["hex"].as_str()?.into(),
                             rgb: v["rgb"].as_str()?.into(),
                         },
-                        "copy" | "pin" | "save" | "ocr" => {
+                        "copy" | "pin" | "save" => {
                             let rect = serde_json::from_value(v["rect"].clone()).ok()?;
                             let source_app = v["source"].as_str().map(str::to_owned);
                             let action = match kind {
                                 "pin" => CaptureAction::PinAndCopy,
                                 "save" => CaptureAction::Save,
-                                "ocr" => CaptureAction::Ocr,
                                 _ => CaptureAction::Copy,
                             };
                             std::thread::spawn(move || {
@@ -405,6 +414,7 @@ impl CaptureBackend for MacosPlatform {
                 "language": options.language,
                 "pin_shortcut": options.pin_shortcut,
                 "frame_color": options.frame_color,
+                "tools":options.tools,
             }),
             None,
         )
@@ -417,7 +427,7 @@ impl CaptureBackend for MacosPlatform {
 impl PinWindowBackend for MacosPlatform {
     fn open_pin(&self, spec: PinSpec, sink: EventSink) -> Result<(), String> {
         let record = spec.record;
-        let mut args = json!({"op":"pinOpen","id":record.history_id,"generation":spec.generation,"base":spec.base_size,"saved":spec.saved,"language":spec.language,"record":record});
+        let mut args = json!({"op":"pinOpen","frame_color":spec.frame_color,"id":record.history_id,"generation":spec.generation,"base":spec.base_size,"saved":spec.saved,"language":spec.language,"record":record});
         let image = match spec.content {
             PinContent::Image(r) => Some(r.apply_transform(record.transform)),
             PinContent::Text(t) => {
@@ -449,6 +459,15 @@ impl PinWindowBackend for MacosPlatform {
 }
 
 impl MacosPlatform {
+    pub fn set_pin_theme(&self, frame_color: &str) {
+        let _ = call(json!({"op":"pinTheme","frame_color":frame_color}), &[]);
+    }
+    pub fn capture_overlay(&self, session: u64, token: u64, result: Value) {
+        let _ = call(
+            json!({"op":"captureOverlay","session":session,"token":token,"result":result}),
+            &[],
+        );
+    }
     pub fn commit_active_capture_as_pin(&self, session: u64) -> bool {
         call(json!({"op":"capturePin","session":session}), &[]).is_ok_and(|v| v == true)
     }
@@ -493,17 +512,6 @@ impl MacosPlatform {
             raster,
         )
         .map(drop)
-    }
-    pub fn show_inspector(&self, payload: InspectorPayload, sink: EventSink) -> Result<(), String> {
-        register(
-            sink,
-            Target::Pin(payload.entry_id.clone(), 0),
-            json!({"op":"inspect","id":payload.entry_id,"payload":payload}),
-            None,
-        )
-    }
-    pub fn close_inspector(&self) {
-        let _ = call(json!({"op":"dismiss"}), &[]);
     }
     pub fn open_system_settings(&self, pane: &str) -> Result<(), String> {
         call(json!({"op":"settings","pane":pane}), &[]).map(drop)
@@ -686,29 +694,10 @@ mod tests {
         );
     }
     #[test]
-    fn inspector_wire_format() {
-        let p = InspectorPayload {
-            entry_id: "a".into(),
-            anchor: LogicalRect {
-                x: -2.,
-                y: 0.,
-                width: 4.,
-                height: 5.,
-            },
-            ocr_text: Some("相存".into()),
-            qr_payloads: vec!["payload".into()],
-            translated_text: None,
-            translate_provider: None,
-            translate_error: None,
-            loading_ocr: false,
-            loading_translate: true,
-            language: "zh".into(),
-        };
-        let v = json!(p);
-        assert_eq!(v["anchor"]["x"], -2.0);
-        assert_eq!(v["ocr_text"], "相存");
-        assert_eq!(v["loading_translate"], true);
-        assert!(v["translated_text"].is_null());
+    fn recognition_boxes_round_trip() {
+        let v = json!({"text":"相存","qr_payloads":["url"],"blocks":[],"codes":[{"text":"url","x":0.1,"y":0.2,"width":0.3,"height":0.3}]});
+        let ocr: OcrResult = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(json!(ocr), v);
     }
     #[test]
     fn drag_cleanup_is_scoped() {
@@ -780,6 +769,15 @@ mod tests {
         let snapped = unsafe { sn_snap(ctx, drag, &mut latch) };
         assert_eq!((snapped.x, snapped.y), (-80., -10.));
         assert_eq!((latch.x, latch.y), (-80., -10.));
+        emit(json!({"kind":"preview","token":3,"translate":true,"rect":d.frames[0].bounds}));
+        assert!(matches!(
+            rx.recv().unwrap(),
+            NativeEvent::CapturePreview {
+                token: 3,
+                translate: true,
+                ..
+            }
+        ));
         for _ in 0..2 {
             emit(json!({"kind":"pin","rect":d.frames[0].bounds}));
         }

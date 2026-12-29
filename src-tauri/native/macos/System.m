@@ -126,12 +126,8 @@ static id mainCall(NSDictionary *a, NSData *bytes) {
     NSString *op = a[@"op"];
     if ([op hasPrefix:@"capture"])
         return SNCapture(a);
-    if ([op hasPrefix:@"pin"] || [op isEqual:@"inspect"])
+    if ([op hasPrefix:@"pin"])
         return SNPin(a, bytes);
-    if ([op isEqual:@"dismiss"]) {
-        SNCloseInspector(0);
-        return @YES;
-    }
     if ([op isEqual:@"read"] || [op isEqual:@"write"])
         return clipboard(a, bytes);
     if ([op isEqual:@"save"]) {

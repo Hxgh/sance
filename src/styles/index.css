@@ -1083,3 +1083,19 @@ body {
     animation: none !important;
   }
 }
+
+.sance-strength {
+  width: var(--kit-control-w);
+  display: grid;
+  grid-template-columns: 1fr 4ch;
+  align-items: center;
+  gap: 8px;
+  text-align: right;
+}
+
+.sance-strength input {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  accent-color: var(--kit-text);
+}

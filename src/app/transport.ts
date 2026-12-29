@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppSnapshot,
+  CaptureTools,
   CustomTranslateKind,
   LibraryEntryView,
   LibraryFilter,
@@ -59,6 +60,15 @@ export const api = {
   clearUnpinnedUnsaved: () => invoke<number>("clear_unpinned_unsaved"),
   restoreAllInteractive: () => invoke<number>("restore_all_interactive"),
   setControlSnap: (enabled: boolean) => invoke<AppSnapshot>("set_control_snap", { enabled }),
+  resetAllSettings: () => invoke<AppSnapshot>("reset_all_settings"),
+  setCapturePrefs: (tools: CaptureTools) =>
+    invoke<AppSnapshot>("set_capture_prefs", {
+      rememberTools: tools.remember_capture_tools,
+      redactStyle: tools.default_redact_style,
+      redactBrush: tools.default_redact_brush,
+      redactStrength: tools.default_redact_strength,
+      annotationSize: tools.default_annotation_size,
+    }),
   setCaptureFrameColor: (color: string) =>
     invoke<AppSnapshot>("set_capture_frame_color", { color }),
   setTranslateConfig: (
@@ -116,6 +126,10 @@ export function onShortcutTrigger(cb: (action: ShortcutAction) => void): Promise
   return listen<{ action: ShortcutAction }>("sance-shortcut", ({ payload }) => {
     if (payload) cb(payload.action);
   });
+}
+
+export function onCaptureTools(cb: (tools: CaptureTools) => void): Promise<UnlistenFn> {
+  return listen<CaptureTools>("sance-capture-tools", ({ payload }) => cb(payload));
 }
 
 export function onScreenCaptureAccess(cb: (granted: boolean) => void): Promise<UnlistenFn> {

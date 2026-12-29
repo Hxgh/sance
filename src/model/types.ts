@@ -103,7 +103,16 @@ export type UpdateState =
       asset_name: string | null;
     };
 
-export interface AppSnapshot {
+export interface CaptureTools {
+  remember_capture_tools: boolean;
+  default_redact_style: number;
+  default_redact_brush: boolean;
+  default_redact_strength: number;
+  default_annotation_size: number;
+  default_annotation_color: number;
+}
+
+export interface AppSnapshot extends CaptureTools {
   tray: boolean;
   auto: boolean;
   login: boolean;

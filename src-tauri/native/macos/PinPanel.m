@@ -1,4 +1,5 @@
 #import "SanceNative.h"
+#import <QuartzCore/QuartzCore.h>
 
 static void drawSymbolTintedPin(NSString *name, CGRect box, CGFloat pt, NSColor *tint) {
     NSImage *base = SNSymbol(name, pt, NSFontWeightMedium);
@@ -83,11 +84,17 @@ static NSScreen *screenForRect(CGRect r) {
 @interface SNPinView : NSView <NSDraggingSource>
 @property uint64_t ctx, generation;
 @property(strong) NSImage *image;
+@property(strong) CALayer *imageLayer;
 @property(copy) NSString *text;
 @property(copy) NSArray *color;
 @property(copy) NSArray<NSDictionary *> *overlayBlocks;
+@property(strong) SNTextSelection *reader;
+@property(strong) NSColor *frameColor;
+- (void)toggleReader;
+- (void)toggleTranslation;
 @property BOOL saved, english, hoverPin, hoverBar, exporting, copiedFlash, overlayActive, overlayLoading;
-@property(strong) NSTimer *hudTimer, *hideBarTimer, *flashTimer;
+@property BOOL dirtyMove, dirtyResize;
+@property(strong) NSTimer *hudTimer, *hideBarTimer, *flashTimer, *syncTimer;
 @property(strong) SNKeyPanel *toolbarPanel;
 @property(strong) SNPinToolbarView *toolbarView;
 @property(strong) SNKeyPanel *hudPanel;
@@ -107,10 +114,13 @@ static NSScreen *screenForRect(CGRect r) {
 - (void)scheduleHideToolbar;
 - (void)hideToolbarNow;
 - (void)cleanupAuxPanels;
+- (void)flushGeometrySync;
+- (void)syncLayers;
 @end
 
-static const CGFloat kPinBarW = 180.0;
-static const CGFloat kPinBarH = 28.0;
+static const CGFloat kPinBarCell = 30.0;
+static const CGFloat kPinBarPad = 4.0;
+static const CGFloat kPinBarH = 34.0;
 
 @implementation SNPinToolbarView
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -138,12 +148,18 @@ static const CGFloat kPinBarH = 28.0;
             userInfo:nil];
     [self addTrackingArea:_tracking];
 }
-- (CGRect)buttonRect:(NSInteger)index {
-    CGFloat cell = (NSWidth(self.bounds) - 8.0) / 6.0;
-    return NSMakeRect(4.0 + index * cell, 3.0, cell, NSHeight(self.bounds) - 6.0);
+- (NSArray<NSNumber *> *)visibleActions {
+    return _pinView.image ? @[ @0, @1, @2, @3, @4, @5 ] : @[ @0, @1, @4, @5 ];
+}
+- (CGFloat)preferredWidth {
+    return kPinBarPad * 2 + (CGFloat)self.visibleActions.count * kPinBarCell;
+}
+- (CGRect)buttonRect:(NSInteger)slot {
+    return NSMakeRect(kPinBarPad + slot * kPinBarCell, 3.0, kPinBarCell, kPinBarH - 6.0);
 }
 - (NSInteger)hitButton:(CGPoint)p {
-    for (NSInteger i = 0; i < 6; i++) {
+    NSInteger count = (NSInteger)self.visibleActions.count;
+    for (NSInteger i = 0; i < count; i++) {
         if (NSPointInRect(p, [self buttonRect:i]))
             return i;
     }
@@ -183,10 +199,11 @@ static const CGFloat kPinBarH = 28.0;
     [pin.window makeFirstResponder:pin];
     _grip = NO;
     CGPoint p = [self convertPoint:e.locationInWindow fromView:nil];
-    NSInteger btn = [self hitButton:p];
-    if (btn < 0)
+    NSInteger slot = [self hitButton:p];
+    if (slot < 0)
         return;
-    switch (btn) {
+    NSInteger action = self.visibleActions[slot].integerValue;
+    switch (action) {
     case 0:
         _grip = YES;
         break;
@@ -196,10 +213,10 @@ static const CGFloat kPinBarH = 28.0;
         [pin emit:@"keep" value:@(pin.saved)];
         break;
     case 2:
-        [pin emit:@"ocr" value:nil];
+        [pin toggleReader];
         break;
     case 3:
-        [pin emit:@"translate" value:nil];
+        [pin toggleTranslation];
         break;
     case 4:
         [pin flashCopy];
@@ -230,43 +247,78 @@ static const CGFloat kPinBarH = 28.0;
     SNPinView *pin = _pinView;
     CGRect bar = self.bounds;
     NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bar, 0.5, 0.5)
-                                                       xRadius:7
-                                                       yRadius:7];
+                                                       xRadius:8
+                                                       yRadius:8];
     [[NSColor colorWithWhite:0.09 alpha:0.94] setFill];
     [bg fill];
     [[NSColor colorWithWhite:1.0 alpha:0.16] setStroke];
     bg.lineWidth = 1;
     [bg stroke];
 
+    NSArray<NSNumber *> *actions = self.visibleActions;
     NSArray<NSString *> *icons = @[
-        @"circle.grid.2x3.fill",
+        @"square.and.arrow.up",
         pin.saved ? @"bookmark.fill" : @"bookmark",
         @"text.viewfinder",
         @"translate",
         pin.copiedFlash ? @"checkmark" : @"doc.on.doc",
         @"ellipsis",
     ];
-    for (NSInteger i = 0; i < 6; i++) {
-        CGRect btn = [self buttonRect:i];
-        if (_hoveredBtn == i) {
+    for (NSInteger slot = 0; slot < (NSInteger)actions.count; slot++) {
+        NSInteger action = actions[slot].integerValue;
+        CGRect btn = [self buttonRect:slot];
+        if (_hoveredBtn == slot) {
             [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
             [[NSBezierPath bezierPathWithRoundedRect:btn xRadius:5 yRadius:5] fill];
         }
         NSColor *tint =
-            (i == 1 && pin.saved) || (i == 3 && (pin.overlayActive || pin.overlayLoading)) ||
-                    (i == 4 && pin.copiedFlash)
-                ? NSColor.controlAccentColor
+            (action == 2 && pin.reader) || (action == 1 && pin.saved) ||
+                    (action == 3 && (pin.overlayActive || pin.overlayLoading)) ||
+                    (action == 4 && pin.copiedFlash)
+                ? pin.frameColor
                 : [NSColor colorWithWhite:1.0 alpha:0.94];
-        drawSymbolTintedPin(icons[i], btn, 12.5, tint);
+        drawSymbolTintedPin(icons[action], btn, 13.0, tint);
     }
 }
 @end
 
 @implementation SNPinView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+        _imageLayer = [CALayer layer];
+        _imageLayer.contentsGravity = kCAGravityResize;
+        _imageLayer.magnificationFilter = kCAFilterLinear;
+        _imageLayer.minificationFilter = kCAFilterTrilinear;
+        _imageLayer.zPosition = -1;
+        [self.layer addSublayer:_imageLayer];
+    }
+    return self;
+}
 - (void)dealloc {
     [_hudTimer invalidate];
     [_hideBarTimer invalidate];
     [_flashTimer invalidate];
+    [_syncTimer invalidate];
+}
+- (void)layout {
+    [super layout];
+    [self syncLayers];
+}
+- (void)syncLayers {
+    BOOL useGpuLayer = (_image != nil) && !_exporting && !_reader && !(_overlayActive && _overlayBlocks.count);
+    BOOL active = _hoverPin || _hoverBar;
+    NSColor *border = active ? [_frameColor colorWithAlphaComponent:0.85]
+                             : [NSColor.separatorColor colorWithAlphaComponent:0.95];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _imageLayer.hidden = !useGpuLayer;
+    _imageLayer.frame = self.bounds;
+    self.layer.borderWidth = _exporting ? 0.0 : 1.0;
+    self.layer.borderColor = border.CGColor;
+    [CATransaction commit];
 }
 - (BOOL)isFlipped {
     return YES;
@@ -292,8 +344,12 @@ static const CGFloat kPinBarH = 28.0;
 - (void)ensureToolbar {
     if (_toolbarPanel)
         return;
+    SNPinToolbarView *v = [[SNPinToolbarView alloc] initWithFrame:NSMakeRect(0, 0, 128, kPinBarH)];
+    v.pinView = self;
+    CGFloat barW = v.preferredWidth;
+    v.frame = NSMakeRect(0, 0, barW, kPinBarH);
     SNKeyPanel *p = [[SNKeyPanel alloc]
-        initWithContentRect:NSMakeRect(0, 0, kPinBarW, kPinBarH)
+        initWithContentRect:NSMakeRect(0, 0, barW, kPinBarH)
                   styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                     backing:NSBackingStoreBuffered
                       defer:NO];
@@ -306,8 +362,6 @@ static const CGFloat kPinBarH = 28.0;
     p.level = NSFloatingWindowLevel + 1;
     p.collectionBehavior =
         NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-    SNPinToolbarView *v = [[SNPinToolbarView alloc] initWithFrame:NSMakeRect(0, 0, kPinBarW, kPinBarH)];
-    v.pinView = self;
     p.contentView = v;
     _toolbarPanel = p;
     _toolbarView = v;
@@ -315,15 +369,16 @@ static const CGFloat kPinBarH = 28.0;
 - (void)repositionToolbar {
     if (!_toolbarPanel || !self.window)
         return;
+    CGFloat barW = _toolbarView.preferredWidth;
     CGRect pf = self.window.frame;
     CGRect work = screenForRect(pf).visibleFrame;
-    CGFloat x = MAX(NSMinX(work) + 4, MIN(NSMidX(pf) - kPinBarW / 2.0, NSMaxX(work) - kPinBarW - 4));
+    CGFloat x = MAX(NSMinX(work) + 4, MIN(NSMidX(pf) - barW / 2.0, NSMaxX(work) - barW - 4));
     // Prefer 6pt above the pin; fall back to 6pt below if near the menu bar.
     CGFloat y = NSMaxY(pf) + 6.0;
     if (y + kPinBarH > NSMaxY(work) - 2.0)
         y = NSMinY(pf) - kPinBarH - 6.0;
     y = MAX(NSMinY(work) + 4, MIN(y, NSMaxY(work) - kPinBarH - 2));
-    [_toolbarPanel setFrame:NSMakeRect(round(x), round(y), kPinBarW, kPinBarH) display:YES];
+    [_toolbarPanel setFrame:NSMakeRect(round(x), round(y), barW, kPinBarH) display:YES];
 }
 - (void)showToolbar {
     if (self.window.ignoresMouseEvents)
@@ -334,7 +389,7 @@ static const CGFloat kPinBarH = 28.0;
     [self repositionToolbar];
     _toolbarView.needsDisplay = YES;
     [_toolbarPanel orderFrontRegardless];
-    self.needsDisplay = YES;
+    [self syncLayers];
 }
 - (void)scheduleHideToolbar {
     [_hideBarTimer invalidate];
@@ -347,7 +402,7 @@ static const CGFloat kPinBarH = 28.0;
                                                         if (!strong || strong.hoverPin || strong.hoverBar)
                                                             return;
                                                         [strong.toolbarPanel orderOut:nil];
-                                                        strong.needsDisplay = YES;
+                                                        [strong syncLayers];
                                                       }];
 }
 - (void)hideToolbarNow {
@@ -355,14 +410,18 @@ static const CGFloat kPinBarH = 28.0;
     _hideBarTimer = nil;
     _hoverBar = NO;
     [_toolbarPanel orderOut:nil];
+    [self syncLayers];
 }
 - (void)cleanupAuxPanels {
+    [self flushGeometrySync];
     [_hudTimer invalidate];
     _hudTimer = nil;
     [_hideBarTimer invalidate];
     _hideBarTimer = nil;
     [_flashTimer invalidate];
     _flashTimer = nil;
+    [_syncTimer invalidate];
+    _syncTimer = nil;
     [_toolbarPanel orderOut:nil];
     _toolbarPanel = nil;
     _toolbarView = nil;
@@ -407,12 +466,14 @@ static const CGFloat kPinBarH = 28.0;
     if (y < NSMinY(work) + 4.0)
         y = NSMaxY(pf) + 6.0;
     _hudView.text = text;
-    [_hudPanel setFrame:NSMakeRect(round(x), round(y), pw, ph) display:YES];
+    [_hudPanel setFrame:NSMakeRect(round(x), round(y), pw, ph) display:NO];
     _hudView.needsDisplay = YES;
-    [_hudPanel orderFrontRegardless];
+    if (!_hudPanel.isVisible)
+        [_hudPanel orderFrontRegardless];
 
     [_hudTimer invalidate];
     __weak SNPinView *weakSelf = self;
+    if (_overlayLoading && !_reader) return;
     _hudTimer = [NSTimer scheduledTimerWithTimeInterval:0.75
                                                 repeats:NO
                                                   block:^(NSTimer *t) {
@@ -449,87 +510,26 @@ static const CGFloat kPinBarH = 28.0;
     _hoverPin = NO;
     [self scheduleHideToolbar];
 }
-- (void)drawOverlayBlocksInRect:(CGRect)r {
-    CGFloat w = NSWidth(r), h = NSHeight(r);
-    if (w < 8 || h < 8)
-        return;
-    for (NSDictionary *b in _overlayBlocks) {
-        NSString *translated = SNValue(b[@"translated_text"]);
-        if (!translated.length)
-            continue;
-        CGFloat bx = [b[@"x"] doubleValue] * w;
-        CGFloat by = [b[@"y"] doubleValue] * h;
-        CGFloat bw = [b[@"width"] doubleValue] * w;
-        CGFloat bh = [b[@"height"] doubleValue] * h;
-        CGFloat lineH = [b[@"line_height"] doubleValue] * h;
-        NSArray *bg = b[@"bg"], *fg = b[@"fg"];
-        NSColor *bgColor =
-            bg.count >= 3
-                ? [NSColor colorWithSRGBRed:[bg[0] doubleValue] / 255.0
-                                      green:[bg[1] doubleValue] / 255.0
-                                       blue:[bg[2] doubleValue] / 255.0
-                                      alpha:1.0]
-                : [NSColor colorWithWhite:0.12 alpha:1.0];
-        NSColor *fgColor =
-            fg.count >= 3
-                ? [NSColor colorWithSRGBRed:[fg[0] doubleValue] / 255.0
-                                      green:[fg[1] doubleValue] / 255.0
-                                       blue:[fg[2] doubleValue] / 255.0
-                                      alpha:1.0]
-                : NSColor.whiteColor;
-
-        // Slightly pad mask box to completely cover original glyph overhangs.
-        CGRect patch = NSIntersectionRect(r, NSMakeRect(bx - 3, by - 2, bw + 6, bh + 4));
-        [bgColor setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:patch xRadius:2.5 yRadius:2.5] fill];
-
-        // Allow translated text a little extra right/bottom breathing room when available.
-        CGFloat availW = MAX(bw + 4, MIN(w - bx - 4, bw * 1.12));
-        CGFloat availH = MAX(bh + 4, bh * 1.18);
-        CGFloat fontSize = MAX(9.5, MIN(48.0, (lineH > 1.0 ? lineH : bh) * 0.84));
-        NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
-        style.lineBreakMode = NSLineBreakByWordWrapping;
-        style.lineSpacing = MAX(1.0, fontSize * 0.12);
-        NSDictionary *attrs = nil;
-        CGRect measured = CGRectZero;
-        while (fontSize >= 9.0) {
-            attrs = @{
-                NSFontAttributeName : [NSFont systemFontOfSize:fontSize weight:NSFontWeightRegular],
-                NSForegroundColorAttributeName : fgColor,
-                NSParagraphStyleAttributeName : style,
-            };
-            measured = [translated boundingRectWithSize:CGSizeMake(availW, CGFLOAT_MAX)
-                                                options:NSStringDrawingUsesLineFragmentOrigin |
-                                                        NSStringDrawingUsesFontLeading
-                                             attributes:attrs];
-            if (measured.size.height <= availH || fontSize <= 9.5)
-                break;
-            fontSize = MAX(9.0, fontSize - 1.0);
-        }
-        CGFloat drawY = by;
-        if (measured.size.height < bh)
-            drawY = by + (bh - measured.size.height) * 0.5;
-        CGRect textBox = NSMakeRect(bx, drawY, availW, MAX(availH, measured.size.height + 2));
-        [translated drawWithRect:textBox
-                         options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
-                      attributes:attrs];
-    }
-}
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
     CGRect r = self.bounds;
-    [NSColor.textBackgroundColor setFill];
-    NSRectFill(r);
+    [self syncLayers];
     if (_image) {
+        if (!_imageLayer.hidden)
+            return;
         [_image drawInRect:r
                   fromRect:NSZeroRect
                  operation:NSCompositingOperationSourceOver
                   fraction:1
             respectFlipped:YES
                      hints:nil];
-        if (_overlayActive && _overlayBlocks.count)
-            [self drawOverlayBlocksInRect:r];
+        if (_reader && !_exporting)
+            [_reader draw:r];
+        else if (_overlayActive && _overlayBlocks.count)
+            SNDrawTranslations(_overlayBlocks, r);
     } else {
+        [NSColor.textBackgroundColor setFill];
+        NSRectFill(r);
         NSString *value = _text;
         CGRect textRect = r;
         if (_color) {
@@ -552,15 +552,6 @@ static const CGFloat kPinBarH = 28.0;
                 NSForegroundColorAttributeName : NSColor.textColor
             }];
     }
-    if (!_exporting) {
-        BOOL active = _hoverPin || _hoverBar;
-        NSColor *border = active ? [NSColor.controlAccentColor colorWithAlphaComponent:0.85]
-                                 : [NSColor.separatorColor colorWithAlphaComponent:0.95];
-        [border setStroke];
-        NSBezierPath *frame = [NSBezierPath bezierPathWithRect:NSInsetRect(r, 0.5, 0.5)];
-        frame.lineWidth = 1.0;
-        [frame stroke];
-    }
 }
 - (void)emit:(NSString *)kind value:(id)value {
     SNEmit(_ctx, @{@"kind" : kind, @"value" : value ?: NSNull.null});
@@ -569,19 +560,48 @@ static const CGFloat kPinBarH = 28.0;
     CGRect r = SNFlip(self.window.frame);
     SNEmit(_ctx, @{@"kind" : @"move", @"x" : @(r.origin.x), @"y" : @(r.origin.y)});
 }
+- (void)scheduleGeometrySyncMove:(BOOL)move resize:(BOOL)resize {
+    if (move)
+        _dirtyMove = YES;
+    if (resize)
+        _dirtyResize = YES;
+    [_syncTimer invalidate];
+    __weak SNPinView *weakSelf = self;
+    _syncTimer = [NSTimer scheduledTimerWithTimeInterval:0.12
+                                                 repeats:NO
+                                                   block:^(NSTimer *t) {
+                                                     (void)t;
+                                                     [weakSelf flushGeometrySync];
+                                                   }];
+}
+- (void)flushGeometrySync {
+    [_syncTimer invalidate];
+    _syncTimer = nil;
+    if (!self.window)
+        return;
+    if (_dirtyResize) {
+        _dirtyResize = NO;
+        [self emit:@"resize" value:@(_zoom)];
+    }
+    if (_dirtyMove) {
+        _dirtyMove = NO;
+        [self moved];
+    }
+}
 - (void)scale:(double)value around:(CGPoint)point {
     double old = _zoom;
     _zoom = MAX(.2, MIN(8, value));
+    if (fabs(_zoom - old) < 0.0005)
+        return;
+    [self hideToolbarNow];
     CGRect f = self.window.frame;
     f.origin.x = point.x + (f.origin.x - point.x) * _zoom / old;
     f.origin.y = point.y + (f.origin.y - point.y) * _zoom / old;
     f.size = CGSizeMake(_base.width * _zoom, _base.height * _zoom);
-    [self.window setFrame:f display:YES];
-    if (_toolbarPanel.isVisible)
-        [self repositionToolbar];
+    BOOL needsCpuRedraw = _imageLayer.hidden || !_image;
+    [self.window setFrame:f display:needsCpuRedraw animate:NO];
     [self showHud:[NSString stringWithFormat:@"%.0f%%", _zoom * 100.0]];
-    [self emit:@"resize" value:@(_zoom)];
-    [self moved];
+    [self scheduleGeometrySyncMove:YES resize:YES];
 }
 - (void)resetSize {
     [self scale:1 around:CGPointMake(NSMinX(self.window.frame), NSMaxY(self.window.frame))];
@@ -592,11 +612,52 @@ static const CGFloat kPinBarH = 28.0;
     _transform[@"rotation"] = @(([_transform[@"rotation"] intValue] + 90) % 360);
     [self emit:@"transform" value:_transform];
 }
+- (void)toggleTranslation {
+    if (!_image) return;
+    if (_reader) [self toggleReader];
+    [self emit:@"translate" value:nil];
+}
+- (void)toggleReader {
+    if (!_image) return;
+    _reader = _reader ? nil : [SNTextSelection new];
+    [self.window makeKeyAndOrderFront:nil];
+    [self.window makeFirstResponder:self];
+    [self.window invalidateCursorRectsForView:self];
+    [self syncLayers];
+    self.needsDisplay = _toolbarView.needsDisplay = YES;
+    if (!_reader) return;
+    if (_overlayActive || _overlayLoading)
+        [self emit:@"translate" value:nil];
+    SNTextSelection *reader = _reader;
+    CGImageRef image = CGImageRetain([_image CGImageForProposedRect:NULL context:nil hints:nil]);
+    if (!image) return;
+    [self showHud:_english ? @"Recognizing…" : @"识别中…"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        NSDictionary *result = SNRecognizeImage(image, nil);
+        CGImageRelease(image);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.reader != reader || !self.window.isVisible) return;
+            reader.lines = result[@"blocks"];
+            reader.codes = result[@"codes"];
+            if (!reader.lines.count && !reader.codes.count)
+                [self showHud:self.english ? @"No text found" : @"未识别到文字"];
+            self.needsDisplay = YES;
+        });
+    });
+}
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    if (_reader) [self addCursorRect:self.bounds cursor:NSCursor.IBeamCursor];
+}
 - (void)keyDown:(NSEvent *)e {
     NSString *k = e.charactersIgnoringModifiers.lowercaseString;
     BOOL cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0;
     BOOL shift = (e.modifierFlags & NSEventModifierFlagShift) != 0;
-    if (e.keyCode == 53) {
+    if (_reader && e.keyCode == 53) {
+        [self toggleReader];
+    } else if (_reader && cmd && [k isEqual:@"c"]) {
+        [_reader copySelection:self];
+    } else if (e.keyCode == 53) {
         [self emit:@"close" value:nil];
     } else if ([k isEqual:@"0"] || [k isEqual:@"1"]) {
         [self resetSize];
@@ -646,10 +707,10 @@ static const CGFloat kPinBarH = 28.0;
 - (void)menuAction:(NSMenuItem *)item {
     switch (item.tag) {
     case 10:
-        [self emit:@"translate" value:nil];
+        [self toggleTranslation];
         return;
     case 11:
-        [self emit:@"ocr" value:nil];
+        [self toggleReader];
         return;
     case 0:
         _transform[@"rotation"] = @(([_transform[@"rotation"] intValue] + 90) % 360);
@@ -687,7 +748,7 @@ static const CGFloat kPinBarH = 28.0;
         NSMenuItem *tItem = [menu addItemWithTitle:transTitle action:@selector(menuAction:) keyEquivalent:@""];
         tItem.target = self;
         tItem.tag = 10;
-        NSMenuItem *oItem = [menu addItemWithTitle:_english ? @"OCR & text…" : @"识字与译文…"
+        NSMenuItem *oItem = [menu addItemWithTitle:_english ? @"Select text" : @"划字复制"
                                             action:@selector(menuAction:)
                                      keyEquivalent:@""];
         oItem.target = self;
@@ -731,6 +792,10 @@ static const CGFloat kPinBarH = 28.0;
 - (void)mouseDown:(NSEvent *)e {
     [self.window makeKeyAndOrderFront:nil];
     [self.window makeFirstResponder:self];
+    if (_reader) {
+        [_reader press:[self convertPoint:e.locationInWindow fromView:nil] inRect:self.bounds view:self];
+        return;
+    }
     if (e.clickCount == 2) {
         [self emit:@"close" value:nil];
         return;
@@ -753,9 +818,11 @@ static const CGFloat kPinBarH = 28.0;
         rep = [[NSBitmapImageRep alloc] initWithCGImage:cg];
     } else {
         _exporting = YES;
+        [self syncLayers];
         rep = [self bitmapImageRepForCachingDisplayInRect:self.bounds];
         [self cacheDisplayInRect:self.bounds toBitmapImageRep:rep];
         _exporting = NO;
+        [self syncLayers];
         self.needsDisplay = YES;
     }
     return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
@@ -788,19 +855,34 @@ static const CGFloat kPinBarH = 28.0;
     [self emit:@"drag" value:nil];
 }
 - (void)mouseDragged:(NSEvent *)e {
+    if (_reader) {
+        [_reader drag:[self convertPoint:e.locationInWindow fromView:nil] inRect:self.bounds];
+        self.needsDisplay = YES;
+        return;
+    }
     if (isnan(_start.x))
         return;
     [self hideToolbarNow];
     CGPoint p = NSEvent.mouseLocation;
     [self.window setFrameOrigin:CGPointMake(_origin.x + p.x - _start.x, _origin.y + p.y - _start.y)];
-    [self moved];
+    [self scheduleGeometrySyncMove:YES resize:NO];
+}
+- (void)mouseUp:(NSEvent *)e {
+    (void)e;
+    if (_dirtyMove)
+        [self flushGeometrySync];
 }
 - (BOOL)loadImage:(NSDictionary *)a bytes:(NSData *)bytes {
     CGImageRef cg = SNImage(a, bytes);
     if (!cg)
         return NO;
     _image = [[NSImage alloc] initWithCGImage:cg size:NSZeroSize];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _imageLayer.contents = (__bridge id)cg;
+    [CATransaction commit];
     CGImageRelease(cg);
+    [self syncLayers];
     self.needsDisplay = YES;
     return YES;
 }
@@ -840,11 +922,19 @@ id SNPin(NSDictionary *a, NSData *bytes) {
     if (!pins)
         pins = [NSMutableDictionary dictionary];
     NSString *key = a[@"id"], *op = a[@"op"];
+    if ([op isEqual:@"pinTheme"]) {
+        NSColor *color = SNColorFromHex(a[@"frame_color"]);
+        for (NSPanel *pin in pins.allValues) {
+            SNPinView *content = (SNPinView *)pin.contentView;
+            content.frameColor = color;
+            [content syncLayers];
+            content.needsDisplay = content.toolbarView.needsDisplay = YES;
+        }
+        return @YES;
+    }
     SNKeyPanel *panel = pins[key];
     SNPinView *view = (SNPinView *)panel.contentView;
     uint64_t generation = [a[@"generation"] unsignedLongLongValue];
-    if ([op isEqual:@"inspect"])
-        return SNInspector(a[@"payload"], [a[@"ctx"] unsignedLongLongValue]);
     if ([op isEqual:@"pinOpen"]) {
         if (panel)
             return SNError(@"pin_already_open");
@@ -863,6 +953,7 @@ id SNPin(NSDictionary *a, NSData *bytes) {
         panel.collectionBehavior =
             NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
         view = [[SNPinView alloc] initWithFrame:panel.contentView.bounds];
+        view.frameColor = SNColorFromHex(a[@"frame_color"]);
         view.ctx = [a[@"ctx"] unsignedLongLongValue];
         view.generation = generation;
         view.english = [a[@"language"] hasPrefix:@"en"];
@@ -891,11 +982,12 @@ id SNPin(NSDictionary *a, NSData *bytes) {
         [pins removeObjectForKey:key];
         [view cleanupAuxPanels];
         [panel orderOut:nil];
-        SNCloseInspector(view.ctx);
+        view.reader = nil;
         [view emit:@"closed" value:nil];
     } else if ([op isEqual:@"pinFront"])
         [panel orderFrontRegardless];
     else if ([op isEqual:@"pinOverlay"]) {
+        BOOL wasLoading = view.overlayLoading;
         id blocks = SNValue(a[@"blocks"]);
         if ([blocks isKindOfClass:NSArray.class])
             view.overlayBlocks = blocks;
@@ -905,15 +997,26 @@ id SNPin(NSDictionary *a, NSData *bytes) {
             view.overlayLoading = [a[@"loading"] boolValue];
         if (view.overlayLoading)
             [view showHud:view.english ? @"Translating…" : @"翻译中…"];
+        else if (wasLoading) {
+            [view.hudPanel orderOut:nil];
+            if ([blocks isKindOfClass:NSArray.class] && ![blocks count])
+                [view showHud:view.english ? @"Translation unavailable" : @"暂无译文"];
+        }
+        [view syncLayers];
         view.needsDisplay = YES;
         view.toolbarView.needsDisplay = YES;
     } else {
         if ([op isEqual:@"pinImage"] && ![view loadImage:a bytes:bytes])
             return SNError(@"invalid_image");
         if ([op isEqual:@"pinImage"]) {
+            view.reader = nil;
+            [panel invalidateCursorRectsForView:view];
+            [view.hudPanel orderOut:nil];
+            view.toolbarView.needsDisplay = YES;
             view.overlayBlocks = nil;
             view.overlayActive = NO;
             view.overlayLoading = NO;
+            [view syncLayers];
         }
         [view layoutPin:a];
     }

@@ -5,6 +5,7 @@ use super::{
     snap::{LogicalRect, SnapCandidate},
 };
 use image::{ImageFormat, RgbaImage, imageops};
+use serde::{Deserialize, Serialize};
 use std::{io::Cursor, sync::Arc};
 
 #[derive(Clone, Debug)]
@@ -189,8 +190,39 @@ pub enum PinContent {
     Text(String),
     Color([u8; 4]),
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureTools {
+    pub remember_capture_tools: bool,
+    pub default_redact_style: u8,
+    pub default_redact_brush: bool,
+    pub default_redact_strength: f64,
+    pub default_annotation_size: u8,
+    pub default_annotation_color: u8,
+}
+impl Default for CaptureTools {
+    fn default() -> Self {
+        Self {
+            remember_capture_tools: true,
+            default_redact_style: 0,
+            default_redact_brush: false,
+            default_redact_strength: 0.32,
+            default_annotation_size: 1,
+            default_annotation_color: 0,
+        }
+    }
+}
+impl CaptureTools {
+    pub fn normalize(&mut self) {
+        self.default_redact_style = self.default_redact_style.min(2);
+        self.default_redact_strength = self.default_redact_strength.clamp(0.15, 1.);
+        self.default_annotation_size = self.default_annotation_size.min(2);
+        self.default_annotation_color = self.default_annotation_color.min(5);
+    }
+}
 #[derive(Clone, Debug)]
 pub struct PinSpec {
+    pub frame_color: String,
     pub record: PinRecord,
     pub content: PinContent,
     pub base_size: (f64, f64),
@@ -233,6 +265,15 @@ pub enum CaptureAction {
 }
 #[derive(Clone, Debug)]
 pub enum NativeEvent {
+    #[cfg(target_os = "macos")]
+    CapturePreview {
+        desktop: Arc<FrozenDesktop>,
+        rect: LogicalRect,
+        token: u64,
+        translate: bool,
+    },
+    #[cfg(target_os = "macos")]
+    CaptureTools(CaptureTools),
     Frozen(Arc<FrozenDesktop>),
     CaptureCommitted {
         session: u64,

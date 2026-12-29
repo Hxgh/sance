@@ -9,6 +9,7 @@ import type { HeaderStyle, ThemeMode } from "../kit/settings";
 import type { Translator } from "../app/i18n";
 import type {
   AppSnapshot,
+  CaptureTools,
   CustomTranslateKind,
   ShortcutAction,
   ShortcutStatus,
@@ -61,6 +62,8 @@ export function createSettingsDialog(
     onRetentionChange: (days: number | null, maxMb: number) => void;
     onClearUnpinned: () => void;
     onControlSnapChange: (enabled: boolean) => void;
+    onCapturePrefsChange: (tools: CaptureTools) => Promise<void>;
+    onResetAll: () => Promise<void>;
     onCaptureFrameColorChange: (color: string) => Promise<void>;
     onCheckPermissions: (silent: boolean) => Promise<void>;
     onAuthorizePermission: (permission: "screen_capture" | "accessibility") => Promise<void>;
@@ -170,6 +173,34 @@ export function createSettingsDialog(
   const themeDesc = el("p", "");
   const langLabel = el("div", "");
   const langDesc = el("p", "");
+  const resetAllBtn = el("button", "kit-btn");
+  const resetDesc = el("p");
+  let confirmTimer: number | undefined;
+  const disarmReset = () => {
+    window.clearTimeout(confirmTimer);
+    confirmTimer = undefined;
+    resetAllBtn.textContent = t("resetAll");
+  };
+  resetAllBtn.onblur = disarmReset;
+  resetAllBtn.onclick = async () => {
+    if (confirmTimer === undefined) {
+      resetAllBtn.textContent = t("resetConfirm");
+      confirmTimer = window.setTimeout(disarmReset, 4000);
+      return;
+    }
+    disarmReset();
+    resetAllBtn.disabled = true;
+    try {
+      stopRecording(true);
+      await handlers.onResetAll();
+      apiKeyInput.value = "";
+      showToast(t("saved"));
+    } catch (err) {
+      showToast(t("actionFailed", { msg: String(err) }));
+    } finally {
+      resetAllBtn.disabled = false;
+    }
+  };
   const secGeneral = el(
     "section",
     "",
@@ -179,6 +210,7 @@ export function createSettingsDialog(
       "kit-group",
       el("div", "kit-row", el("div", "", themeLabel, themeDesc), selectWrap(themeSelect)),
       el("div", "kit-row", el("div", "", langLabel, langDesc), selectWrap(langSelect)),
+      el("div", "kit-row", el("div", "", resetDesc), resetAllBtn),
     ),
   );
   secGeneral.id = "sec-general";
@@ -509,6 +541,46 @@ export function createSettingsDialog(
   const snapLabel = el("div", "");
   const snapDesc = el("p", "");
 
+  const redactLabel = el("div");
+  const strengthLabel = el("div");
+  const rememberLabel = el("div");
+  const remember = switchInput(t("rememberTools"));
+  const redact = el("select");
+  const styles = ["redactMosaic", "redactFrost", "redactSolid"] as const;
+  styles.forEach((_, index) => {
+    const option = el("option");
+    option.value = String(index);
+    redact.append(option);
+  });
+  const strength = el("input");
+  Object.assign(strength, { type: "range", min: "15", max: "100", step: "1", value: "32" });
+  const percent = el("span", "mono", "32%");
+  strength.oninput = () => { percent.textContent = strength.value + "%"; };
+  const saveTools = async () => {
+    if (!lastBackend) return;
+    const controls = [remember, redact, strength];
+    controls.forEach((control) => { control.disabled = true; });
+    try {
+      await handlers.onCapturePrefsChange({
+        ...lastBackend,
+        remember_capture_tools: remember.checked,
+        default_redact_style: Number(redact.value),
+        default_redact_strength: Number(strength.value) / 100,
+      });
+    } catch (err) {
+      renderTools(lastBackend);
+      showToast(t("actionFailed", { msg: String(err) }));
+    } finally {
+      controls.forEach((control) => { control.disabled = false; });
+    }
+  };
+  const renderTools = (tools: CaptureTools) => {
+    remember.checked = tools.remember_capture_tools;
+    redact.value = String(tools.default_redact_style);
+    strength.value = String(Math.round(tools.default_redact_strength * 100));
+    percent.textContent = strength.value + "%";
+  };
+  remember.onchange = redact.onchange = strength.onchange = saveTools;
   const secLibrary = el(
     "section",
     "",
@@ -525,6 +597,9 @@ export function createSettingsDialog(
         el("div", "", frameColorLabel, frameColorDesc),
         frameColorControl,
       ),
+      el("div", "kit-row", redactLabel, selectWrap(redact)),
+      el("div", "kit-row", strengthLabel, el("div", "sance-strength", strength, percent)),
+      el("div", "kit-row", rememberLabel, remember),
       el("div", "kit-row sance-row-status-host", el("div", "", snapLabel, snapDesc), controlSnapToggle, accStatusRow),
     ),
   );
@@ -886,6 +961,7 @@ export function createSettingsDialog(
   dialog.setAttribute("aria-labelledby", "panelTitle");
 
   dialog.addEventListener("close", () => {
+    disarmReset();
     stopRecording(true);
     clearDelayedPermChecks();
     apiKeyInput.value = "";
@@ -974,6 +1050,15 @@ export function createSettingsDialog(
     navUpdates.label.textContent = t("aboutUpdates");
 
     secGeneralTitle.textContent = t("general");
+    disarmReset();
+    resetDesc.textContent = t("resetAllDesc");
+    rememberLabel.textContent = t("rememberTools");
+    redactLabel.textContent = t("redactStyle");
+    strengthLabel.textContent = t("redactStrength");
+    remember.setAttribute("aria-label", t("rememberTools"));
+    redact.setAttribute("aria-label", t("redactStyle"));
+    strength.setAttribute("aria-label", t("redactStrength"));
+    styles.forEach((key, index) => { redact.options[index].textContent = t(key); });
     themeLabel.textContent = t("theme");
     themeDesc.textContent = t("themeDesc");
     optThemeSys.textContent = t("system");
@@ -1118,7 +1203,8 @@ export function createSettingsDialog(
       if (backend.platform && backend.platform !== "macos" && !permissionsRemoved) {
         permissionsRemoved = true;
         clearDelayedPermChecks();
-        stopSections();
+        disarmReset();
+      stopSections();
         navPermissions.btn.remove();
         secPermissions.remove();
         stopSections = sections(dialog);
@@ -1136,6 +1222,7 @@ export function createSettingsDialog(
       daysSelect.value = backend.retention.days ? String(backend.retention.days) : "0";
       budgetSelect.value = String(backend.retention.max_mb);
       controlSnapToggle.checked = backend.control_snap;
+      renderTools(backend);
       const activeColor = (backend.capture_frame_color || "#C7A96B").toUpperCase();
       frameColorPicker.value = /^#[0-9A-F]{6}$/.test(activeColor) ? activeColor : "#C7A96B";
       frameColorPickerWrap.style.backgroundColor = frameColorPicker.value;

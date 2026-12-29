@@ -3,11 +3,13 @@ pub mod macos;
 #[cfg(windows)]
 pub mod windows;
 
+#[cfg(windows)]
 use crate::core::snap::LogicalRect;
 #[cfg(target_os = "macos")]
 pub use macos::MacosPlatform as NativePlatform;
 #[cfg(windows)]
 pub use windows::WindowsPlatform as NativePlatform;
+#[cfg(windows)]
 #[derive(Clone, Debug, Serialize)]
 pub struct InspectorPayload {
     pub entry_id: String,
@@ -38,6 +40,9 @@ pub struct OcrBlock {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OcrResult {
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub codes: Vec<OcrBlock>,
     pub text: String,
     pub qr_payloads: Vec<String>,
     #[serde(default)]
@@ -57,6 +62,7 @@ pub struct PermissionState {
 
 #[derive(Clone, Debug, Default)]
 pub struct CaptureOptions {
+    pub tools: crate::core::frame::CaptureTools,
     pub control_snap: bool,
     pub language: String,
     pub pin_shortcut: String,
