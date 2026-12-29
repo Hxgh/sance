@@ -155,6 +155,17 @@ static void testRedaction(SNOverlay *view) {
     assert([reader.selectedText isEqual:@"abcd"]);
     [reader drag:CGPointMake(50,60) inRect:rect];
     assert([reader.selectedText isEqual:@"bcd\nef"]);
+
+    // Occlusion-aware source app attribution (front window, dragged to another app, cross-app, desktop).
+    NSArray *wins = @[
+        @{@"source_app":@"Terminal", @"rect":SNRect(CGRectMake(200, 0, 200, 200))},
+        @{@"source_app":@"Google Chrome", @"rect":SNRect(CGRectMake(0, 0, 300, 200))},
+    ];
+    assert([SNResolveSource(wins, CGRectMake(210, 10, 180, 180)) isEqual:@"Terminal"]);
+    assert([SNResolveSource(wins, CGRectMake(10, 10, 180, 180)) isEqual:@"Google Chrome"]);
+    assert([SNResolveSource(wins, CGRectMake(100, 10, 200, 180)) isEqual:@"Google Chrome + Terminal"] ||
+           [SNResolveSource(wins, CGRectMake(100, 10, 200, 180)) isEqual:@"Terminal + Google Chrome"]);
+    assert(SNResolveSource(wins, CGRectMake(450, 10, 100, 100)) == nil);
 }
 
 int main(void) {

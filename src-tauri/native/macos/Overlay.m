@@ -602,6 +602,53 @@ static NSImage *buildRedaction(SNCaptureSession *session, SNAnnotation *ann, CGR
     return image;
 }
 
+static NSString *SNResolveSource(NSArray<NSDictionary *> *windows, CGRect rect) {
+    if (CGRectIsEmpty(rect) || rect.size.width < 2 || rect.size.height < 2 || !windows.count)
+        return nil;
+    const int kGrid = 9;
+    const int kTotal = kGrid * kGrid;
+    NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *order = [NSMutableArray array];
+    for (int iy = 0; iy < kGrid; iy++) {
+        CGFloat py = rect.origin.y + rect.size.height * ((iy + 0.5) / kGrid);
+        for (int ix = 0; ix < kGrid; ix++) {
+            CGFloat px = rect.origin.x + rect.size.width * ((ix + 0.5) / kGrid);
+            CGPoint pt = CGPointMake(px, py);
+            for (NSDictionary *w in windows) {
+                if (contains(SNBounds(w[@"rect"]), pt)) {
+                    NSString *app = SNValue(w[@"source_app"]);
+                    if (app.length) {
+                        if (!counts[app])
+                            [order addObject:app];
+                        counts[app] = @(counts[app].integerValue + 1);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if (!order.count)
+        return nil;
+    [order sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        NSInteger ca = counts[a].integerValue, cb = counts[b].integerValue;
+        if (ca != cb)
+            return cb > ca ? NSOrderedDescending : NSOrderedAscending;
+        return NSOrderedSame;
+    }];
+    NSString *topApp = order[0];
+    double topShare = counts[topApp].doubleValue / kTotal;
+    if (topShare < 0.20)
+        return nil;
+    if (order.count >= 2) {
+        NSString *secondApp = order[1];
+        double secondShare = counts[secondApp].doubleValue / kTotal;
+        if (topShare < 0.65 && secondShare >= 0.25 && topShare < secondShare * 2.0) {
+            return [NSString stringWithFormat:@"%@ + %@", topApp, secondApp];
+        }
+    }
+    return topApp;
+}
+
 static void drawRedaction(SNAnnotation *ann, SNCaptureSession *session, CGPoint origin) {
     CGRect bounds = redactBounds(ann);
     if (CGRectIsEmpty(bounds))
@@ -618,7 +665,7 @@ static void drawRedaction(SNAnnotation *ann, SNCaptureSession *session, CGPoint 
             dst.size = ann.cachedRedaction.size;
         }
         NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationNone;
-        [ann.cachedRedaction drawInRect:dst fromRect:NSZeroRect operation:NSCompositingOperationCopy
+        [ann.cachedRedaction drawInRect:dst fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
                                 fraction:1.0 respectFlipped:YES hints:nil];
     } else {
         [solidRedactColor(0) setFill];
@@ -636,72 +683,74 @@ static void drawSolidRedact(SNAnnotation *ann, CGPoint origin) {
 }
 
 static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint origin) {
-    NSColor *color = paletteColor(session,ann.colorIndex);
+    [NSGraphicsContext saveGraphicsState];
+    CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
+    CGContextSetBlendMode(cg, kCGBlendModeNormal);
+    CGContextSetAlpha(cg, 1.0);
+    NSColor *color = paletteColor(session, ann.colorIndex);
     CGFloat width = strokeWidthFor(ann.sizeIndex);
     switch (ann.kind) {
     case SNToolRect: {
         CGRect r = CGRectStandardize(CGRectMake(ann.start.x - origin.x, ann.start.y - origin.y,
                                                 ann.end.x - ann.start.x, ann.end.y - ann.start.y));
-        if (CGRectIsEmpty(r))
-            return;
-        [color setStroke];
-        NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:r xRadius:2 yRadius:2];
-        path.lineWidth = width;
-        [path stroke];
+        if (!CGRectIsEmpty(r)) {
+            [color setStroke];
+            NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:r xRadius:2 yRadius:2];
+            path.lineWidth = width;
+            [path stroke];
+        }
         break;
     }
     case SNToolArrow: {
         CGPoint a = CGPointMake(ann.start.x - origin.x, ann.start.y - origin.y);
         CGPoint b = CGPointMake(ann.end.x - origin.x, ann.end.y - origin.y);
         CGFloat len = hypot(b.x - a.x, b.y - a.y);
-        if (len < 2)
-            return;
-        CGFloat headLen = MIN(len * 0.65, 11.0 + width * 2.4);
-        CGFloat headHalf = headLen * 0.42;
-        CGFloat angle = atan2(b.y - a.y, b.x - a.x);
-        CGPoint shaftEnd = CGPointMake(b.x - cos(angle) * (headLen * 0.72),
-                                       b.y - sin(angle) * (headLen * 0.72));
-        [color setStroke];
-        [color setFill];
-        NSBezierPath *shaft = [NSBezierPath bezierPath];
-        shaft.lineWidth = width;
-        shaft.lineCapStyle = NSLineCapStyleRound;
-        [shaft moveToPoint:a];
-        [shaft lineToPoint:shaftEnd];
-        [shaft stroke];
+        if (len >= 2) {
+            CGFloat headLen = MIN(len * 0.65, 11.0 + width * 2.4);
+            CGFloat headHalf = headLen * 0.42;
+            CGFloat angle = atan2(b.y - a.y, b.x - a.x);
+            CGPoint shaftEnd = CGPointMake(b.x - cos(angle) * (headLen * 0.72),
+                                           b.y - sin(angle) * (headLen * 0.72));
+            [color setStroke];
+            [color setFill];
+            NSBezierPath *shaft = [NSBezierPath bezierPath];
+            shaft.lineWidth = width;
+            shaft.lineCapStyle = NSLineCapStyleRound;
+            [shaft moveToPoint:a];
+            [shaft lineToPoint:shaftEnd];
+            [shaft stroke];
 
-        NSBezierPath *head = [NSBezierPath bezierPath];
-        [head moveToPoint:b];
-        [head lineToPoint:CGPointMake(b.x - headLen * cos(angle) - headHalf * sin(angle),
-                                      b.y - headLen * sin(angle) + headHalf * cos(angle))];
-        [head lineToPoint:CGPointMake(b.x - headLen * cos(angle) + headHalf * sin(angle),
-                                      b.y - headLen * sin(angle) - headHalf * cos(angle))];
-        [head closePath];
-        [head fill];
+            NSBezierPath *head = [NSBezierPath bezierPath];
+            [head moveToPoint:b];
+            [head lineToPoint:CGPointMake(b.x - headLen * cos(angle) - headHalf * sin(angle),
+                                          b.y - headLen * sin(angle) + headHalf * cos(angle))];
+            [head lineToPoint:CGPointMake(b.x - headLen * cos(angle) + headHalf * sin(angle),
+                                          b.y - headLen * sin(angle) - headHalf * cos(angle))];
+            [head closePath];
+            [head fill];
+        }
         break;
     }
     case SNToolPen: {
-        if (ann.points.count == 0)
-            return;
-        [color setStroke];
-        [color setFill];
         if (ann.points.count == 1) {
+            [color setFill];
             CGPoint p = ann.points.firstObject.pointValue;
             CGRect dot = NSMakeRect(p.x - origin.x - width / 2, p.y - origin.y - width / 2, width, width);
             [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
-            return;
+        } else if (ann.points.count > 1) {
+            [color setStroke];
+            NSBezierPath *path = [NSBezierPath bezierPath];
+            path.lineWidth = width;
+            path.lineCapStyle = NSLineCapStyleRound;
+            path.lineJoinStyle = NSLineJoinStyleRound;
+            CGPoint first = ann.points.firstObject.pointValue;
+            [path moveToPoint:CGPointMake(first.x - origin.x, first.y - origin.y)];
+            for (NSUInteger i = 1; i < ann.points.count; i++) {
+                CGPoint pt = ann.points[i].pointValue;
+                [path lineToPoint:CGPointMake(pt.x - origin.x, pt.y - origin.y)];
+            }
+            [path stroke];
         }
-        NSBezierPath *path = [NSBezierPath bezierPath];
-        path.lineWidth = width;
-        path.lineCapStyle = NSLineCapStyleRound;
-        path.lineJoinStyle = NSLineJoinStyleRound;
-        CGPoint first = ann.points.firstObject.pointValue;
-        [path moveToPoint:CGPointMake(first.x - origin.x, first.y - origin.y)];
-        for (NSUInteger i = 1; i < ann.points.count; i++) {
-            CGPoint pt = ann.points[i].pointValue;
-            [path lineToPoint:CGPointMake(pt.x - origin.x, pt.y - origin.y)];
-        }
-        [path stroke];
         break;
     }
     case SNToolMosaic:
@@ -711,20 +760,21 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
             drawRedaction(ann, session, origin);
         break;
     case SNToolText: {
-        if (!ann.text.length)
-            return;
-        NSDictionary *attrs = @{
-            NSFontAttributeName : [NSFont systemFontOfSize:fontSizeFor(ann.sizeIndex)
-                                                    weight:NSFontWeightSemibold],
-            NSForegroundColorAttributeName : color
-        };
-        [ann.text drawAtPoint:CGPointMake(ann.start.x - origin.x, ann.start.y - origin.y)
-               withAttributes:attrs];
+        if (ann.text.length) {
+            NSDictionary *attrs = @{
+                NSFontAttributeName : [NSFont systemFontOfSize:fontSizeFor(ann.sizeIndex)
+                                                        weight:NSFontWeightSemibold],
+                NSForegroundColorAttributeName : color
+            };
+            [ann.text drawAtPoint:CGPointMake(ann.start.x - origin.x, ann.start.y - origin.y)
+                   withAttributes:attrs];
+        }
         break;
     }
     default:
         break;
     }
+    [NSGraphicsContext restoreGraphicsState];
 }
 
 @implementation SNOverlay
@@ -814,15 +864,23 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         }
         CGFloat dx = sx + 2 * kBarCell + kBarGap;
         if (s.mosaicStyle == SNRedactSolid) {
+            NSArray *shadeTips = en ? @[ @"Dark mask", @"Gray mask", @"Light mask" ]
+                                    : @[ @"深色遮盖", @"中灰遮盖", @"浅色遮盖" ];
             for (NSInteger i = 0; i < 3; i++) {
                 CGRect cell = CGRectMake(dx + i * 22, self.subBar.origin.y, 22, kSubH);
                 if (contains(cell, local)) {
                     if (sizeOut) *sizeOut = i;
+                    if (tipOut) *tipOut = shadeTips[i];
                     if (rectOut) *rectOut = cell;
                     return YES;
                 }
             }
         } else if (!CGRectIsEmpty(self.sliderRect) && contains(NSInsetRect(self.sliderRect, -6, -6), local)) {
+            if (tipOut) {
+                BOOL frost = s.mosaicStyle == SNRedactFrosted;
+                *tipOut = en ? (frost ? @"Blur strength (scroll)" : @"Mosaic size (scroll)")
+                             : (frost ? @"毛玻璃强度（滚轮可调）" : @"马赛克粒度（滚轮可调）");
+            }
             if (rectOut) *rectOut = self.sliderRect;
             return YES;
         }
@@ -830,19 +888,26 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     }
 
     CGFloat x = self.subBar.origin.x + kBarPad;
+    NSArray *sizeTips = s.activeTool == SNToolText
+        ? (en ? @[ @"Small", @"Medium", @"Large" ] : @[ @"小字", @"中字", @"大字" ])
+        : (en ? @[ @"Thin", @"Medium", @"Thick" ] : @[ @"细", @"中", @"粗" ]);
     for (NSInteger i = 0; i < 3; i++) {
         CGRect cell = CGRectMake(x + i * 22, self.subBar.origin.y, 22, kSubH);
         if (contains(cell, local)) {
             if (sizeOut) *sizeOut = i;
+            if (tipOut) *tipOut = sizeTips[i];
             if (rectOut) *rectOut = cell;
             return YES;
         }
     }
     CGFloat cx = x + 3 * 22 + kBarGap;
+    NSArray *colorTips = en ? @[ @"Accent", @"Cinnabar", @"Celadon", @"Malachite", @"White", @"Black" ]
+                            : @[ @"主题色", @"朱砂红", @"天青色", @"石绿", @"素白", @"墨黑" ];
     for (NSInteger i = 0; i < 6; i++) {
         CGRect cell = CGRectMake(cx + i * 22, self.subBar.origin.y, 22, kSubH);
         if (contains(cell, local)) {
             if (colorOut) *colorOut = i;
+            if (tipOut) *tipOut = colorTips[i];
             if (rectOut) *rectOut = cell;
             return YES;
         }
@@ -1032,6 +1097,18 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     CGRect subRect = CGRectZero;
     [self hitSubBar:local styleOut:NULL brushOut:NULL sizeOut:NULL colorOut:NULL tipOut:&subTip
             rectOut:&subRect];
+    if (!subTip.length && s.reader && s.locked && _hoveredAction < 0) {
+        CGRect selLocal = CGRectOffset(s.selection, -_screen.origin.x, -_screen.origin.y);
+        for (NSDictionary *item in [s.reader buttons:selLocal]) {
+            CGRect box = SNBounds(item[@"box"]);
+            if (contains(box, local)) {
+                subTip = item[@"url"] ? (s.english ? @"Open link" : @"打开链接")
+                                      : (s.english ? @"Copy text" : @"复制内容");
+                subRect = box;
+                break;
+            }
+        }
+    }
     _hoveredSubTip = subTip;
     _hoveredSubRect = subRect;
     [self updateCursorForLocal:local global:p];
@@ -1417,6 +1494,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         }
         s.selection = CGRectStandardize(CGRectMake(a.x, a.y, p.x - a.x, p.y - a.y));
     }
+    s.source = SNResolveSource(s.windows, s.selection);
     s.locked = YES;
     [self refresh];
 }
@@ -1531,8 +1609,10 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         } else {
             r = [self clampedRect:CGRectOffset(r, dx, dy)];
         }
-        if (!CGRectIsEmpty(r))
+        if (!CGRectIsEmpty(r)) {
             s.selection = r;
+            s.source = SNResolveSource(s.windows, s.selection);
+        }
         [self refresh];
     }
 }
@@ -1550,16 +1630,22 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
 - (NSString *)tooltipForAction:(NSInteger)index {
     SNCaptureSession *s = self.capture;
     NSString *pinKey = s.pinShortcut.length ? s.pinShortcut : @"F3";
+    BOOL reading = s.reader != nil;
+    BOOL transOn = s.translated || s.translating;
     if (s.english) {
         NSArray *tips = @[
             @"Rect 1", @"Arrow 2", @"Pen 3", @"Redact 4", @"Text 5", @"Undo ⌘Z",
-            @"Redo ⇧⌘Z", @"Select text", @"Translate", @"Copy ↵", [NSString stringWithFormat:@"Pin %@", pinKey], @"Save ⌘S", @"Cancel Esc"
+            @"Redo ⇧⌘Z", reading ? @"Exit text selection" : @"Select text",
+            transOn ? @"Show original" : @"Translate", @"Copy ↵",
+            [NSString stringWithFormat:@"Pin %@", pinKey], @"Save ⌘S", @"Cancel Esc"
         ];
         return index >= 0 && index < kBarCount ? tips[index] : nil;
     }
     NSArray *tips = @[
         @"矩形 1", @"箭头 2", @"画笔 3", @"打码 4", @"文字 5", @"撤销 ⌘Z",
-        @"重做 ⇧⌘Z", @"划字复制", @"翻译", @"复制 ↵", [NSString stringWithFormat:@"贴图 %@", pinKey], @"保存 ⌘S", @"取消 Esc"
+        @"重做 ⇧⌘Z", reading ? @"关闭划字" : @"划字复制",
+        transOn ? @"取消翻译" : @"翻译", @"复制 ↵",
+        [NSString stringWithFormat:@"贴图 %@", pinKey], @"保存 ⌘S", @"取消 Esc"
     ];
     return index >= 0 && index < kBarCount ? tips[index] : nil;
 }
@@ -1935,6 +2021,9 @@ BOOL SNPrepareCommit(SNCaptureSession *self) {
         SNOverlay *v = (SNOverlay *)p.contentView;
         [v commitTextEditor];
         [v finishDraft];
+    }
+    if (!CGRectIsEmpty(self.selection) && self.windows.count) {
+        self.source = SNResolveSource(self.windows, self.selection);
     }
     if (!self.annotations.count && !self.translated)
         return YES;

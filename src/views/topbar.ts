@@ -111,8 +111,11 @@ export function createTopbar(
     settingsBtn.setAttribute("aria-label", t("settings"));
     settingsBtn.title = t("settings");
     minBtn.setAttribute("aria-label", t("minimize"));
+    minBtn.title = t("minimize");
     maxBtn.setAttribute("aria-label", t("maximize"));
+    maxBtn.title = t("maximize");
     closeBtn.setAttribute("aria-label", t("close"));
+    closeBtn.title = t("close");
   };
   applyLabels();
 

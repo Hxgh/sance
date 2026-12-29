@@ -78,6 +78,7 @@ id SNRecognizeImage(CGImageRef image, NSArray *languages);
 @property BOOL dragged;
 @property(copy) NSString *copied;
 - (void)draw:(CGRect)rect;
+- (NSArray *)buttons:(CGRect)rect;
 - (void)press:(CGPoint)p inRect:(CGRect)rect view:(NSView *)view;
 - (void)drag:(CGPoint)p inRect:(CGRect)rect;
 - (NSString *)selectedText;

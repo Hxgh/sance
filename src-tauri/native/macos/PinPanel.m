@@ -49,12 +49,19 @@ static NSScreen *screenForRect(CGRect r) {
 @property(strong) NSTrackingArea *tracking;
 @end
 
-// External non-interactive HUD pill for zoom / opacity readouts (never clips on tiny pins).
+// External non-interactive HUD / tooltip pill (never clips on tiny pins).
 @interface SNPinHudView : NSView
 @property(copy) NSString *text;
+@property BOOL mono;
 @end
 
 @implementation SNPinHudView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self)
+        _mono = YES;
+    return self;
+}
 - (BOOL)isFlipped {
     return YES;
 }
@@ -66,13 +73,15 @@ static NSScreen *screenForRect(CGRect r) {
     NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(r, 0.5, 0.5)
                                                          xRadius:6
                                                          yRadius:6];
-    [[NSColor colorWithWhite:0.09 alpha:0.92] setFill];
+    [[NSColor colorWithWhite:0.09 alpha:0.94] setFill];
     [pill fill];
     [[NSColor colorWithWhite:1.0 alpha:0.16] setStroke];
     pill.lineWidth = 1;
     [pill stroke];
+    NSFont *font = _mono ? [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightMedium]
+                         : [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
     NSDictionary *attrs = @{
-        NSFontAttributeName : [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightMedium],
+        NSFontAttributeName : font,
         NSForegroundColorAttributeName : NSColor.whiteColor
     };
     CGSize sz = [_text sizeWithAttributes:attrs];
@@ -99,6 +108,8 @@ static NSScreen *screenForRect(CGRect r) {
 @property(strong) SNPinToolbarView *toolbarView;
 @property(strong) SNKeyPanel *hudPanel;
 @property(strong) SNPinHudView *hudView;
+@property(strong) SNKeyPanel *tipPanel;
+@property(strong) SNPinHudView *tipView;
 @property CGSize base;
 @property CGFloat zoom;
 @property CGPoint start, origin;
@@ -110,6 +121,8 @@ static NSScreen *screenForRect(CGRect r) {
 - (void)more:(NSEvent *)e fromView:(NSView *)v;
 - (void)dragOut:(NSEvent *)e fromView:(NSView *)sourceView;
 - (void)showHud:(NSString *)text;
+- (void)showTooltip:(NSString *)text forButtonRect:(CGRect)btnRect;
+- (void)hideTooltip;
 - (void)showToolbar;
 - (void)scheduleHideToolbar;
 - (void)hideToolbarNow;
@@ -165,6 +178,25 @@ static const CGFloat kPinBarH = 34.0;
     }
     return -1;
 }
+- (NSString *)tooltipForAction:(NSInteger)action {
+    SNPinView *pin = _pinView;
+    BOOL en = pin.english;
+    switch (action) {
+    case 0:
+        return en ? @"Drag out file" : @"拖出文件";
+    case 1:
+        return pin.saved ? (en ? @"Unkeep" : @"取消保留") : (en ? @"Keep" : @"保留");
+    case 2:
+        return pin.reader ? (en ? @"Exit text selection" : @"关闭划字") : (en ? @"Select text" : @"划字复制");
+    case 3:
+        return (pin.overlayActive || pin.overlayLoading) ? (en ? @"Show original" : @"取消翻译")
+                                                         : (en ? @"Translate" : @"翻译");
+    case 4:
+        return en ? @"Copy" : @"复制";
+    default:
+        return en ? @"More" : @"更多操作";
+    }
+}
 - (void)mouseEntered:(NSEvent *)e {
     (void)e;
     _pinView.hoverBar = YES;
@@ -174,6 +206,7 @@ static const CGFloat kPinBarH = 34.0;
     (void)e;
     _pinView.hoverBar = NO;
     _hoveredBtn = -1;
+    [_pinView hideTooltip];
     self.needsDisplay = YES;
     [_pinView scheduleHideToolbar];
 }
@@ -183,6 +216,12 @@ static const CGFloat kPinBarH = 34.0;
     if (idx != _hoveredBtn) {
         _hoveredBtn = idx;
         self.needsDisplay = YES;
+        if (idx >= 0) {
+            NSInteger action = self.visibleActions[idx].integerValue;
+            [_pinView showTooltip:[self tooltipForAction:action] forButtonRect:[self buttonRect:idx]];
+        } else {
+            [_pinView hideTooltip];
+        }
     }
     if (idx == 0)
         [NSCursor.openHandCursor set];
@@ -195,6 +234,7 @@ static const CGFloat kPinBarH = 34.0;
     SNPinView *pin = _pinView;
     if (!pin)
         return;
+    [pin hideTooltip];
     [pin.window makeKeyAndOrderFront:nil];
     [pin.window makeFirstResponder:pin];
     _grip = NO;
@@ -391,6 +431,53 @@ static const CGFloat kPinBarH = 34.0;
     [_toolbarPanel orderFrontRegardless];
     [self syncLayers];
 }
+- (void)showTooltip:(NSString *)text forButtonRect:(CGRect)btnRect {
+    if (!text.length || !_toolbarPanel || !_toolbarPanel.isVisible)
+        return;
+    if (!_tipPanel) {
+        SNKeyPanel *p = [[SNKeyPanel alloc]
+            initWithContentRect:NSMakeRect(0, 0, 72, 22)
+                      styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        p.opaque = NO;
+        p.backgroundColor = NSColor.clearColor;
+        p.floatingPanel = YES;
+        p.hidesOnDeactivate = NO;
+        p.hasShadow = NO;
+        p.ignoresMouseEvents = YES;
+        p.animationBehavior = NSWindowAnimationBehaviorNone;
+        p.level = NSFloatingWindowLevel + 2;
+        p.collectionBehavior =
+            NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        SNPinHudView *v = [[SNPinHudView alloc] initWithFrame:NSMakeRect(0, 0, 72, 22)];
+        v.mono = NO;
+        p.contentView = v;
+        _tipPanel = p;
+        _tipView = v;
+    }
+    NSDictionary *attrs = @{
+        NSFontAttributeName : [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium]
+    };
+    CGFloat pw = ceil([text sizeWithAttributes:attrs].width) + 16.0;
+    CGFloat ph = 22.0;
+    CGRect bf = _toolbarPanel.frame;
+    CGRect work = screenForRect(bf).visibleFrame;
+    CGFloat anchorX = bf.origin.x + NSMidX(btnRect);
+    CGFloat x = MAX(NSMinX(work) + 4, MIN(anchorX - pw / 2.0, NSMaxX(work) - pw - 4));
+    CGFloat y = NSMaxY(bf) + 4.0;
+    if (y + ph > NSMaxY(work) - 2.0)
+        y = NSMinY(bf) - ph - 4.0;
+    y = MAX(NSMinY(work) + 4, MIN(y, NSMaxY(work) - ph - 2));
+    _tipView.text = text;
+    [_tipPanel setFrame:NSMakeRect(round(x), round(y), pw, ph) display:NO];
+    _tipView.needsDisplay = YES;
+    if (!_tipPanel.isVisible)
+        [_tipPanel orderFrontRegardless];
+}
+- (void)hideTooltip {
+    [_tipPanel orderOut:nil];
+}
 - (void)scheduleHideToolbar {
     [_hideBarTimer invalidate];
     __weak SNPinView *weakSelf = self;
@@ -401,6 +488,7 @@ static const CGFloat kPinBarH = 34.0;
                                                         SNPinView *strong = weakSelf;
                                                         if (!strong || strong.hoverPin || strong.hoverBar)
                                                             return;
+                                                        [strong hideTooltip];
                                                         [strong.toolbarPanel orderOut:nil];
                                                         [strong syncLayers];
                                                       }];
@@ -409,6 +497,7 @@ static const CGFloat kPinBarH = 34.0;
     [_hideBarTimer invalidate];
     _hideBarTimer = nil;
     _hoverBar = NO;
+    [self hideTooltip];
     [_toolbarPanel orderOut:nil];
     [self syncLayers];
 }
@@ -422,6 +511,9 @@ static const CGFloat kPinBarH = 34.0;
     _flashTimer = nil;
     [_syncTimer invalidate];
     _syncTimer = nil;
+    [_tipPanel orderOut:nil];
+    _tipPanel = nil;
+    _tipView = nil;
     [_toolbarPanel orderOut:nil];
     _toolbarPanel = nil;
     _toolbarView = nil;

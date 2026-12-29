@@ -384,6 +384,49 @@ impl Overlay {
         }
     }
 }
+fn resolve_source_app(
+    candidates: &[crate::core::snap::SnapCandidate],
+    rect: LogicalRect,
+) -> Option<String> {
+    if rect.width < 2. || rect.height < 2. || candidates.is_empty() {
+        return None;
+    }
+    const GRID: usize = 9;
+    const TOTAL: f64 = (GRID * GRID) as f64;
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for iy in 0..GRID {
+        let py = rect.y + rect.height * ((iy as f64 + 0.5) / GRID as f64);
+        for ix in 0..GRID {
+            let px = rect.x + rect.width * ((ix as f64 + 0.5) / GRID as f64);
+            if let Some(app) = candidates
+                .iter()
+                .find(|c| c.rect.contains(px, py))
+                .and_then(|c| c.source_app.as_deref())
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(entry) = counts.iter_mut().find(|(name, _)| name == app) {
+                    entry.1 += 1;
+                } else {
+                    counts.push((app.to_owned(), 1));
+                }
+            }
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    let (top_app, top_count) = counts.first()?;
+    let top_share = *top_count as f64 / TOTAL;
+    if top_share < 0.20 {
+        return None;
+    }
+    if let Some((second_app, second_count)) = counts.get(1) {
+        let second_share = *second_count as f64 / TOTAL;
+        if top_share < 0.65 && second_share >= 0.25 && top_share < second_share * 2.0 {
+            return Some(format!("{top_app} + {second_app}"));
+        }
+    }
+    Some(top_app.clone())
+}
+
 pub(super) fn finish(session: u64, action: Option<CaptureAction>) -> bool {
     let active = ACTIVE.with_borrow_mut(|v| {
         if v.as_ref()
@@ -400,16 +443,7 @@ pub(super) fn finish(session: u64, action: Option<CaptureAction>) -> bool {
     let rect = o.selection;
     let event = if let Some(action) = action {
         if let Some(raster) = o.desktop.frozen.crop_logical_rect(rect) {
-            let source_app = o
-                .desktop
-                .frozen
-                .candidates
-                .iter()
-                .find(|c| {
-                    c.rect
-                        .contains(rect.x + rect.width / 2., rect.y + rect.height / 2.)
-                })
-                .and_then(|c| c.source_app.clone());
+            let source_app = resolve_source_app(&o.desktop.frozen.candidates, rect);
             NativeEvent::CaptureCommitted {
                 session,
                 rect,
