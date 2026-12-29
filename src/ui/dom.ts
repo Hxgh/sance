@@ -147,6 +147,7 @@ export function renderKeycaps(
   container: HTMLElement,
   shortcut: string | null | undefined,
   emptyLabel: string,
+  kbdClass = "sance-kbd",
 ) {
   container.replaceChildren();
   const parts = formatShortcutParts(shortcut);
@@ -156,6 +157,6 @@ export function renderKeycaps(
     return;
   }
   for (const part of parts) {
-    container.append(el("kbd", "sance-kbd", part));
+    container.append(el("kbd", kbdClass, part));
   }
 }

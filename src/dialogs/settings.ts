@@ -15,7 +15,7 @@ import type {
   ShortcutStatus,
   UpdateState,
 } from "../model/types";
-import { el, renderKeycaps, svgIcon } from "../ui/dom";
+import { el, ICONS, renderKeycaps, svgIcon } from "../ui/dom";
 import { RELEASES_URL } from "./update";
 
 export interface SettingsPrefsView {
@@ -128,6 +128,7 @@ export function createSettingsDialog(
   ]);
   const navWindow = makeNavBtn("sec-window", ["M2 6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z", "M14 4v4", "M18 4v4", "M2 8h20"]);
   const navShortcuts = makeNavBtn("sec-shortcuts", ["M2 6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z", "M7 16h10", "M7 10h2", "M11 10h2", "M15 10h2"]);
+  const navCapture = makeNavBtn("sec-capture", [...ICONS.capture]);
   const navLibrary = makeNavBtn("sec-library", ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "m3 16 5-5 4 4 3-3 6 6"]);
   const navTranslate = makeNavBtn("sec-translate", ["m5 8 6 6", "m4 14 6-6 2-3", "M2 5h12", "M7 2h1", "m22 22-5-10-5 10", "M14 18h6"]);
   const navPermissions = makeNavBtn("sec-permissions", [
@@ -146,6 +147,7 @@ export function createSettingsDialog(
     navGeneral.btn,
     navWindow.btn,
     navShortcuts.btn,
+    navCapture.btn,
     navLibrary.btn,
     navTranslate.btn,
     navPermissions.btn,
@@ -173,17 +175,21 @@ export function createSettingsDialog(
   const themeDesc = el("p", "");
   const langLabel = el("div", "");
   const langDesc = el("p", "");
+  const resetLabel = el("div", "");
+  const resetDesc = el("p", "");
   const resetAllBtn = el("button", "kit-btn");
-  const resetDesc = el("p");
+  resetAllBtn.type = "button";
   let confirmTimer: number | undefined;
   const disarmReset = () => {
     window.clearTimeout(confirmTimer);
     confirmTimer = undefined;
-    resetAllBtn.textContent = t("resetAll");
+    resetAllBtn.classList.remove("danger");
+    resetAllBtn.textContent = t("resetAllBtn");
   };
   resetAllBtn.onblur = disarmReset;
   resetAllBtn.onclick = async () => {
     if (confirmTimer === undefined) {
+      resetAllBtn.classList.add("danger");
       resetAllBtn.textContent = t("resetConfirm");
       confirmTimer = window.setTimeout(disarmReset, 4000);
       return;
@@ -210,7 +216,7 @@ export function createSettingsDialog(
       "kit-group",
       el("div", "kit-row", el("div", "", themeLabel, themeDesc), selectWrap(themeSelect)),
       el("div", "kit-row", el("div", "", langLabel, langDesc), selectWrap(langSelect)),
-      el("div", "kit-row", el("div", "", resetDesc), resetAllBtn),
+      el("div", "kit-row", el("div", "", resetLabel, resetDesc), resetAllBtn),
     ),
   );
   secGeneral.id = "sec-general";
@@ -343,16 +349,17 @@ export function createSettingsDialog(
     };
 
     const more = el("div", "kit-more", el("span", "", "⋯"), menuSelect);
+    const actions = el("div", "kit-actions", keyBtn, more);
     const status = el("p", "kit-status");
     status.hidden = true;
     const row = el(
       "div",
       "kit-row kit-binding",
       el("div", "", label, desc),
-      el("div", "kit-actions", keyBtn, more),
+      actions,
       status,
     );
-    return { action, label, desc, keyBtn, optRestore, optClear, status, row };
+    return { action, label, desc, actions, keyBtn, optRestore, optClear, status, row };
   };
 
   const handleShortcutErr = (action: ShortcutAction, err: unknown) => {
@@ -471,7 +478,7 @@ export function createSettingsDialog(
     { hex: "#E5E7EB", key: "colorPresetPorcelain" },
   ] as const;
 
-  const frameColorInput = el("input", "sance-input sance-color-input mono");
+  const frameColorInput = el("input", "sance-color-input mono");
   frameColorInput.type = "text";
   frameColorInput.placeholder = "#C7A96B";
   frameColorInput.setAttribute("autocomplete", "off");
@@ -479,7 +486,8 @@ export function createSettingsDialog(
 
   const frameColorPicker = el("input", "sance-color-native");
   frameColorPicker.type = "color";
-  const frameColorPickerWrap = el("label", "sance-color-picker-btn", frameColorPicker);
+  const frameColorChip = el("span", "sance-color-chip");
+  const frameColorPickerWrap = el("label", "sance-color-picker-btn", frameColorChip, frameColorPicker);
 
   const commitFrameColor = (raw: string) => {
     void handlers.onCaptureFrameColorChange(raw).then(
@@ -512,13 +520,9 @@ export function createSettingsDialog(
     return { btn, preset };
   });
 
-  const frameColorSwatches = el(
-    "div",
-    "sance-color-swatches",
-    ...presetBtns.map((p) => p.btn),
-    frameColorPickerWrap,
-  );
-  const frameColorControl = el("div", "sance-color-control", frameColorSwatches, frameColorInput);
+  const frameColorSwatches = el("div", "sance-color-swatches", ...presetBtns.map((p) => p.btn));
+  const frameColorField = el("div", "sance-color-field", frameColorPickerWrap, frameColorInput);
+  const frameColorControl = el("div", "sance-color-control", frameColorSwatches, frameColorField);
   const frameColorLabel = el("div", "");
   const frameColorDesc = el("p", "");
 
@@ -531,6 +535,7 @@ export function createSettingsDialog(
   const accStatusRow = el("div", "sance-row-status", accStatusText, el("span", "", "·"), accOpenBtn);
   accStatusRow.hidden = true;
 
+  const secCaptureTitle = el("h2", "");
   const secLibraryTitle = el("h2", "");
   const retentionLabel = el("div", "");
   const retentionDesc = el("p", "");
@@ -541,9 +546,12 @@ export function createSettingsDialog(
   const snapLabel = el("div", "");
   const snapDesc = el("p", "");
 
-  const redactLabel = el("div");
-  const strengthLabel = el("div");
-  const rememberLabel = el("div");
+  const redactLabel = el("div", "");
+  const redactDesc = el("p", "");
+  const strengthLabel = el("div", "");
+  const strengthDesc = el("p", "");
+  const rememberLabel = el("div", "");
+  const rememberDesc = el("p", "");
   const remember = switchInput(t("rememberTools"));
   const redact = el("select");
   const styles = ["redactMosaic", "redactFrost", "redactSolid"] as const;
@@ -554,7 +562,7 @@ export function createSettingsDialog(
   });
   const strength = el("input");
   Object.assign(strength, { type: "range", min: "15", max: "100", step: "1", value: "32" });
-  const percent = el("span", "mono", "32%");
+  const percent = el("span", "mono kit-value", "32%");
   strength.oninput = () => { percent.textContent = strength.value + "%"; };
   const saveTools = async () => {
     if (!lastBackend) return;
@@ -581,6 +589,23 @@ export function createSettingsDialog(
     percent.textContent = strength.value + "%";
   };
   remember.onchange = redact.onchange = strength.onchange = saveTools;
+
+  const secCapture = el(
+    "section",
+    "",
+    secCaptureTitle,
+    el(
+      "div",
+      "kit-group",
+      el("div", "kit-row", el("div", "", frameColorLabel, frameColorDesc), frameColorControl),
+      el("div", "kit-row", el("div", "", redactLabel, redactDesc), selectWrap(redact)),
+      el("div", "kit-row", el("div", "", strengthLabel, strengthDesc), el("div", "sance-strength", strength, percent)),
+      el("div", "kit-row", el("div", "", rememberLabel, rememberDesc), remember),
+      el("div", "kit-row sance-row-status-host", el("div", "", snapLabel, snapDesc), controlSnapToggle, accStatusRow),
+    ),
+  );
+  secCapture.id = "sec-capture";
+
   const secLibrary = el(
     "section",
     "",
@@ -591,16 +616,6 @@ export function createSettingsDialog(
       el("div", "kit-row", el("div", "", retentionLabel, retentionDesc), selectWrap(daysSelect)),
       el("div", "kit-row", el("div", "", budgetLabel, budgetDesc), selectWrap(budgetSelect)),
       el("div", "kit-row", el("div", "", clearLabel, clearDesc), clearBtn),
-      el(
-        "div",
-        "kit-row sance-row-wide",
-        el("div", "", frameColorLabel, frameColorDesc),
-        frameColorControl,
-      ),
-      el("div", "kit-row", redactLabel, selectWrap(redact)),
-      el("div", "kit-row", strengthLabel, el("div", "sance-strength", strength, percent)),
-      el("div", "kit-row", rememberLabel, remember),
-      el("div", "kit-row sance-row-status-host", el("div", "", snapLabel, snapDesc), controlSnapToggle, accStatusRow),
     ),
   );
   secLibrary.id = "sec-library";
@@ -631,7 +646,7 @@ export function createSettingsDialog(
   const endpointInput = el("input", "sance-input mono");
   endpointInput.type = "url";
   endpointInput.setAttribute("autocomplete", "off");
-  const endpointRow = el("div", "kit-row sance-row-wide");
+  const endpointRow = el("div", "kit-row sance-row-stack");
   const endpointLabel = el("div", "");
   const endpointDesc = el("p", "");
   const saveTransBtn = el("button", "kit-btn", "");
@@ -644,12 +659,12 @@ export function createSettingsDialog(
   const apiKeyStatus = el("p", "");
   const saveKeyBtn = el("button", "kit-btn", "");
   saveKeyBtn.type = "button";
-  const clearKeyBtn = el("button", "kit-btn ghost", "");
+  const clearKeyBtn = el("button", "kit-btn danger", "");
   clearKeyBtn.type = "button";
   clearKeyBtn.hidden = true;
   const apiKeyRow = el(
     "div",
-    "kit-row sance-row-wide",
+    "kit-row sance-row-stack",
     el("div", "", apiKeyLabel, apiKeyStatus),
     el("div", "sance-inline-field", apiKeyInput, saveKeyBtn, clearKeyBtn),
   );
@@ -753,7 +768,7 @@ export function createSettingsDialog(
       el("div", "kit-row", el("div", "", targetLangLabel, targetLangDesc), selectWrap(targetLangSelect)),
       el(
         "div",
-        "kit-row sance-row-wide",
+        "kit-row sance-row-stack",
         el("div", "", libreLabel, libreDesc),
         el("div", "sance-inline-field", libreInput, saveLibreBtn),
       ),
@@ -792,7 +807,7 @@ export function createSettingsDialog(
   const permRows = [permScreenRow, permAccRow];
 
   const permHintText = el("p", "perm-hint-text");
-  const permRelaunchBtn = el("button", "kit-btn sance-btn-xs", "");
+  const permRelaunchBtn = el("button", "kit-btn", "");
   permRelaunchBtn.type = "button";
   permRelaunchBtn.onclick = () => handlers.onRelaunch();
   const permHint = el("div", "perm-hint", permHintText, permRelaunchBtn);
@@ -954,7 +969,7 @@ export function createSettingsDialog(
   );
   secUpdates.id = "sec-updates";
 
-  const scroll = el("div", "kit-scroll", secGeneral, secWindow, secShortcuts, secLibrary, secTranslate, secPermissions, secUpdates);
+  const scroll = el("div", "kit-scroll", secGeneral, secWindow, secShortcuts, secCapture, secLibrary, secTranslate, secPermissions, secUpdates);
   const content = el("div", "kit-content", nav, scroll);
   const dialog = el("dialog", "kit-dialog kit-panel", header, content, toastEl);
   dialog.id = "panel";
@@ -981,12 +996,12 @@ export function createSettingsDialog(
     const map: Record<ShortcutAction, ShortcutStatus> = backend.shortcuts;
     for (const row of scRows) {
       const st = map[row.action];
-      if (recordingAction === row.action) {
-        row.keyBtn.classList.add("is-recording");
+      const activeRec = recordingAction === row.action;
+      row.actions.classList.toggle("is-recording", activeRec);
+      if (activeRec) {
         row.keyBtn.textContent = recordingPreview ?? t("shortcutRecording");
       } else {
-        row.keyBtn.classList.remove("is-recording");
-        renderKeycaps(row.keyBtn, st.active, t("shortcutDisabled"));
+        renderKeycaps(row.keyBtn, st.active, t("shortcutDisabled"), "");
       }
       const fb = shortcutFeedback.get(row.action);
       if (fb) {
@@ -1044,17 +1059,23 @@ export function createSettingsDialog(
     navGeneral.label.textContent = t("general");
     navWindow.label.textContent = t("window");
     navShortcuts.label.textContent = t("shortcuts");
+    navCapture.label.textContent = t("captureSection");
     navLibrary.label.textContent = t("librarySection");
     navTranslate.label.textContent = t("translationSection");
     navPermissions.label.textContent = t("permissionsSection");
     navUpdates.label.textContent = t("aboutUpdates");
 
     secGeneralTitle.textContent = t("general");
-    disarmReset();
+    resetLabel.textContent = t("resetAll");
     resetDesc.textContent = t("resetAllDesc");
+    disarmReset();
+    secCaptureTitle.textContent = t("captureSection");
     rememberLabel.textContent = t("rememberTools");
+    rememberDesc.textContent = t("rememberToolsDesc");
     redactLabel.textContent = t("redactStyle");
+    redactDesc.textContent = t("redactStyleDesc");
     strengthLabel.textContent = t("redactStrength");
+    strengthDesc.textContent = t("redactStrengthDesc");
     remember.setAttribute("aria-label", t("rememberTools"));
     redact.setAttribute("aria-label", t("redactStyle"));
     strength.setAttribute("aria-label", t("redactStrength"));
@@ -1204,7 +1225,7 @@ export function createSettingsDialog(
         permissionsRemoved = true;
         clearDelayedPermChecks();
         disarmReset();
-      stopSections();
+        stopSections();
         navPermissions.btn.remove();
         secPermissions.remove();
         stopSections = sections(dialog);
@@ -1225,7 +1246,7 @@ export function createSettingsDialog(
       renderTools(backend);
       const activeColor = (backend.capture_frame_color || "#C7A96B").toUpperCase();
       frameColorPicker.value = /^#[0-9A-F]{6}$/.test(activeColor) ? activeColor : "#C7A96B";
-      frameColorPickerWrap.style.backgroundColor = frameColorPicker.value;
+      frameColorChip.style.backgroundColor = frameColorPicker.value;
       if (document.activeElement !== frameColorInput) {
         frameColorInput.value = activeColor;
       }

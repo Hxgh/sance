@@ -854,13 +854,14 @@ body {
 }
 
 /* Settings Extensions */
-.kit-group .kit-row.sance-row-wide {
-  --control-width: 268px;
+.kit-group .kit-row.sance-row-stack {
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 8px;
 }
 .sance-inline-field {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   min-width: 0;
 }
@@ -869,7 +870,7 @@ body {
   min-width: 0;
   width: 100%;
   height: 32px;
-  padding: 0 9px;
+  padding: 0 10px;
   border-radius: 7px;
   border: 1px solid var(--kit-edge);
   background: var(--kit-bg);
@@ -883,8 +884,9 @@ body {
 }
 .sance-inline-field .kit-btn {
   flex: none;
+  min-width: 72px;
   height: 32px;
-  padding: 0 10px;
+  padding: 0 12px;
 }
 
 .sance-color-control {
@@ -897,36 +899,64 @@ body {
 .sance-color-swatches {
   display: flex;
   align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
+  justify-content: space-between;
+  width: 100%;
+  padding: 3px;
 }
-.sance-swatch-btn,
-.sance-color-picker-btn {
-  position: relative;
-  width: 22px;
-  height: 22px;
+.sance-swatch-btn {
+  width: 18px;
+  height: 18px;
   padding: 0;
   border-radius: 50%;
-  border: 1px solid var(--kit-edge);
+  border: 1px solid color-mix(in srgb, var(--kit-text) 18%, transparent);
   cursor: pointer;
   flex: none;
-  transition: transform 90ms var(--kit-ease), border-color var(--kit-dur) var(--kit-ease);
+  transition: border-color var(--kit-dur) var(--kit-ease), outline-color var(--kit-dur) var(--kit-ease);
 }
-.sance-swatch-btn:hover,
-.sance-color-picker-btn:hover {
-  transform: scale(1.08);
+.sance-swatch-btn:hover {
+  border-color: var(--kit-text);
 }
 .sance-swatch-btn.is-active {
+  border: 2px solid var(--kit-card);
+  outline: 1.5px solid var(--kit-text);
+  outline-offset: 0;
+}
+.sance-color-field {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  align-items: center;
+  width: 100%;
+  height: 32px;
+  border-radius: 7px;
+  border: 1px solid var(--kit-edge);
+  background: var(--kit-bg);
+  overflow: hidden;
+  transition: border-color var(--kit-dur) var(--kit-ease);
+}
+.sance-color-field:focus-within {
   border-color: var(--kit-text);
-  outline: 2px solid var(--kit-text);
-  outline-offset: 2px;
+  outline: 2px solid color-mix(in srgb, var(--kit-text) 22%, transparent);
+  outline-offset: -1px;
 }
 .sance-color-picker-btn {
-  display: inline-grid;
+  position: relative;
+  display: grid;
   place-items: center;
-  border-style: dashed;
-  border-color: var(--kit-muted);
-  overflow: hidden;
+  width: 100%;
+  height: 100%;
+  border-right: 1px solid var(--kit-border);
+  cursor: pointer;
+  transition: background var(--kit-dur) var(--kit-ease);
+}
+.sance-color-picker-btn:hover {
+  background: var(--kit-soft);
+}
+.sance-color-chip {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--kit-text) 18%, transparent);
+  pointer-events: none;
 }
 .sance-color-native {
   position: absolute;
@@ -937,7 +967,19 @@ body {
   cursor: pointer;
 }
 .sance-color-input {
-  height: 28px;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  padding: 0 9px;
+  border: 0;
+  background: transparent;
+  color: var(--kit-text);
+  font-size: 12px;
+  outline: none;
+}
+.sance-color-input:focus-visible,
+.sance-color-native:focus-visible {
+  outline: none;
 }
 
 .sance-row-status-host {
@@ -1011,9 +1053,9 @@ body {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  margin: 10px 4px 0;
-  padding: 8px 12px;
-  border-radius: 8px;
+  margin: 10px 0 0;
+  padding: 10px 14px;
+  border-radius: 9px;
   border: 1px solid var(--kit-border);
   background: var(--kit-subtle);
 }
@@ -1028,11 +1070,9 @@ body {
 #permissionHint .kit-btn {
   flex: none;
   align-self: center;
-}
-
-.kit-recorder.is-recording {
-  border-color: var(--kit-text);
-  color: var(--kit-muted);
+  height: 28px;
+  padding: 0 10px;
+  font-size: 11.5px;
 }
 
 .kit-value[data-tone="error"] {
@@ -1063,9 +1103,6 @@ body {
   .lib-quota {
     display: none;
   }
-  .kit-group .kit-row.sance-row-wide {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1076,7 +1113,10 @@ body {
   .lib-card-img,
   .sance-detail-img,
   .sance-icon-action,
-  .sance-input {
+  .sance-input,
+  .sance-color-field,
+  .sance-color-picker-btn,
+  .sance-swatch-btn {
     transition: none !important;
   }
   .sance-icon-action.is-spinning > svg {
@@ -1085,17 +1125,48 @@ body {
 }
 
 .sance-strength {
-  width: var(--kit-control-w);
+  width: 100%;
+  height: 32px;
   display: grid;
-  grid-template-columns: 1fr 4ch;
+  grid-template-columns: minmax(0, 1fr) 36px;
   align-items: center;
   gap: 8px;
   text-align: right;
+  font-size: 12px;
+  color: var(--kit-muted);
 }
 
-.sance-strength input {
+.sance-strength input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
   width: 100%;
   min-width: 0;
+  height: 4px;
   margin: 0;
-  accent-color: var(--kit-text);
+  border-radius: 999px;
+  background: var(--kit-track);
+  border: 1px solid var(--kit-border);
+  cursor: pointer;
+}
+.sance-strength input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--kit-text);
+  border: 2px solid var(--kit-card);
+  cursor: pointer;
+}
+.sance-strength input[type="range"]::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--kit-text);
+  border: 2px solid var(--kit-card);
+  cursor: pointer;
+}
+.sance-strength input[type="range"]:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
