@@ -264,6 +264,10 @@ static CGRect textBox(NSDictionary *line, CGRect r) {
                       b.size.width * r.size.width, b.size.height * r.size.height);
 }
 
+@interface SNTextSelection ()
+@property(weak) SNCaptureSession *capture;
+@end
+
 @implementation SNTextSelection
 - (instancetype)init {
     if ((self = [super init]))
@@ -312,6 +316,9 @@ static CGRect textBox(NSDictionary *line, CGRect r) {
     [pb clearContents];
     if (![pb setString:text forType:NSPasteboardTypeString]) return;
     _copied = text;
+    SNCaptureSession *capture = self.capture;
+    if (capture)
+        SNEmit(capture.ctx, @{@"kind": @"text_copied", @"text": text, @"source": capture.source ?: NSNull.null});
     view.needsDisplay = YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 650 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         self.copied = nil;
@@ -1109,6 +1116,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         if (!translate) {
             s.activeTool = SNToolNone;
             s.reader = [SNTextSelection new];
+            s.reader.capture = s;
         }
         s.translating = translate;
         s.notice = translate ? (s.english ? @"Translating…" : @"翻译中…") : (s.english ? @"Recognizing…" : @"识别中…");

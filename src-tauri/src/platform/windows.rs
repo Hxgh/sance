@@ -325,3 +325,80 @@ impl WindowsPlatform {
         drag::cleanup()
     }
 }
+
+impl super::RecordingBackend for WindowsPlatform {}
+impl WindowsPlatform {
+    pub fn copy_file_to_clipboard(&self, path: &std::path::Path) -> Result<(), String> {
+        system::copy_file(path)
+    }
+    pub fn reveal_in_file_manager(&self, path: &std::path::Path) -> Result<(), String> {
+        let mut explorer = std::process::Command::new("explorer.exe");
+        if path.is_file() {
+            explorer.arg("/select,");
+        }
+        explorer
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub fn resolve_library_root(
+    data: &std::path::Path,
+    local: &std::path::Path,
+    persisted: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    use crate::core::storage::safe_dir;
+    use std::{fs, io::Write};
+    let legacy = data.join("library");
+    let fallback = local.join("library");
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().ok_or("missing_exe_directory")?;
+    let portable = dir.join("data").join("library");
+    if let Some(path) = persisted.filter(|p| *p == legacy || *p == fallback || *p == portable)
+        && path.exists()
+        && path.ancestors().all(safe_dir)
+    {
+        return Ok(path.to_owned());
+    }
+    if legacy.try_exists().map_err(|e| e.to_string())? {
+        return Ok(legacy);
+    }
+    let prohibited = dir.ancestors().any(|a| {
+        !safe_dir(a)
+            || a.file_name().is_some_and(|n| {
+                matches!(
+                    n.to_string_lossy().to_ascii_lowercase().as_str(),
+                    "target" | "program files" | "program files (x86)"
+                )
+            })
+    });
+    if prohibited || fs::metadata(dir).map_or(true, |m| m.permissions().readonly()) {
+        return Ok(fallback);
+    }
+    for folder in [dir.join("data"), portable.clone()] {
+        if fs::create_dir_all(&folder).is_err()
+            || !safe_dir(&folder)
+            || fs::metadata(&folder).map_or(true, |m| m.permissions().readonly())
+        {
+            return Ok(fallback);
+        }
+    }
+    let probe = portable.join(crate::core::frame::new_entry_id());
+    let renamed = probe.with_extension("probe");
+    let test = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create_new(&probe)?;
+        f.write_all(b"sance")?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&probe, &renamed)?;
+        fs::remove_file(&renamed)
+    })();
+    if test.is_err() {
+        let _ = fs::remove_file(probe);
+        let _ = fs::remove_file(renamed);
+        return Ok(fallback);
+    }
+    Ok(portable)
+}

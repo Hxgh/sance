@@ -128,6 +128,18 @@ static id mainCall(NSDictionary *a, NSData *bytes) {
         return SNCapture(a);
     if ([op hasPrefix:@"pin"])
         return SNPin(a, bytes);
+    if (a[@"file"]) {
+        NSURL *url = [NSURL fileURLWithPath:a[@"file"]];
+        if ([op isEqual:@"reveal"]) {
+            if (url.hasDirectoryPath)
+                return [NSWorkspace.sharedWorkspace openURL:url] ? @YES : SNError(@"open_failed");
+            [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]];
+            return @YES;
+        }
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        [pb clearContents];
+        return [pb writeObjects:@[url]] ? @YES : SNError(@"clipboard_file");
+    }
     if ([op isEqual:@"read"] || [op isEqual:@"write"])
         return clipboard(a, bytes);
     if ([op isEqual:@"save"]) {

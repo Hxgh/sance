@@ -3,7 +3,6 @@ pub mod macos;
 #[cfg(windows)]
 pub mod windows;
 
-#[cfg(windows)]
 use crate::core::snap::LogicalRect;
 #[cfg(target_os = "macos")]
 pub use macos::MacosPlatform as NativePlatform;
@@ -24,10 +23,11 @@ pub struct InspectorPayload {
     pub language: String,
 }
 
-use crate::core::frame::{NativeEvent, PinPatch, PinSpec, Raster};
+pub use crate::core::frame::NativeEvent as CaptureEvent;
+use crate::core::frame::{PinPatch, PinSpec, Raster};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-pub type EventSink = Arc<dyn Fn(NativeEvent) + Send + Sync>;
+pub type EventSink = Arc<dyn Fn(CaptureEvent) + Send + Sync>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct OcrBlock {
@@ -112,5 +112,59 @@ pub fn platform_name() -> &'static str {
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         "linux"
+    }
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct RecordingRequest {
+    pub session: u64,
+    pub rect: LogicalRect,
+    pub display_id: Option<String>,
+    pub source_app: Option<String>,
+    pub prefs: crate::core::recording::RecordingPrefs,
+    pub staged_path: std::path::PathBuf,
+    pub id: String,
+}
+pub struct RecordingCompleted {
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+    pub has_audio: bool,
+    pub thumb_png: Vec<u8>,
+}
+#[allow(dead_code)]
+pub enum RecordingEvent {
+    Started,
+    Paused,
+    Resumed,
+    Completed(RecordingCompleted),
+    Cancelled,
+    Failed(String),
+}
+pub type RecordingEventSink = Arc<dyn Fn(RecordingEvent) + Send + Sync>;
+#[allow(dead_code)]
+pub trait RecordingBackend: Send + Sync {
+    fn start_recording(
+        &self,
+        _request: RecordingRequest,
+        _sink: RecordingEventSink,
+    ) -> Result<(), String> {
+        Err("recording_not_implemented".into())
+    }
+    fn pause_recording(&self, _session: u64) -> Result<(), String> {
+        Err("recording_not_implemented".into())
+    }
+    fn resume_recording(&self, _session: u64) -> Result<(), String> {
+        Err("recording_not_implemented".into())
+    }
+    fn stop_recording(&self, _session: u64) -> Result<(), String> {
+        Err("recording_not_implemented".into())
+    }
+    fn cancel_recording(&self, _session: u64) -> Result<(), String> {
+        Err("recording_not_implemented".into())
+    }
+    fn supports_60fps(&self) -> bool {
+        false
     }
 }

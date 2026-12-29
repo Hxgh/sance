@@ -3,6 +3,9 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppSnapshot,
+  RecordingPrefs,
+  RetentionPolicy,
+  MediaKind,
   CaptureTools,
   CustomTranslateKind,
   LibraryEntryView,
@@ -15,8 +18,9 @@ import type {
 
 export const appWindow = getCurrentWindow();
 
-export function mediaUrl(kind: "thumb" | "original", id: string): string {
-  return convertFileSrc(`${kind}-${id}.png`, "sance-media");
+export function mediaUrl(kind: "thumb" | "original", id: string, media?: MediaKind): string {
+  const ext = kind === "original" && (media === "mp4" || media === "gif") ? media : "png";
+  return convertFileSrc(`${kind}-${id}.${ext}`, "sance-media");
 }
 
 export const api = {
@@ -41,6 +45,15 @@ export const api = {
   }) => invoke<void>("sync_snap_button", { rect }),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
 
+  setRetentionPools: (policy: RetentionPolicy) => invoke<AppSnapshot>("set_retention_pools", { policy }),
+  setRecordingPrefs: (prefs: RecordingPrefs) => invoke<AppSnapshot>("set_recording_prefs", { prefs }),
+  stopRecording: () => invoke<void>("stop_recording"),
+  cancelRecording: () => invoke<void>("cancel_recording"),
+  openLibraryDir: () => invoke<void>("open_library_dir"),
+  copyEntryFile: (id: string) => invoke<void>("copy_entry_file", { id }),
+  revealEntryFile: (id: string) => invoke<void>("reveal_entry_file", { id }),
+  setProtectedEntry: (id: string, protectedEntry: boolean) =>
+    invoke<void>("set_protected_entry", { id, protected: protectedEntry }),
   triggerCapture: () => invoke<void>("trigger_capture"),
   listLibrary: (filter: LibraryFilter, search: string) =>
     invoke<LibrarySnapshot>("list_library", { filter, search }),
@@ -140,4 +153,15 @@ export function onLibraryChanged(cb: (revision: number) => void): Promise<Unlist
   return listen<number>("sance-library-changed", ({ payload }) => {
     cb(typeof payload === "number" ? payload : 0);
   });
+}
+
+export async function onOpenDetail(cb: (id: string) => void): Promise<UnlistenFn> {
+  // A cold WebView may miss the event before its listeners are installed.
+  const consume = async () => {
+    const id = await invoke<string | null>("take_pending_detail");
+    if (id) cb(id);
+  };
+  const stop = await listen("sance-open-detail", consume);
+  await consume();
+  return stop;
 }

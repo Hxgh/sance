@@ -313,6 +313,27 @@ pub(super) fn save(name: &str, bytes: &[u8]) -> Result<bool, String> {
     Ok(true)
 }
 
+pub(super) fn copy_file(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    // DROPFILES: 20-byte header, fWide=TRUE, double-NUL terminated UTF-16 list.
+    let mut data = vec![0u8; 20];
+    data[0] = 20;
+    data[16] = 1;
+    data.extend(
+        path.as_os_str()
+            .encode_wide()
+            .chain([0, 0])
+            .flat_map(u16::to_le_bytes),
+    );
+    ui(move |h| {
+        let _clip = Clipboard::open(h)?;
+        if unsafe { EmptyClipboard() } == 0 {
+            return Err(error());
+        }
+        put(15, &data)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

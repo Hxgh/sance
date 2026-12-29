@@ -1,3 +1,4 @@
+use super::CaptureEvent as NativeEvent;
 use super::*;
 use crate::core::{
     frame::{
@@ -303,7 +304,13 @@ unsafe extern "C" fn sn_event(ctx: u64, json: *const c_char) {
         let event = match &mut context.target {
             Target::Capture(d, annotated) => {
                 let session = d.session;
-                if kind == "preview" {
+                if kind == "text_copied" {
+                    NativeEvent::TextCopied {
+                        session,
+                        text: v["text"].as_str()?.into(),
+                        source_app: v["source"].as_str().map(str::to_owned),
+                    }
+                } else if kind == "preview" {
                     NativeEvent::CapturePreview {
                         desktop: d.clone(),
                         rect: serde_json::from_value(v["rect"].clone()).ok()?,
@@ -458,7 +465,14 @@ impl PinWindowBackend for MacosPlatform {
     }
 }
 
+impl super::RecordingBackend for MacosPlatform {}
 impl MacosPlatform {
+    pub fn copy_file_to_clipboard(&self, path: &std::path::Path) -> Result<(), String> {
+        call(json!({"op":"write","file":path}), &[]).map(|_| ())
+    }
+    pub fn reveal_in_file_manager(&self, path: &std::path::Path) -> Result<(), String> {
+        call(json!({"op":"reveal","file":path}), &[]).map(|_| ())
+    }
     pub fn set_pin_theme(&self, frame_color: &str) {
         let _ = call(json!({"op":"pinTheme","frame_color":frame_color}), &[]);
     }

@@ -1,11 +1,12 @@
 use crate::core::history::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, DEFAULT_RETENTION_DAYS, LibraryFilter, LibrarySnapshot,
-    RetentionPolicy,
+    MediaKind, PoolRetentionPolicy, RetentionPolicy,
 };
 use crate::core::overlay_translate::{
     OverlayBlock, merge_paragraphs, sample_block_colors, should_translate_block,
 };
 use crate::core::pin_state::PinRegistry;
+use crate::core::recording::*;
 use crate::core::translate::{CustomTranslateKind, TranslateConfig};
 use crate::core::{
     frame::*,
@@ -32,6 +33,7 @@ use crate::platform::{
     CaptureBackend, CaptureOptions, ClipboardPayload, ClipboardProvider, EventSink, NativePlatform,
     OcrProvider, PermissionService, PermissionState, PinWindowBackend, SecretStore, platform_name,
 };
+use crate::platform::{RecordingBackend, RecordingCompleted, RecordingEvent, RecordingRequest};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -74,7 +76,15 @@ pub enum ShortcutAction {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct StoredPrefs {
+    pub image_max_items: Option<usize>,
+    pub recording_retention_days: Option<u32>,
+    pub recording_max_items: Option<usize>,
+    pub recording_max_mb: u64,
+    pub recording: RecordingPrefs,
+    #[cfg(windows)]
+    pub library_dir: Option<PathBuf>,
     #[serde(default = "default_true")]
     pub tray: bool,
     #[serde(default = "default_true")]
@@ -108,6 +118,13 @@ pub struct StoredPrefs {
 impl Default for StoredPrefs {
     fn default() -> Self {
         Self {
+            image_max_items: Some(DEFAULT_MAX_ITEMS),
+            recording_retention_days: Some(3),
+            recording_max_items: Some(50),
+            recording_max_mb: 1024,
+            recording: RecordingPrefs::default(),
+            #[cfg(windows)]
+            library_dir: None,
             tray: true,
             auto: true,
             login: false,
@@ -213,6 +230,9 @@ pub struct RetentionSnapshot {
 
 #[derive(Serialize, Clone)]
 pub struct AppSnapshot {
+    pub recording: RecordingPrefs,
+    pub recording_state: RecordingState,
+    pub retention_policy: RetentionPolicy,
     pub tray: bool,
     pub auto: bool,
     pub login: bool,
@@ -250,6 +270,10 @@ pub struct DesktopCtx {
     pin_hotkey: Arc<ShortcutRuntime>,
     restore_hotkey: Arc<ShortcutRuntime>,
     history: Mutex<LibraryDb>,
+    recording: Mutex<RecordingManager>,
+    protected: Mutex<HashSet<String>>,
+    exports: Mutex<HashMap<String, usize>>,
+    pending_detail: Mutex<Option<String>>,
     pins: Mutex<PinRegistry>,
     updater: ManagerState,
     platform: Arc<NativePlatform>,
@@ -272,11 +296,29 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn normalize_storage(p: &mut StoredPrefs) {
+    p.recording.normalize(NativePlatform.supports_60fps());
+    let policy = retention_policy_from(p);
+    p.retention_days = policy.images.days;
+    p.image_max_items = policy.images.max_items;
+    p.max_mb = policy.images.max_bytes >> 20;
+    p.recording_retention_days = policy.recordings.days;
+    p.recording_max_items = policy.recordings.max_items;
+    p.recording_max_mb = policy.recordings.max_bytes >> 20;
+}
 fn retention_policy_from(prefs: &StoredPrefs) -> RetentionPolicy {
+    let pool = |days: Option<u32>, items: Option<usize>, mb: u64| PoolRetentionPolicy {
+        days: days.filter(|d| *d > 0),
+        max_items: items.filter(|n| *n > 0),
+        max_bytes: mb.clamp(50, 10240) * 1024 * 1024,
+    };
     RetentionPolicy {
-        days: prefs.retention_days.filter(|d| *d > 0),
-        max_bytes: prefs.max_mb.clamp(50, 10_240) * 1024 * 1024,
-        max_items: DEFAULT_MAX_ITEMS,
+        images: pool(prefs.retention_days, prefs.image_max_items, prefs.max_mb),
+        recordings: pool(
+            prefs.recording_retention_days,
+            prefs.recording_max_items,
+            prefs.recording_max_mb,
+        ),
     }
 }
 
@@ -417,8 +459,9 @@ pub fn media_request(
             .body(Vec::new())
             .unwrap();
     };
-    let history = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
-    media::handle(&history, &request)
+    media::handle(&request, |d, i, x| {
+        media::path(&ctx.history.lock().unwrap(), d, i, x)
+    })
 }
 
 pub fn setup(
@@ -437,6 +480,7 @@ pub fn setup(
         .unwrap_or_default();
 
     prefs.tools.normalize();
+    normalize_storage(&mut prefs);
     let current_exe = std::env::current_exe().ok();
     let autostart_allowed = current_exe
         .as_deref()
@@ -481,13 +525,39 @@ pub fn setup(
         expected_team_id: None,
         user_agent: "sance/0.1.0",
     })
+    .with_before_install(Arc::new(|app| {
+        if app
+            .state::<DesktopCtx>()
+            .recording
+            .lock()
+            .unwrap()
+            .session()
+            .is_some()
+        {
+            return Err("recording_busy".into());
+        }
+        Ok(())
+    }))
     .with_minisign_pubkey(UPDATE_PUBKEY)
     .map_err(|e| tauri::Error::Io(std::io::Error::other(e)))?;
 
     let pins = PinRegistry::default();
     let policy = retention_policy_from(&prefs);
     let now = now_epoch_secs();
-    let history = LibraryDb::open(&data_dir, now, &policy).map_err(std::io::Error::other)?;
+    #[cfg(windows)]
+    let root = crate::platform::windows::resolve_library_root(
+        &data_dir,
+        &app.path().app_local_data_dir()?,
+        prefs.library_dir.as_deref(),
+    )
+    .map_err(std::io::Error::other)?;
+    #[cfg(not(windows))]
+    let root = data_dir.join("library");
+    #[cfg(windows)]
+    {
+        prefs.library_dir = Some(root.clone());
+    }
+    let history = LibraryDb::open_root(root, now, &policy).map_err(std::io::Error::other)?;
     history
         .cleanup(now, &policy, &pins.active_ids())
         .map_err(std::io::Error::other)?;
@@ -515,6 +585,10 @@ pub fn setup(
         platform,
         translator: Arc::new(TranslateEngine::new().map_err(std::io::Error::other)?),
         active_capture_session: Mutex::default(),
+        recording: Mutex::default(),
+        protected: Mutex::default(),
+        exports: Mutex::default(),
+        pending_detail: Mutex::default(),
         next_session: AtomicU64::new(1),
         pin_generations: Mutex::default(),
         pin_overlays: Mutex::default(),
@@ -552,7 +626,13 @@ pub fn setup(
             fallbacks,
             Arc::new(move |a| {
                 enqueue(a, move |a, c| {
-                    let _ = shortcut(a, c, action);
+                    if matches!(action, ShortcutAction::Capture)
+                        && c.recording.lock().unwrap().session().is_some()
+                    {
+                        let _ = end_recording(a, c, false);
+                    } else {
+                        let _ = shortcut(a, c, action);
+                    }
                 })
             }),
         );
@@ -566,7 +646,15 @@ pub fn setup(
         if let Some(id) = menu.strip_prefix("sance:recent:") {
             let id = id.to_owned();
             enqueue(app, move |a, c| {
-                let _ = pin_existing(a, c, &id);
+                if entry(c, &id).is_ok_and(|e| e.media_kind.recording()) {
+                    open_detail(a, c, &id);
+                } else {
+                    let _ = pin_existing(a, c, &id);
+                }
+            });
+        } else if menu == "sance:stop-recording" {
+            enqueue(app, |a, c| {
+                let _ = end_recording(a, c, false);
             });
         } else if menu == "sance:restore-interactive" {
             enqueue(app, |a, c| {
@@ -610,6 +698,11 @@ pub fn setup(
 
 pub fn handle_run_event(app: &AppHandle, event: &RunEvent) {
     if let Some(ctx) = app.try_state::<DesktopCtx>() {
+        if matches!(event,RunEvent::WindowEvent{label,event:tauri::WindowEvent::Destroyed,..} if label=="main")
+        {
+            ctx.protected.lock().unwrap().clear();
+            ctx.pending_detail.lock().unwrap().take();
+        }
         ctx.shell.handle_run_event(app, event);
     }
 }
@@ -622,6 +715,9 @@ async fn make_snapshot(app: &AppHandle, ctx: &DesktopCtx) -> Result<AppSnapshot,
     let prefs = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let update = ctx.updater.snapshot().await;
     Ok(AppSnapshot {
+        recording: prefs.recording,
+        recording_state: ctx.recording.lock().unwrap().state(),
+        retention_policy: retention_policy_from(&prefs),
         tray: prefs.tray,
         auto: prefs.auto,
         login: prefs.login,
@@ -992,9 +1088,47 @@ fn refresh_tray(app: &AppHandle, c: &DesktopCtx) {
         .recent_entries(8)
         .unwrap_or_default();
     let count = c.pins.lock().unwrap().click_through_count();
-    let _ = c
-        .shell
-        .update_tray_extras(app, &tray_entries(&lang, &recent, count));
+    let extras = tray_entries(&lang, &recent, count);
+    if c.recording.lock().unwrap().session().is_some() {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let _ = recording_menu(&handle, &lang, &extras);
+        });
+    } else {
+        let _ = c.shell.update_tray_extras(app, &extras);
+    }
+}
+// The kit reserves the first row for Show. During recording Stop must precede it.
+fn recording_menu(app: &AppHandle, lang: &str, extras: &[TrayEntry]) -> tauri::Result<()> {
+    use tauri::menu::{MenuBuilder, SubmenuBuilder};
+    let Some(tray) = app.tray_by_id("main") else {
+        return Ok(());
+    };
+    let (show, quit, _) = localized_tray_labels(lang);
+    let stop = if lang.starts_with("zh") {
+        "停止录制"
+    } else {
+        "Stop recording"
+    };
+    let mut menu = MenuBuilder::new(app)
+        .text("sance:stop-recording", stop)
+        .text("show", show);
+    for extra in extras {
+        match extra {
+            TrayEntry::Item { id, label, .. } => menu = menu.text(id.as_str(), label),
+            TrayEntry::Submenu { id, label, items } => {
+                let mut sub = SubmenuBuilder::with_id(app, id.as_str(), label);
+                for item in items {
+                    if let TrayEntry::Item { id, label, .. } = item {
+                        sub = sub.text(id.as_str(), label);
+                    }
+                }
+                menu = menu.item(&sub.build()?);
+            }
+            TrayEntry::Separator => menu = menu.separator(),
+        }
+    }
+    tray.set_menu(Some(menu.separator().text("quit", quit).build()?))
 }
 fn emit_library_changed(app: &AppHandle, c: &DesktopCtx) {
     let rev = c.library_revision.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1010,7 +1144,10 @@ fn policy(c: &DesktopCtx) -> RetentionPolicy {
     retention_policy_from(&c.prefs.lock().unwrap())
 }
 fn cleanup(c: &DesktopCtx, clear: bool) -> Result<usize, String> {
-    let active = c.pins.lock().unwrap().active_ids();
+    let mut active = c.pins.lock().unwrap().active_ids();
+    active.extend(c.protected.lock().unwrap().iter().cloned());
+    active.extend(c.exports.lock().unwrap().keys().cloned());
+    active.extend(c.pending_detail.lock().unwrap().iter().cloned());
     let policy = policy(c);
     let removed = {
         let db = c.history.lock().unwrap();
@@ -1050,7 +1187,9 @@ fn original(c: &DesktopCtx, id: &str) -> Result<Raster, String> {
         .uri(format!("sance-media://localhost/original-{id}.png"))
         .body(vec![])
         .map_err(|_| "invalid_id")?;
-    let res = media::handle(&c.history.lock().unwrap(), &req);
+    let res = media::handle(&req, |d, i, x| {
+        media::path(&c.history.lock().unwrap(), d, i, x)
+    });
     if !res.status().is_success() {
         return Err("image_not_found".into());
     }
@@ -1123,6 +1262,10 @@ fn create(
         ),
     };
     let e = HistoryEntry {
+        media_kind: MediaKind::from_source(source),
+        duration_ms: None,
+        fps: None,
+        has_audio: false,
         id: new_entry_id(),
         created_at: now_epoch_secs(),
         closed_at: None,
@@ -1341,6 +1484,9 @@ fn format_overlay_shortcut(raw: &str) -> String {
 fn shortcut(app: &AppHandle, c: &DesktopCtx, action: ShortcutAction) -> Result<(), String> {
     match action {
         ShortcutAction::Capture => {
+            if c.recording.lock().unwrap().session().is_some() {
+                return Err("recording_busy".into());
+            }
             let session = c.next_session.fetch_add(1, Ordering::Relaxed);
             {
                 let mut active = c.active_capture_session.lock().unwrap();
@@ -1408,6 +1554,190 @@ fn mark_closed(c: &DesktopCtx, id: &str) -> Result<(), String> {
         .mark_closed(id, now_epoch_secs(), &policy)?;
     Ok(())
 }
+fn archive_copy(
+    app: &AppHandle,
+    c: &DesktopCtx,
+    data: ClipboardPayload,
+    source: Option<String>,
+) -> Result<(), String> {
+    let (e, _) = create(c, data, None, source)?;
+    mark_closed(c, &e.id)?;
+    cleanup(c, false)?;
+    changed(app, c);
+    Ok(())
+}
+fn open_detail(app: &AppHandle, c: &DesktopCtx, id: &str) {
+    *c.pending_detail.lock().unwrap() = Some(id.to_owned());
+    if c.shell.open_or_focus(app).is_ok() {
+        let _ = app.emit_to("main", "sance-open-detail", id);
+    }
+}
+fn begin_recording(
+    app: &AppHandle,
+    c: &DesktopCtx,
+    session: u64,
+    rect: LogicalRect,
+    display_id: Option<String>,
+    source_app: Option<String>,
+) -> Result<(), String> {
+    let prefs = c.prefs.lock().unwrap().recording;
+    let id = new_entry_id();
+    let ext = match prefs.format {
+        RecordingFormat::Mp4 => "mp4",
+        RecordingFormat::Gif => "gif",
+    };
+    let staged_path = c.history.lock().unwrap().staging_path(&id, ext)?;
+    let request = RecordingRequest {
+        session,
+        rect,
+        display_id,
+        source_app,
+        prefs,
+        staged_path,
+        id,
+    };
+    c.recording.lock().unwrap().start(session)?;
+    let handle = app.clone();
+    let callback = request.clone();
+    let result = c.platform.start_recording(
+        request.clone(),
+        Arc::new(move |event| {
+            let req = callback.clone();
+            enqueue(&handle, move |a, c| recording_event(a, c, req, event))
+        }),
+    );
+    if let Err(ref code) = result {
+        recording_event(app, c, request, RecordingEvent::Failed(code.clone()))
+    } else {
+        refresh_tray(app, c)
+    }
+    result
+}
+fn recording_event(app: &AppHandle, c: &DesktopCtx, r: RecordingRequest, event: RecordingEvent) {
+    use RecordingState::*;
+    let mut manager = c.recording.lock().unwrap();
+    if manager.session() != Some(r.session) {
+        return;
+    }
+    match event {
+        RecordingEvent::Started | RecordingEvent::Resumed => {
+            manager.transition(r.session, Recording);
+            return;
+        }
+        RecordingEvent::Paused => {
+            manager.transition(r.session, Paused);
+            return;
+        }
+        _ => {}
+    }
+    let discard = manager.state() == Discarding;
+    manager.transition(r.session, Finalizing);
+    drop(manager);
+    let result = match event {
+        RecordingEvent::Completed(done) if !discard => commit_completed(app, c, &r, done),
+        RecordingEvent::Failed(code) => Err(code),
+        _ => Ok(()),
+    };
+    if c.history
+        .lock()
+        .unwrap()
+        .staging_path(
+            &r.id,
+            r.staged_path
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or_default(),
+        )
+        .is_ok_and(|p| p == r.staged_path)
+    {
+        let _ = std::fs::remove_file(&r.staged_path);
+    }
+    c.recording.lock().unwrap().transition(r.session, Idle);
+    if let Err(code) = result {
+        let _ = app.emit_to("main", "sance-recording-error", code);
+    }
+    changed(app, c);
+}
+fn commit_completed(
+    app: &AppHandle,
+    c: &DesktopCtx,
+    r: &RecordingRequest,
+    done: RecordingCompleted,
+) -> Result<(), String> {
+    let (seconds, bytes, side) = r.prefs.format.limits();
+    if done.width.max(done.height) > side
+        || done.width.min(done.height) == 0
+        || done.duration_ms > seconds * 1000
+        || std::fs::metadata(&r.staged_path)
+            .map_err(|e| e.to_string())?
+            .len()
+            > bytes
+    {
+        return Err("recording_limit".into());
+    }
+    let now = now_epoch_secs();
+    let kind = match r.prefs.format {
+        RecordingFormat::Mp4 => MediaKind::Mp4,
+        RecordingFormat::Gif => MediaKind::Gif,
+    };
+    let e = HistoryEntry {
+        id: r.id.clone(),
+        media_kind: kind,
+        source: ItemSource::Capture,
+        source_app: r.source_app.clone(),
+        created_at: now,
+        closed_at: Some(now),
+        expires_at: policy(c).recordings.expires_at_from(now),
+        width: done.width,
+        height: done.height,
+        duration_ms: Some(done.duration_ms),
+        fps: Some(r.prefs.fps),
+        has_audio: done.has_audio,
+        opacity: 1.,
+        ..Default::default()
+    };
+    c.history
+        .lock()
+        .unwrap()
+        .commit_recording(&e, &r.staged_path, &done.thumb_png)?;
+    match r.prefs.post_action {
+        RecordingPostAction::CopyFile => {
+            c.platform.copy_file_to_clipboard(&entry_path(c, &r.id)?)?
+        }
+        RecordingPostAction::OpenLibrary => open_detail(app, c, &r.id),
+        RecordingPostAction::LibraryOnly => {}
+    }
+    cleanup(c, false)?;
+    Ok(())
+}
+fn end_recording(app: &AppHandle, c: &DesktopCtx, cancel: bool) -> Result<(), String> {
+    let mut manager = c.recording.lock().unwrap();
+    let Some(id) = manager.session() else {
+        return Ok(());
+    };
+    let previous = *manager;
+    if !manager.transition(
+        id,
+        if cancel {
+            RecordingState::Discarding
+        } else {
+            RecordingState::Finalizing
+        },
+    ) {
+        return Ok(());
+    }
+    drop(manager);
+    let result = if cancel {
+        c.platform.cancel_recording(id)
+    } else {
+        c.platform.stop_recording(id)
+    };
+    if result.is_err() {
+        *c.recording.lock().unwrap() = previous
+    }
+    refresh_tray(app, c);
+    result
+}
 fn handle_native_event(app: &AppHandle, c: &DesktopCtx, event: NativeEvent) -> Result<(), String> {
     match event {
         #[cfg(target_os = "macos")]
@@ -1472,8 +1802,36 @@ fn handle_native_event(app: &AppHandle, c: &DesktopCtx, event: NativeEvent) -> R
             cleanup(c, false)?;
             changed(app, c);
         }
-        NativeEvent::CaptureCancelled { session }
-        | NativeEvent::CaptureColorCopied { session, .. } => {
+        NativeEvent::RecordingRequested {
+            session,
+            rect,
+            display_id,
+            source_app,
+        } => {
+            if finish_capture(c, session) {
+                begin_recording(app, c, session, rect, display_id, source_app)?
+            }
+        }
+        NativeEvent::TextCopied {
+            session,
+            text,
+            source_app,
+        } => {
+            if *c.active_capture_session.lock().unwrap() == Some(session) {
+                archive_copy(app, c, ClipboardPayload::Text(text), source_app)?
+            }
+        }
+        NativeEvent::CaptureColorCopied { session, hex, .. } => {
+            if finish_capture(c, session) {
+                archive_copy(
+                    app,
+                    c,
+                    ClipboardPayload::Color(parse_clipboard_color(&hex).ok_or("invalid_color")?),
+                    None,
+                )?
+            }
+        }
+        NativeEvent::CaptureCancelled { session } => {
             finish_capture(c, session);
         }
         NativeEvent::Failed { session, code, .. } => {
@@ -1617,7 +1975,7 @@ fn pin_event(
         PinEvent::SaveAs => {
             let app = app.clone();
             let id = id.to_owned();
-            tauri::async_runtime::spawn_blocking(move || save_as(&app.state::<DesktopCtx>(), &id));
+            tauri::async_runtime::spawn(save_entry_as(app, id));
         }
         PinEvent::Transform(t) => {
             e.transform = t;
@@ -2109,6 +2467,107 @@ fn inspect(
 }
 
 #[tauri::command]
+pub async fn set_retention_pools(
+    app: AppHandle,
+    ctx: State<'_, DesktopCtx>,
+    policy: RetentionPolicy,
+) -> Result<AppSnapshot, String> {
+    {
+        let mut p = ctx.prefs.lock().unwrap();
+        p.retention_days = policy.images.days;
+        p.image_max_items = policy.images.max_items;
+        p.max_mb = policy.images.max_bytes.div_ceil(1024 * 1024);
+        p.recording_retention_days = policy.recordings.days;
+        p.recording_max_items = policy.recordings.max_items;
+        p.recording_max_mb = policy.recordings.max_bytes.div_ceil(1024 * 1024);
+        normalize_storage(&mut p);
+        save_prefs(&ctx.prefs_path, &p);
+    }
+    submit(&app, |a, c| {
+        cleanup(c, false)?;
+        changed(a, c);
+        Ok(())
+    })
+    .await?;
+    make_snapshot(&app, &ctx).await
+}
+#[tauri::command]
+pub async fn set_recording_prefs(
+    app: AppHandle,
+    ctx: State<'_, DesktopCtx>,
+    prefs: RecordingPrefs,
+) -> Result<AppSnapshot, String> {
+    {
+        let mut p = ctx.prefs.lock().unwrap();
+        p.recording = prefs;
+        normalize_storage(&mut p);
+        save_prefs(&ctx.prefs_path, &p);
+    }
+    make_snapshot(&app, &ctx).await
+}
+#[tauri::command]
+pub async fn stop_recording(app: AppHandle) -> Result<(), String> {
+    submit(&app, |a, c| end_recording(a, c, false)).await
+}
+#[tauri::command]
+pub async fn cancel_recording(app: AppHandle) -> Result<(), String> {
+    submit(&app, |a, c| end_recording(a, c, true)).await
+}
+fn entry_path(c: &DesktopCtx, id: &str) -> Result<PathBuf, String> {
+    let db = c.history.lock().unwrap();
+    let ext = db.media_extension(id)?.ok_or("entry_not_found")?;
+    media::path(&db, "originals", id, &ext).ok_or_else(|| "file_not_found".into())
+}
+#[tauri::command]
+pub async fn open_library_dir(app: AppHandle) -> Result<(), String> {
+    submit(&app, |_, c| {
+        let root = c
+            .history
+            .lock()
+            .unwrap()
+            .root()
+            .ok_or("missing_library")?
+            .to_owned();
+        c.platform.reveal_in_file_manager(&root)
+    })
+    .await
+}
+#[tauri::command]
+pub async fn copy_entry_file(app: AppHandle, id: String) -> Result<(), String> {
+    submit(&app, move |_, c| {
+        c.platform.copy_file_to_clipboard(&entry_path(c, &id)?)
+    })
+    .await
+}
+#[tauri::command]
+pub async fn reveal_entry_file(app: AppHandle, id: String) -> Result<(), String> {
+    submit(&app, move |_, c| {
+        c.platform.reveal_in_file_manager(&entry_path(c, &id)?)
+    })
+    .await
+}
+#[tauri::command]
+pub fn take_pending_detail(ctx: State<'_, DesktopCtx>) -> Option<String> {
+    ctx.pending_detail.lock().unwrap().take()
+}
+#[tauri::command]
+pub async fn set_protected_entry(
+    app: AppHandle,
+    id: String,
+    protected: bool,
+) -> Result<(), String> {
+    submit(&app, move |_, c| {
+        if protected {
+            entry(c, &id)?;
+            c.protected.lock().unwrap().insert(id);
+        } else {
+            c.protected.lock().unwrap().remove(&id);
+        }
+        Ok(())
+    })
+    .await
+}
+#[tauri::command]
 pub async fn trigger_capture(app: AppHandle) -> Result<(), String> {
     submit(&app, |a, c| shortcut(a, c, ShortcutAction::Capture)).await
 }
@@ -2163,9 +2622,26 @@ pub async fn copy_entry_image(app: AppHandle, id: String) -> Result<(), String> 
 }
 #[tauri::command]
 pub async fn save_entry_as(app: AppHandle, id: String) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || save_as(&app.state::<DesktopCtx>(), &id))
-        .await
-        .map_err(|_| "save_failed")?
+    submit(&app, move |a, c| {
+        entry(c, &id)?;
+        *c.exports.lock().unwrap().entry(id.clone()).or_default() += 1;
+        let handle = a.clone();
+        Ok(tauri::async_runtime::spawn_blocking(move || {
+            let ctx = handle.state::<DesktopCtx>();
+            let result = save_as(&ctx, &id);
+            let mut exports = ctx.exports.lock().unwrap();
+            if let Some(count) = exports.get_mut(&id) {
+                *count -= 1;
+                if *count == 0 {
+                    exports.remove(&id);
+                }
+            }
+            result
+        }))
+    })
+    .await?
+    .await
+    .map_err(|_| "save_failed")?
 }
 #[tauri::command]
 pub async fn run_entry_ocr(app: AppHandle, id: String) -> Result<LibraryEntryView, String> {
@@ -2353,6 +2829,10 @@ pub async fn reset_all_settings(
     ctx: State<'_, DesktopCtx>,
 ) -> Result<AppSnapshot, String> {
     let mut p = StoredPrefs::default();
+    #[cfg(windows)]
+    {
+        p.library_dir = ctx.prefs.lock().unwrap().library_dir.clone();
+    }
     if ctx.autostart_allowed {
         apply_login_os(false)?;
     } else {
@@ -2490,6 +2970,25 @@ mod tests {
     use super::*;
     use crate::core::history::tests::sample;
 
+    #[test]
+    fn legacy_storage_defaults_and_normalization() {
+        let mut p: StoredPrefs =
+            serde_json::from_str(r#"{"retention_days":null,"max_mb":600}"#).unwrap();
+        assert_eq!(p.image_max_items, Some(500));
+        assert_eq!(p.recording, RecordingPrefs::default());
+        assert_eq!(
+            retention_policy_from(&p).recordings,
+            RetentionPolicy::default().recordings
+        );
+        p.recording.format = RecordingFormat::Gif;
+        p.recording.fps = 60;
+        p.recording_max_items = Some(0);
+        normalize_storage(&mut p);
+        assert_eq!(p.retention_days, None);
+        assert_eq!(p.max_mb, 600);
+        assert_eq!(p.recording.fps, GIF_FPS);
+        assert_eq!(p.recording_max_items, None);
+    }
     #[test]
     fn capture_defaults_round_trip_without_changing_legacy_settings() {
         let mut prefs: StoredPrefs =

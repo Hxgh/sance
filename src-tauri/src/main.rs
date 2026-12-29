@@ -48,14 +48,19 @@ fn main() {
     let autostart_launch = std::env::args().any(|a| a == "--autostart");
 
     let app = tauri::Builder::default()
-        .register_uri_scheme_protocol("sance-media", |ctx, req| {
+        .register_asynchronous_uri_scheme_protocol("sance-media", |ctx, req, responder| {
             if ctx.webview_label() != "main" {
-                return tauri::http::Response::builder()
-                    .status(403)
-                    .body(Vec::new())
-                    .unwrap();
+                return responder.respond(
+                    tauri::http::Response::builder()
+                        .status(403)
+                        .body(Vec::new())
+                        .unwrap(),
+                );
             }
-            desktop::media_request(ctx.app_handle(), req)
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(desktop::media_request(&app, req))
+            });
         })
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(move |app| {
@@ -90,6 +95,15 @@ fn main() {
             desktop::relaunch_app,
             desktop::list_library,
             desktop::set_retention,
+            desktop::set_retention_pools,
+            desktop::set_recording_prefs,
+            desktop::stop_recording,
+            desktop::cancel_recording,
+            desktop::open_library_dir,
+            desktop::copy_entry_file,
+            desktop::reveal_entry_file,
+            desktop::set_protected_entry,
+            desktop::take_pending_detail,
             desktop::toggle_saved,
             desktop::delete_entry,
             desktop::clear_unpinned_unsaved,
@@ -137,7 +151,10 @@ fn media_rejects_symlink() {
         .uri(format!("sance-media://localhost/thumb-{id}.png"))
         .body(vec![])
         .unwrap();
-    assert_eq!(media::handle(&db, &req).status(), 404);
+    assert_eq!(
+        media::handle(&req, |d, i, x| media::path(&db, d, i, x)).status(),
+        404
+    );
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }

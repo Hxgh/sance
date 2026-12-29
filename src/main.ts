@@ -23,6 +23,7 @@ import {
   api,
   appWindow,
   onLibraryChanged,
+  onOpenDetail,
   onScreenCaptureAccess,
   onCaptureTools,
   onShortcutTrigger,
@@ -589,6 +590,12 @@ const onWindowFocus = () => {
 };
 window.addEventListener("focus", onWindowFocus);
 
+const unlistenDetail = onOpenDetail((id) => {
+  void api.listLibrary("all", "").then(({ entries }) => {
+    const entry = entries.find((item) => item.id === id);
+    if (entry) detailDialog.open(entry, entries);
+  });
+});
 const unlistenLibrary = onLibraryChanged(refreshLibrary);
 const unlistenTools = onCaptureTools((tools) => {
   if (backend) applyBackendSnapshot({ ...backend, ...tools });
@@ -643,6 +650,7 @@ window.addEventListener(
     updateDialog.dispose();
     void unlistenSize.then((fn) => fn());
     void unlistenShortcut.then((fn) => fn());
+    void unlistenDetail.then((fn) => fn());
     void unlistenLibrary.then((fn) => fn());
     void unlistenTools.then((fn) => fn());
     void unlistenCaptureAccess.then((fn) => fn());

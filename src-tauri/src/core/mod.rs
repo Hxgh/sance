@@ -3,6 +3,7 @@ pub mod history;
 pub mod media;
 pub mod overlay_translate;
 pub mod pin_state;
+pub mod recording;
 pub mod snap;
 pub mod storage;
 pub mod translate;

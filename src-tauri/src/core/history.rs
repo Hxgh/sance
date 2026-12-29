@@ -12,7 +12,9 @@ pub const SECONDS_PER_DAY: u64 = 86_400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum ItemSource {
+    #[default]
     Capture,
     ClipboardImage,
     ClipboardText,
@@ -47,22 +49,70 @@ impl TransformState {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionPolicy {
-    pub days: Option<u32>,
-    pub max_bytes: u64,
-    pub max_items: usize,
+    pub images: PoolRetentionPolicy,
+    pub recordings: PoolRetentionPolicy,
 }
-
 impl Default for RetentionPolicy {
     fn default() -> Self {
         Self {
-            days: Some(DEFAULT_RETENTION_DAYS),
-            max_bytes: DEFAULT_MAX_BYTES,
-            max_items: DEFAULT_MAX_ITEMS,
+            images: PoolRetentionPolicy {
+                days: Some(DEFAULT_RETENTION_DAYS),
+                max_bytes: DEFAULT_MAX_BYTES,
+                max_items: Some(DEFAULT_MAX_ITEMS),
+            },
+            recordings: PoolRetentionPolicy {
+                days: Some(3),
+                max_bytes: 1024 * 1024 * 1024,
+                max_items: Some(50),
+            },
         }
     }
 }
-
 impl RetentionPolicy {
+    pub fn pool(&self, kind: MediaKind) -> &PoolRetentionPolicy {
+        if kind.recording() {
+            &self.recordings
+        } else {
+            &self.images
+        }
+    }
+}
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    #[default]
+    Image,
+    Text,
+    Color,
+    Mp4,
+    Gif,
+}
+impl MediaKind {
+    pub fn recording(self) -> bool {
+        matches!(self, Self::Mp4 | Self::Gif)
+    }
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Gif => "gif",
+            _ => "png",
+        }
+    }
+    pub fn from_source(source: ItemSource) -> Self {
+        match source {
+            ItemSource::ClipboardText => Self::Text,
+            ItemSource::ClipboardColor => Self::Color,
+            _ => Self::Image,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolRetentionPolicy {
+    pub days: Option<u32>,
+    pub max_bytes: u64,
+    pub max_items: Option<usize>,
+}
+impl PoolRetentionPolicy {
     pub fn expires_at_from(&self, closed_at: u64) -> Option<u64> {
         self.days
             .filter(|d| *d > 0)
@@ -70,8 +120,16 @@ impl RetentionPolicy {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct HistoryEntry {
+    #[serde(default)]
+    pub media_kind: MediaKind,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub fps: Option<u16>,
+    #[serde(default)]
+    pub has_audio: bool,
     #[serde(default)]
     pub payload: Option<String>,
     #[serde(default)]
@@ -127,7 +185,19 @@ pub struct LibraryEntryView {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct StorageStats {
+    pub image_bytes: u64,
+    pub image_count: usize,
+    pub recording_bytes: u64,
+    pub recording_count: usize,
+    pub saved_bytes: u64,
+}
+#[derive(Clone, Debug, Serialize)]
 pub struct LibrarySnapshot {
+    #[serde(flatten)]
+    pub stats: StorageStats,
+    pub library_dir: PathBuf,
+    pub retention_policy: RetentionPolicy,
     pub entries: Vec<LibraryEntryView>,
     pub total_bytes: u64,
     pub total_count: usize,
@@ -187,7 +257,7 @@ impl HistoryStore {
         };
         entry.closed_at = Some(now);
         if !entry.is_saved {
-            entry.expires_at = policy.expires_at_from(now);
+            entry.expires_at = policy.pool(entry.media_kind).expires_at_from(now);
         }
         true
     }
@@ -198,7 +268,7 @@ impl HistoryStore {
         if entry.is_saved {
             entry.expires_at = None;
         } else if entry.closed_at.is_some() {
-            entry.expires_at = policy.expires_at_from(now);
+            entry.expires_at = policy.pool(entry.media_kind).expires_at_from(now);
         }
         Some(entry.is_saved)
     }
@@ -233,32 +303,31 @@ impl HistoryStore {
             }
         });
 
-        let mut total_bytes: u64 = self.entries.iter().map(|e| e.file_size).sum();
-        if self.entries.len() > policy.max_items || total_bytes > policy.max_bytes {
+        let mut evict = HashSet::new();
+        for (recording, pool) in [(false, &policy.images), (true, &policy.recordings)] {
             let mut order: Vec<_> = self
                 .entries
                 .iter()
-                .filter(|e| !e.is_saved && !active_ids.contains(&e.id))
+                .filter(|e| {
+                    e.media_kind.recording() == recording
+                        && !e.is_saved
+                        && !active_ids.contains(&e.id)
+                })
                 .collect();
-            order.sort_by_key(|e| {
-                (
-                    e.closed_at.or(e.expires_at).unwrap_or(e.created_at),
-                    e.created_at,
-                )
-            });
-            let mut evict = HashSet::new();
+            order.sort_by_key(|e| (e.closed_at.unwrap_or(e.created_at), e.created_at, &e.id));
+            let mut bytes: u128 = order.iter().map(|e| u128::from(e.file_size)).sum();
+            let mut count = order.len();
             for e in order {
-                if self.entries.len() - evict.len() <= policy.max_items
-                    && total_bytes <= policy.max_bytes
+                if pool.max_items.is_none_or(|n| count <= n) && bytes <= u128::from(pool.max_bytes)
                 {
                     break;
                 }
-                total_bytes = total_bytes.saturating_sub(e.file_size);
+                bytes -= u128::from(e.file_size);
+                count -= 1;
                 evict.insert(e.id.clone());
             }
-            self.entries.retain(|e| !evict.contains(&e.id));
         }
-
+        self.entries.retain(|e| !evict.contains(&e.id));
         before - self.entries.len()
     }
 
@@ -275,6 +344,13 @@ impl HistoryStore {
         let mut pinned_count = 0usize;
         let mut saved_count = 0usize;
         let mut total_bytes = 0u64;
+        let mut stats = StorageStats {
+            image_bytes: 0,
+            image_count: 0,
+            recording_bytes: 0,
+            recording_count: 0,
+            saved_bytes: 0,
+        };
 
         for e in &self.entries {
             let is_pinned = active_ids.contains(&e.id);
@@ -283,6 +359,13 @@ impl HistoryStore {
             }
             if e.is_saved {
                 saved_count += 1;
+                stats.saved_bytes = stats.saved_bytes.saturating_add(e.file_size);
+            } else if e.media_kind.recording() {
+                stats.recording_count += 1;
+                stats.recording_bytes = stats.recording_bytes.saturating_add(e.file_size);
+            } else {
+                stats.image_count += 1;
+                stats.image_bytes = stats.image_bytes.saturating_add(e.file_size);
             }
             total_bytes = total_bytes.saturating_add(e.file_size);
 
@@ -327,8 +410,11 @@ impl HistoryStore {
             click_through_count: click_through_ids.intersection(active_ids).count(),
             pinned_count,
             saved_count,
-            retention_days: policy.days,
-            max_bytes: policy.max_bytes,
+            stats,
+            library_dir: PathBuf::new(),
+            retention_policy: policy.clone(),
+            retention_days: policy.images.days,
+            max_bytes: policy.images.max_bytes,
         }
     }
 }
@@ -349,6 +435,10 @@ pub(crate) mod tests {
 
     pub(crate) fn sample(id: &str, created_at: u64, size: u64) -> HistoryEntry {
         HistoryEntry {
+            media_kind: MediaKind::Image,
+            duration_ms: None,
+            fps: None,
+            has_audio: false,
             id: id.to_owned(),
             created_at,
             closed_at: None,
@@ -380,12 +470,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pools_evict_independently_and_exclude_saved_and_active() {
+        let mut store = HistoryStore::in_memory();
+        let mut policy = RetentionPolicy::default();
+        policy.images.max_items = Some(1);
+        policy.recordings.max_bytes = 10;
+        policy.recordings.max_items = None;
+        for (id, size, kind) in [
+            ("a", 1, MediaKind::Image),
+            ("b", 1, MediaKind::Text),
+            ("c", 10, MediaKind::Mp4),
+            ("d", 10, MediaKind::Gif),
+            ("saved", 999, MediaKind::Gif),
+            ("active", 999, MediaKind::Mp4),
+            ("expired", 1, MediaKind::Color),
+        ] {
+            let mut e = sample(id, 1, size);
+            e.media_kind = kind;
+            e.is_saved = id == "saved";
+            e.expires_at = matches!(id, "expired" | "active").then_some(2);
+            store.insert(e);
+        }
+        let active = HashSet::from(["active".to_string()]);
+        assert_eq!(store.cleanup(2, &policy, &active), 3);
+        let snap = store.query(LibraryFilter::All, "", &active, &HashSet::new(), &policy);
+        assert_eq!(snap.total_count, 4);
+        assert_eq!(snap.stats.saved_bytes, 999);
+        assert_eq!(snap.stats.image_count, 1);
+        assert_eq!(snap.stats.recording_count, 2);
+        for id in ["b", "d", "active", "saved"] {
+            assert!(snap.entries.iter().any(|v| v.entry.id == id))
+        }
+    }
+    #[test]
     fn cleanup_protects_active_and_saved_entries() {
         let mut store = HistoryStore::in_memory();
         let policy = RetentionPolicy {
-            days: Some(1),
-            max_bytes: 1_000,
-            max_items: 10,
+            images: PoolRetentionPolicy {
+                days: Some(1),
+                max_bytes: 1_000,
+                max_items: Some(10),
+            },
+            ..Default::default()
         };
         store.insert(sample("old-expired", 10, 100));
         store.insert(sample("old-saved", 20, 100));
@@ -411,9 +537,12 @@ pub(crate) mod tests {
     fn cleanup_evicts_oldest_over_byte_budget() {
         let mut store = HistoryStore::in_memory();
         let policy = RetentionPolicy {
-            days: None,
-            max_bytes: 250,
-            max_items: 10,
+            images: PoolRetentionPolicy {
+                days: None,
+                max_bytes: 250,
+                max_items: Some(10),
+            },
+            ..Default::default()
         };
         store.insert(sample("a", 1, 100));
         store.insert(sample("b", 2, 100));

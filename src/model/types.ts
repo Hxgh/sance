@@ -112,7 +112,26 @@ export interface CaptureTools {
   default_annotation_color: number;
 }
 
+export type MediaKind = "image" | "text" | "color" | "mp4" | "gif";
+export interface PoolRetentionPolicy {
+  days: number | null;
+  max_items: number | null;
+  max_bytes: number;
+}
+export interface RetentionPolicy {
+  images: PoolRetentionPolicy;
+  recordings: PoolRetentionPolicy;
+}
+export interface RecordingPrefs {
+  format: "mp4" | "gif";
+  fps: number;
+  show_cursor: boolean;
+  post_action: "library_only" | "copy_file" | "open_library";
+}
 export interface AppSnapshot extends CaptureTools {
+  recording: RecordingPrefs;
+  recording_state: "idle" | "starting" | "recording" | "paused" | "finalizing" | "discarding";
+  retention_policy: RetentionPolicy;
   tray: boolean;
   auto: boolean;
   login: boolean;
@@ -137,6 +156,10 @@ export interface TransformState {
 }
 
 export interface LibraryEntryView {
+  media_kind: MediaKind;
+  duration_ms: number | null;
+  fps: number | null;
+  has_audio: boolean;
   id: string;
   created_at: number;
   closed_at: number | null;
@@ -163,7 +186,16 @@ export interface LibraryEntryView {
   click_through: boolean;
 }
 
-export interface LibrarySnapshot {
+export interface StorageStats {
+  image_bytes: number;
+  image_count: number;
+  recording_bytes: number;
+  recording_count: number;
+  saved_bytes: number;
+}
+export interface LibrarySnapshot extends StorageStats {
+  library_dir: string;
+  retention_policy: RetentionPolicy;
   entries: LibraryEntryView[];
   total_bytes: number;
   total_count: number;

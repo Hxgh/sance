@@ -1,6 +1,6 @@
 import { bindDialogBackdropClose, formatBytes } from "../kit/panel";
 import type { Translator } from "../app/i18n";
-import { mediaUrl } from "../app/transport";
+import { api, mediaUrl } from "../app/transport";
 import type { LibraryEntryView } from "../model/types";
 import {
   buildTransformCss,
@@ -116,7 +116,20 @@ export function createDetailDialog(
     }
   };
 
+  const isRecording = (entry: LibraryEntryView) =>
+    entry.media_kind === "mp4" || entry.media_kind === "gif";
+  let protectedId: string | null = null;
+  const protect = (id: string | null) => {
+    if (protectedId === id) return;
+    if (protectedId) void api.setProtectedEntry(protectedId, false).catch(() => {});
+    protectedId = id;
+    if (id) void api.setProtectedEntry(id, true).catch(() => {});
+  };
+
   dialog.addEventListener("close", () => {
+    protect(null);
+    delete bodyEl.dataset.recording;
+    bodyEl.replaceChildren();
     resetPerItemState();
     current = null;
   });
@@ -147,7 +160,13 @@ export function createDetailDialog(
 
   const copyCurrentPrimary = (btn?: HTMLButtonElement) => {
     if (!current) return;
-    if (isImageSource(current.source)) {
+    if (isRecording(current)) {
+      void api.copyEntryFile(current.id).then(
+        () => showToast(t("detailCopied")),
+        (err) => showToast(t("actionFailed", { msg: String(err) })),
+      );
+      return;
+    } else if (isImageSource(current.source)) {
       void handlers.onCopyImage(current.id).then(
         () => {
           if (btn) flashIconBtn(btn, ICONS.copy);
@@ -188,7 +207,7 @@ export function createDetailDialog(
       }
       return;
     }
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s" && isImageSource(current.source)) {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s" && !isRecording(current) && isImageSource(current.source)) {
       e.preventDefault();
       void handlers.onSaveAs(current.id).then(
         (saved) => {
@@ -221,9 +240,14 @@ export function createDetailDialog(
     const col = el("div", "sance-detail-col-left");
     const stage = el("div", "sance-detail-stage");
 
-    if (isImageSource(entry.source)) {
+    if (entry.media_kind === "mp4") {
+      const video = el("video", "sance-detail-img is-loaded");
+      video.controls = true;
+      video.src = mediaUrl("original", entry.id, entry.media_kind);
+      stage.append(video);
+    } else if (isImageSource(entry.source)) {
       const img = el("img", "sance-detail-img");
-      img.src = mediaUrl("original", entry.id);
+      img.src = mediaUrl("original", entry.id, entry.media_kind);
       img.alt = entry.source_app || sourceLabel(t, entry.source);
       img.style.transform = buildTransformCss(entry.transform);
       if (Math.abs(entry.transform.rotation) % 180 === 90) {
@@ -471,6 +495,8 @@ export function createDetailDialog(
     const entry = current;
     const isImg = isImageSource(entry.source);
 
+    const recording = isRecording(entry);
+    protect(recording ? entry.id : null);
     const idx = currentIndex();
     pager.hidden = entries.length < 2 || idx < 0;
     if (!pager.hidden) {
@@ -487,12 +513,22 @@ export function createDetailDialog(
     if (isExpiringSoon(entry)) expiryBadge.dataset.tone = "warn";
     badgesEl.append(expiryBadge);
 
-    const rightCol = el("div", "sance-detail-col-right");
-    const qrPanel = renderQrPanel(entry);
-    if (qrPanel) rightCol.append(qrPanel);
-    rightCol.append(renderOcrPanel(entry), renderTranslatePanel(entry));
+    if (recording) {
+      if (bodyEl.dataset.recording !== entry.id) {
+        const preview = renderPreviewCol(entry);
+        preview.style.gridColumn = "1 / -1";
+        bodyEl.replaceChildren(preview);
+        bodyEl.dataset.recording = entry.id;
+      }
+    } else {
+      delete bodyEl.dataset.recording;
+      const rightCol = el("div", "sance-detail-col-right");
+      const qrPanel = renderQrPanel(entry);
+      if (qrPanel) rightCol.append(qrPanel);
+      rightCol.append(renderOcrPanel(entry), renderTranslatePanel(entry));
 
-    bodyEl.replaceChildren(renderPreviewCol(entry), rightCol);
+      bodyEl.replaceChildren(renderPreviewCol(entry), rightCol);
+    }
 
     leftActions.replaceChildren();
     const primaryLabel =
@@ -525,14 +561,15 @@ export function createDetailDialog(
 
     const copyBtn = makePanelIconBtn(
       ICONS.copy,
-      isImg ? t("detailCopyImage") : t("detailCopyText"),
+      recording ? t("detailCopyFile") : isImg ? t("detailCopyImage") : t("detailCopyText"),
       "sance-foot-icon",
     );
     copyBtn.onclick = () => copyCurrentPrimary(copyBtn);
 
-    leftActions.append(primaryBtn, saveBtn, copyBtn);
+    if (!recording) leftActions.append(primaryBtn);
+    leftActions.append(saveBtn, copyBtn);
 
-    if (isImg) {
+    if (isImg && !recording) {
       const savePngBtn = makePanelIconBtn(ICONS.download, t("detailSavePng"), "sance-foot-icon");
       savePngBtn.onclick = () => {
         void handlers.onSaveAs(entry.id).then(

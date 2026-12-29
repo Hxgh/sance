@@ -265,6 +265,19 @@ pub enum CaptureAction {
 }
 #[derive(Clone, Debug)]
 pub enum NativeEvent {
+    #[allow(dead_code)]
+    RecordingRequested {
+        session: u64,
+        rect: LogicalRect,
+        display_id: Option<String>,
+        source_app: Option<String>,
+    },
+    #[allow(dead_code)]
+    TextCopied {
+        session: u64,
+        text: String,
+        source_app: Option<String>,
+    },
     #[cfg(target_os = "macos")]
     CapturePreview {
         desktop: Arc<FrozenDesktop>,

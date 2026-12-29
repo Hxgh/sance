@@ -34,7 +34,10 @@ display_key TEXT,
 base_width REAL,
 base_height REAL,
 opacity REAL NOT NULL DEFAULT 1,
-click_through INTEGER NOT NULL DEFAULT 0
+click_through INTEGER NOT NULL DEFAULT 0,
+media_kind TEXT NOT NULL DEFAULT 'image' CHECK(media_kind IN ('image','text','color','mp4','gif')),
+duration_ms INTEGER CHECK(duration_ms IS NULL OR duration_ms >= 0),fps INTEGER,
+has_audio INTEGER NOT NULL DEFAULT 0 CHECK(has_audio IN (0,1))
 ) STRICT;
 CREATE INDEX newest ON entries(created_at DESC);
 CREATE TABLE translations(
@@ -44,7 +47,9 @@ provider TEXT NOT NULL, translated_text TEXT NOT NULL, created_at INTEGER NOT NU
 PRIMARY KEY(entry_id,input_hash,target_lang,profile,provider)
 ) STRICT;
 CREATE INDEX latest ON translations(entry_id,created_at DESC);
-PRAGMA user_version=1;";
+";
+const V2:&str="CREATE INDEX IF NOT EXISTS entries_retention ON entries(media_kind,is_saved,closed_at,created_at);
+PRAGMA user_version=2;";
 const SELECT: &str = "SELECT e.*,t.translated_text,t.provider AS translate_provider,t.target_lang AS translate_target_lang
 FROM entries e LEFT JOIN translations t ON t.rowid=(
     SELECT rowid FROM translations WHERE entry_id=e.id ORDER BY created_at DESC,rowid DESC LIMIT 1)";
@@ -75,7 +80,7 @@ fn insert(conn: &Connection, e: &HistoryEntry) -> Result<()> {
         "INSERT INTO entries(id,created_at,closed_at,expires_at,is_saved,source,source_app,
              file_size,width,height,ocr_text,transform,last_x,last_y,last_scale,thumb_path,
              payload,qr_payloads,ocr_transform_key,display_key,base_width,base_height,opacity,
-             click_through) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             click_through,media_kind,duration_ms,fps,has_audio) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             e.id,
             e.created_at,
@@ -100,7 +105,11 @@ fn insert(conn: &Connection, e: &HistoryEntry) -> Result<()> {
             e.base_width,
             e.base_height,
             e.opacity,
-            e.click_through
+            e.click_through,
+            serde_json::to_value(e.media_kind).map_err(err)?.as_str(),
+            e.duration_ms,
+            e.fps,
+            e.has_audio,
         ],
     )
     .map_err(err)?;
@@ -154,6 +163,11 @@ fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         })
     }
     Ok(HistoryEntry {
+        media_kind: serde_json::from_value(serde_json::Value::String(row.get("media_kind")?))
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        duration_ms: row.get("duration_ms")?,
+        fps: row.get("fps")?,
+        has_audio: row.get("has_audio")?,
         id: row.get("id")?,
         created_at: row.get("created_at")?,
         closed_at: row.get("closed_at")?,
@@ -183,6 +197,20 @@ fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         translate_target_lang: row.get("translate_target_lang")?,
     })
 }
+pub fn safe_metadata(path: &Path) -> Option<fs::Metadata> {
+    let m = fs::symlink_metadata(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    (!m.is_symlink()).then_some(m)
+}
+pub fn safe_dir(path: &Path) -> bool {
+    safe_metadata(path).is_some_and(|m| m.is_dir())
+}
 fn write_media(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", new_entry_id()));
     let result = (|| {
@@ -201,11 +229,13 @@ fn write_media(path: &Path, bytes: &[u8]) -> Result<()> {
 #[allow(dead_code)]
 impl LibraryDb {
     pub fn open(data_dir: &Path, now: u64, policy: &RetentionPolicy) -> Result<Self> {
-        let root = data_dir.join("library");
-        for name in ["", "originals", "thumbs"] {
+        Self::open_root(data_dir.join("library"), now, policy)
+    }
+    pub fn open_root(root: PathBuf, now: u64, policy: &RetentionPolicy) -> Result<Self> {
+        for name in ["", "originals", "thumbs", "staging"] {
             let dir = root.join(name);
             fs::create_dir_all(&dir).map_err(err)?;
-            if !fs::symlink_metadata(dir).map_err(err)?.is_dir() {
+            if !safe_dir(&dir) {
                 return Err("invalid_media_root".into());
             }
         }
@@ -243,12 +273,23 @@ impl LibraryDb {
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .map_err(err)?
         {
-            1 => return Ok(()),
+            2 => return Ok(()),
+            1 => {
+                let tx = self.conn.unchecked_transaction().map_err(err)?;
+                tx.execute_batch(r#"ALTER TABLE entries ADD COLUMN media_kind TEXT NOT NULL DEFAULT 'image' CHECK(media_kind IN ('image','text','color','mp4','gif'));
+ALTER TABLE entries ADD COLUMN duration_ms INTEGER CHECK(duration_ms IS NULL OR duration_ms >= 0);
+ALTER TABLE entries ADD COLUMN fps INTEGER;
+ALTER TABLE entries ADD COLUMN has_audio INTEGER NOT NULL DEFAULT 0 CHECK(has_audio IN (0,1));
+UPDATE entries SET media_kind=CASE source WHEN '"clipboard_text"' THEN 'text' WHEN '"clipboard_color"' THEN 'color' ELSE 'image' END;"#).map_err(err)?;
+                tx.execute_batch(V2).map_err(err)?;
+                return tx.commit().map_err(err);
+            }
             0 => {}
             _ => return Err("unsupported_library_version".into()),
         }
         let tx = self.conn.unchecked_transaction().map_err(err)?;
         tx.execute_batch(SCHEMA).map_err(err)?;
+        tx.execute_batch(V2).map_err(err)?;
         let mut migrated = None;
         if let Some(root) = self.root() {
             let path = root.join("index.json");
@@ -256,6 +297,7 @@ impl LibraryDb {
                 let entries: Vec<HistoryEntry> =
                     serde_json::from_slice(&fs::read(&path).map_err(err)?).map_err(err)?;
                 for mut e in entries {
+                    e.media_kind = MediaKind::from_source(e.source);
                     if !valid_id(&e.id) {
                         let old = std::mem::replace(&mut e.id, new_entry_id());
                         if !old.is_empty()
@@ -295,15 +337,15 @@ impl LibraryDb {
     fn reconcile(&self, now: u64, policy: &RetentionPolicy) -> Result<()> {
         self.conn
             .execute(
-                "UPDATE entries SET closed_at=?1,expires_at=CASE WHEN is_saved=0 THEN ?2 END WHERE
+                "UPDATE entries SET closed_at=?1,expires_at=CASE WHEN is_saved=0 THEN CASE WHEN media_kind IN ('mp4','gif') THEN ?3 ELSE ?2 END END WHERE
              closed_at IS NULL",
-                params![now, policy.expires_at_from(now)],
+                params![now, policy.images.expires_at_from(now),policy.recordings.expires_at_from(now)],
             )
             .map_err(err)?;
         let Some(root) = self.root() else {
             return Ok(());
         };
-        for name in ["", "originals", "thumbs"] {
+        for name in ["", "originals", "thumbs", "staging"] {
             for file in fs::read_dir(root.join(name)).map_err(err)? {
                 let file = file.map_err(err)?;
                 let path = file.path();
@@ -312,16 +354,92 @@ impl LibraryDb {
                 }
                 let filename = file.file_name();
                 let filename = filename.to_string_lossy();
-                if (filename.ends_with(".tmp")
-                    && (!name.is_empty() || filename == "index.json.tmp"))
-                    || !name.is_empty()
-                        && matches!(filename.strip_suffix(".png"),Some(id) if !self.entry_exists(id)?)
-                {
+                let stale = match name {
+                    "staging" => filename
+                        .split_once(".part.")
+                        .is_some_and(|(id, ext)| valid_id(id) && matches!(ext, "mp4" | "gif")),
+                    "" => filename == "index.json.tmp",
+                    _ if filename.ends_with(".tmp") => true,
+                    _ => match filename.rsplit_once('.') {
+                        Some((id, ext))
+                            if ext == "png"
+                                || name == "originals" && matches!(ext, "mp4" | "gif") =>
+                        {
+                            self.media_extension(id)?
+                                .is_none_or(|expected| name == "originals" && expected != ext)
+                        }
+                        _ => false,
+                    },
+                };
+                if stale {
                     fs::remove_file(path).map_err(err)?
                 }
             }
         }
         Ok(())
+    }
+    pub fn media_extension(&self, id: &str) -> Result<Option<String>> {
+        self.conn.query_row(
+"SELECT CASE media_kind WHEN 'image' THEN 'png' ELSE media_kind END FROM entries WHERE id=?",
+[id],|r|r.get(0)).optional().map_err(err)
+    }
+    pub fn staging_path(&self, id: &str, ext: &str) -> Result<PathBuf> {
+        let root = self.root().ok_or("missing_library")?;
+        let dir = root.join("staging");
+        if !valid_id(id) || !matches!(ext, "mp4" | "gif") || !safe_dir(root) || !safe_dir(&dir) {
+            return Err("invalid_staging".into());
+        }
+        Ok(dir.join(format!("{id}.part.{ext}")))
+    }
+    pub fn commit_recording(
+        &self,
+        entry: &HistoryEntry,
+        staged: &Path,
+        thumb_png: &[u8],
+    ) -> Result<()> {
+        let id = &entry.id;
+        let ext = staged
+            .extension()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid_staging")?;
+        if staged != self.staging_path(id, ext)? {
+            return Err("invalid_staging".into());
+        }
+        let root = self.root().ok_or("missing_library")?;
+        let dest = root.join(format!("originals/{id}.{ext}"));
+        let thumb = root.join(format!("thumbs/{id}.png"));
+        let mut moved = false;
+        let mut wrote = false;
+        let result = (|| {
+            if entry.media_kind.extension() != ext
+                || !DIRS.iter().all(|d| safe_dir(&root.join(d)))
+                || self.entry_exists(id)?
+                || dest.try_exists().map_err(err)?
+                || thumb.try_exists().map_err(err)?
+            {
+                return Err("invalid_recording".into());
+            }
+            let mut e = entry.clone();
+            e.file_size = safe_metadata(staged)
+                .filter(|m| m.is_file() && m.len() > 0)
+                .ok_or("invalid_recording")?
+                .len();
+            e.thumb_path = Some(format!("thumb-{id}.png"));
+            fs::rename(staged, &dest).map_err(err)?;
+            moved = true;
+            write_media(&thumb, thumb_png)?;
+            wrote = true;
+            let tx = self.conn.unchecked_transaction().map_err(err)?;
+            insert(&tx, &e)?;
+            tx.commit().map_err(err)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(if moved { &dest } else { staged });
+            if wrote {
+                let _ = fs::remove_file(thumb);
+            }
+        }
+        result
     }
     pub fn insert_entry(
         &self,
@@ -329,6 +447,9 @@ impl LibraryDb {
         original_png: Option<&[u8]>,
         thumb_png: Option<&[u8]>,
     ) -> Result<()> {
+        if entry.media_kind.recording() {
+            return Err("use_recording_staging".into());
+        }
         if !valid_id(&entry.id) {
             return Err("invalid_id".into());
         }
@@ -341,6 +462,9 @@ impl LibraryDb {
         if let Some(root) = self.root() {
             for (dir, bytes) in DIRS.into_iter().zip([original_png, thumb_png]) {
                 if let Some(data) = bytes {
+                    if !safe_dir(root) || !safe_dir(&root.join(dir)) {
+                        return Err("invalid_media_root".into());
+                    }
                     write_media(&root.join(dir).join(format!("{}.png", e.id)), data)?;
                 }
             }
@@ -391,7 +515,9 @@ impl LibraryDb {
         through: &HashSet<String>,
         policy: &RetentionPolicy,
     ) -> Result<LibrarySnapshot> {
-        Ok(self.store()?.query(filter, search, active, through, policy))
+        let mut snapshot = self.store()?.query(filter, search, active, through, policy);
+        snapshot.library_dir = self.root.clone().unwrap_or_default();
+        Ok(snapshot)
     }
     pub fn mark_open(&self, id: &str) -> Result<bool> {
         self.change(
@@ -401,8 +527,8 @@ impl LibraryDb {
     }
     pub fn mark_closed(&self, id: &str, now: u64, policy: &RetentionPolicy) -> Result<bool> {
         self.change(
-            "UPDATE entries SET closed_at=?,expires_at=CASE WHEN is_saved=0 THEN ? END WHERE id=?",
-            params![now, policy.expires_at_from(now), id],
+            "UPDATE entries SET closed_at=?,expires_at=CASE WHEN is_saved=0 THEN CASE WHEN media_kind IN ('mp4','gif') THEN ? ELSE ? END END WHERE id=?",
+            params![now,policy.recordings.expires_at_from(now),policy.images.expires_at_from(now),id],
         )
     }
     pub fn toggle_saved(
@@ -414,8 +540,8 @@ impl LibraryDb {
         self.conn
             .query_row(
                 "UPDATE entries SET is_saved=NOT is_saved,expires_at=CASE WHEN is_saved=1 AND
-             closed_at IS NOT NULL THEN ? END WHERE id=? RETURNING is_saved",
-                params![policy.expires_at_from(now), id],
+             closed_at IS NOT NULL THEN CASE WHEN media_kind IN ('mp4','gif') THEN ? ELSE ? END END WHERE id=? RETURNING is_saved",
+                params![policy.recordings.expires_at_from(now),policy.images.expires_at_from(now), id],
                 |r| r.get(0),
             )
             .optional()
@@ -476,9 +602,13 @@ impl LibraryDb {
         if let Some(root) = self.root() {
             for dir in DIRS {
                 let folder = root.join(dir);
-                if fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+                if safe_dir(root) && safe_dir(&folder) {
                     for id in &removed {
-                        let _ = fs::remove_file(folder.join(format!("{id}.png")));
+                        for ext in ["png", "mp4", "gif"] {
+                            if dir == "originals" || ext == "png" {
+                                let _ = fs::remove_file(folder.join(format!("{id}.{ext}")));
+                            }
+                        }
                     }
                 }
             }
@@ -560,6 +690,97 @@ mod tests {
     use super::super::history::tests::sample;
     use super::*;
     #[test]
+    fn migrate_v1_preserves_json_sources_and_translations() {
+        let db = LibraryDb::in_memory().unwrap();
+        let mut ids = Vec::new();
+        for (source, kind) in [
+            (ItemSource::Capture, MediaKind::Image),
+            (ItemSource::ClipboardText, MediaKind::Text),
+            (ItemSource::ClipboardColor, MediaKind::Color),
+        ] {
+            let id = new_entry_id();
+            let mut e = sample(&id, 1, 10);
+            e.source = source;
+            e.translated_text = Some("legacy".into());
+            db.insert_entry(&e, None, None).unwrap();
+            ids.push((id, source, kind));
+        }
+        db.conn
+            .execute_batch(
+                "DROP INDEX entries_retention;
+ALTER TABLE entries DROP COLUMN media_kind;
+ALTER TABLE entries DROP COLUMN duration_ms;
+ALTER TABLE entries DROP COLUMN fps;
+ALTER TABLE entries DROP COLUMN has_audio;
+PRAGMA user_version=1;",
+            )
+            .unwrap();
+        db.initialize().unwrap();
+        db.initialize().unwrap();
+        assert_eq!(
+            db.conn
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        for (id, source, kind) in ids {
+            let e = db.get_entry(&id).unwrap().unwrap();
+            assert_eq!(e.source, source);
+            assert_eq!(e.media_kind, kind);
+            assert_eq!(e.translated_text.as_deref(), Some("legacy"));
+            assert!(!e.has_audio);
+        }
+    }
+
+    #[test]
+    fn recording_commit_recovery_and_unsave() {
+        let dir = std::env::temp_dir().join(new_entry_id());
+        let p = RetentionPolicy::default();
+        let db = LibraryDb::open(&dir, 1, &p).unwrap();
+        let root = dir.join("library");
+        let foreign = root.join("staging/foreign.part.mp4");
+        fs::write(&foreign, []).unwrap();
+        let stale = db.staging_path(&new_entry_id(), "gif").unwrap();
+        fs::write(&stale, []).unwrap();
+        assert!(db.staging_path("../bad", "gif").is_err());
+        for kind in [MediaKind::Mp4, MediaKind::Gif] {
+            let id = new_entry_id();
+            let mut e = sample(&id, 1, 1);
+            e.media_kind = kind;
+            e.closed_at = Some(5);
+            e.fps = Some(15);
+            e.duration_ms = Some(u64::MAX);
+            let staged = db.staging_path(&id, kind.extension()).unwrap();
+            let dest = root.join(format!("originals/{id}.{}", kind.extension()));
+            let thumb = root.join(format!("thumbs/{id}.png"));
+            fs::write(&staged, b"movie").unwrap();
+            assert!(db.commit_recording(&e, &staged, b"thumb").is_err());
+            assert!(
+                !staged.exists()
+                    && !dest.exists()
+                    && !thumb.exists()
+                    && !db.entry_exists(&id).unwrap()
+            );
+            e.duration_ms = Some(1234);
+            fs::write(&staged, b"movie").unwrap();
+            db.commit_recording(&e, &staged, b"thumb").unwrap();
+            db.reconcile(2, &p).unwrap();
+            assert!(foreign.exists() && !stale.exists() && !staged.exists());
+            assert_eq!(fs::read(&dest).unwrap(), b"movie");
+            assert_eq!(db.toggle_saved(&id, 10, &p).unwrap(), Some(true));
+            assert_eq!(db.toggle_saved(&id, 100, &p).unwrap(), Some(false));
+            let read = db.get_entry(&id).unwrap().unwrap();
+            assert_eq!(read.expires_at, p.recordings.expires_at_from(100));
+            assert_eq!(read.duration_ms, Some(1234));
+            assert_eq!(read.fps, Some(15));
+            assert_eq!(read.media_kind, kind);
+            db.delete_entry(&id).unwrap();
+            assert!(!dest.exists() && !thumb.exists());
+        }
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn wal_media_and_recovery() {
         let dir = std::env::temp_dir().join(new_entry_id());
         let p = RetentionPolicy::default();
@@ -603,7 +824,7 @@ mod tests {
         assert!(!root.join("thumbs/a.tmp").exists() && !root.join("originals/orphan.png").exists());
         let e = db.get_entry(&id).unwrap().unwrap();
         assert_eq!(e.closed_at, Some(100));
-        assert_eq!(e.expires_at, p.expires_at_from(100));
+        assert_eq!(e.expires_at, p.images.expires_at_from(100));
         assert!(e.click_through);
         assert_eq!(e.last_x, Some(-1.));
         assert_eq!(e.qr_payloads, ["qr"]);
@@ -673,7 +894,10 @@ mod tests {
     fn eviction_by_close_time() {
         let db = LibraryDb::in_memory().unwrap();
         let p = RetentionPolicy {
-            max_items: 1,
+            images: PoolRetentionPolicy {
+                max_items: Some(1),
+                ..RetentionPolicy::default().images
+            },
             ..Default::default()
         };
         let a = new_entry_id();
