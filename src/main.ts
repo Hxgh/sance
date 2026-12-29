@@ -107,7 +107,7 @@ const syncDocumentMeta = (syncBackend: boolean) => {
     topbar.setCaptureShortcut(backend.shortcuts.capture.active);
     topbar.renderUpdate(backend.update);
     libraryView.render(library, backend);
-    settingsDialog.render(backend, prefs);
+    settingsDialog.render(backend, prefs, library);
     updateDialog.render(backend.update, backend.current_version);
   }
   if (syncBackend) {
@@ -122,7 +122,11 @@ const syncDetailFromSnapshot = (snap: LibrarySnapshot) => {
   const latest = snap.entries.find((entry) => entry.id === openId);
   if (latest) {
     detailDialog.update(latest);
-  } else if (libraryView.getFilter() === "all" && !libraryView.getSearch().trim()) {
+  } else if (
+    libraryView.getFilter() === "all" &&
+    !libraryView.getSearch().trim() &&
+    !libraryView.getSourceApp()
+  ) {
     detailDialog.close();
   }
 };
@@ -135,10 +139,11 @@ const refreshLibrary = () => {
   refreshInFlight = true;
   refreshQueued = false;
   void api
-    .listLibrary(libraryView.getFilter(), libraryView.getSearch())
+    .listLibrary(libraryView.getFilter(), libraryView.getSearch(), libraryView.getSourceApp())
     .then((snap) => {
       library = snap;
       libraryView.render(library, backend);
+      settingsDialog.render(backend, prefs, library);
       syncDetailFromSnapshot(snap);
     })
     .catch(() => {})
@@ -333,14 +338,17 @@ const settingsDialog = createSettingsDialog(t, {
     const next = await api.restoreDefaultShortcut(action);
     applyBackendSnapshot(next);
   },
-  onRetentionChange: (days, maxMb) => {
-    void api
-      .setRetention(days, maxMb)
-      .then((next) => {
-        applyBackendSnapshot(next);
-        refreshLibrary();
-      })
-      .catch(() => {});
+  onRetentionPoolsChange: async (policy) => {
+    const next = await api.setRetentionPools(policy);
+    applyBackendSnapshot(next);
+    refreshLibrary();
+  },
+  onRecordingPrefsChange: async (recPrefs) => {
+    const next = await api.setRecordingPrefs(recPrefs);
+    applyBackendSnapshot(next);
+  },
+  onOpenLibraryDir: () => {
+    void api.openLibraryDir().catch((e) => settingsDialog.showToast(t("actionFailed", { msg: String(e) })));
   },
   onClearUnpinned: () => {
     void api
@@ -380,13 +388,14 @@ const settingsDialog = createSettingsDialog(t, {
   onRelaunch: () => {
     void api.relaunchApp().catch(() => {});
   },
-  onSaveTranslate: async (freeChain, kind, endpoint, libreEndpoint, targetLang) => {
+  onSaveTranslate: async (freeChain, kind, endpoint, libreEndpoint, targetLang, priority) => {
     const next = await api.setTranslateConfig(
       freeChain,
       kind,
       endpoint,
       libreEndpoint,
       targetLang,
+      priority,
     );
     applyBackendSnapshot(next);
   },
@@ -436,7 +445,10 @@ const libraryView = createLibraryView(t, {
   },
   onCopy: async (entry) => {
     try {
-      if (isImageSource(entry.source)) {
+      if (entry.media_kind === "mp4" || entry.media_kind === "gif") {
+        await api.copyEntryFile(entry.id);
+        showMainToast(t("detailFileCopied"));
+      } else if (isImageSource(entry.source)) {
         await api.copyEntryImage(entry.id);
         showMainToast(t("detailImageCopied"));
       } else {
@@ -471,7 +483,7 @@ const libraryView = createLibraryView(t, {
       .catch((err) => showMainToast(t("actionFailed", { msg: String(err) })));
   },
   onOpenPermissions: () => {
-    settingsDialog.render(backend, prefs);
+    settingsDialog.render(backend, prefs, library);
     settingsDialog.open("sec-permissions");
   },
 });
@@ -481,7 +493,7 @@ const topbar = createTopbar(t, {
     void api.triggerCapture().catch((err) => {
       const msg = String(err);
       if (msg.includes("permission_denied")) {
-        settingsDialog.render(backend, prefs);
+        settingsDialog.render(backend, prefs, library);
         settingsDialog.open("sec-permissions");
       } else {
         showMainToast(t("actionFailed", { msg }));
@@ -489,14 +501,14 @@ const topbar = createTopbar(t, {
     });
   },
   onOpenSettings: () => {
-    settingsDialog.render(backend, prefs);
+    settingsDialog.render(backend, prefs, library);
     settingsDialog.open();
   },
   onOpenUpdate: () => {
     if (backend && isActionableUpdateState(backend.update)) {
       updateDialog.open();
     } else {
-      settingsDialog.render(backend, prefs);
+      settingsDialog.render(backend, prefs, library);
       settingsDialog.open("sec-updates");
     }
   },
@@ -558,7 +570,7 @@ const onWindowKeyDown = (e: KeyboardEvent) => {
     e.preventDefault();
     if (!settingsDialog.dialog.open) {
       if (detailDialog.dialog.open) detailDialog.close();
-      settingsDialog.render(backend, prefs);
+      settingsDialog.render(backend, prefs, library);
       settingsDialog.open();
     }
     return;

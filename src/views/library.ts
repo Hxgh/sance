@@ -20,10 +20,27 @@ import {
   svgIcon,
 } from "../ui/dom";
 
+const PLAY_ICON = ["M8 5.5v13l10-6.5z"] as const;
+
+function isRecordingEntry(entry: LibraryEntryView): boolean {
+  return entry.media_kind === "mp4" || entry.media_kind === "gif";
+}
+
+function formatDuration(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "";
+  const totalSec = Math.floor(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
 export interface LibraryView {
   root: HTMLElement;
   getFilter: () => LibraryFilter;
   getSearch: () => string;
+  getSourceApp: () => string | null;
   focusSearch: () => void;
   clearSearch: () => void;
   setTranslator: (t: Translator) => void;
@@ -33,7 +50,7 @@ export interface LibraryView {
 export function createLibraryView(
   initialT: Translator,
   handlers: {
-    onQueryChange: (filter: LibraryFilter, search: string) => void;
+    onQueryChange: (filter: LibraryFilter, search: string, sourceApp: string | null) => void;
     onOpenDetail: (entry: LibraryEntryView) => void;
     onPin: (id: string) => void;
     onToggleSaved: (id: string) => void;
@@ -46,6 +63,7 @@ export function createLibraryView(
   let t = initialT;
   let filter: LibraryFilter = "all";
   let search = "";
+  let sourceApp: string | null = null;
   let lastSnapshot: LibrarySnapshot | null = null;
   let lastBackend: AppSnapshot | null = null;
   let searchTimer: number | null = null;
@@ -64,11 +82,13 @@ export function createLibraryView(
     searchClearBtn.hidden = !searchInput.value.length;
   };
 
+  const emitQuery = () => handlers.onQueryChange(filter, search, sourceApp);
+
   const emitSearchDebounced = () => {
     if (searchTimer !== null) window.clearTimeout(searchTimer);
     searchTimer = window.setTimeout(() => {
       searchTimer = null;
-      handlers.onQueryChange(filter, search);
+      emitQuery();
     }, 120);
   };
 
@@ -87,7 +107,7 @@ export function createLibraryView(
       window.clearTimeout(searchTimer);
       searchTimer = null;
     }
-    handlers.onQueryChange(filter, search);
+    emitQuery();
     searchInput.focus();
   };
 
@@ -101,7 +121,7 @@ export function createLibraryView(
       if (filter === key) return;
       filter = key;
       syncTabs();
-      handlers.onQueryChange(filter, search);
+      emitQuery();
     };
     return btn;
   };
@@ -111,6 +131,15 @@ export function createLibraryView(
   const tabSaved = makeTab("saved");
   const tabs = el("div", "lib-tabs", tabAll, tabPinned, tabSaved);
 
+  const appSelect = el("select");
+  appSelect.onchange = () => {
+    const next = appSelect.value.trim();
+    sourceApp = next ? next : null;
+    emitQuery();
+  };
+  const appFilterWrap = el("div", "kit-select sance-app-filter", appSelect, svgIcon(["m6 9 6 6 6-6"]));
+  appFilterWrap.hidden = true;
+
   const restoreCountEl = el("span", "mono kit-value");
   const restoreBtn = el("button", "kit-btn ghost lib-restore-btn", svgIcon([...ICONS.pointer]), restoreCountEl);
   restoreBtn.type = "button";
@@ -118,7 +147,7 @@ export function createLibraryView(
   restoreBtn.onclick = handlers.onRestoreInteractive;
 
   const quotaEl = el("span", "lib-quota mono kit-value");
-  const controls = el("div", "lib-controls", tabs, el("div", "lib-spacer"), restoreBtn, quotaEl);
+  const controls = el("div", "lib-controls", tabs, appFilterWrap, el("div", "lib-spacer"), restoreBtn, quotaEl);
   const toolbar = el("div", "lib-toolbar", searchWrap, controls);
 
   const body = el("div", "lib-body");
@@ -136,17 +165,40 @@ export function createLibraryView(
     }
   };
 
+  const syncAppFilter = () => {
+    const apps = lastSnapshot?.source_apps ?? [];
+    if (sourceApp && !apps.some((a) => a.name === sourceApp)) {
+      sourceApp = null;
+      window.setTimeout(() => emitQuery(), 0);
+    }
+    const shouldShow = apps.length > 1 || Boolean(sourceApp);
+    appFilterWrap.hidden = !shouldShow;
+    const allOpt = el("option", "", t("allApps"));
+    allOpt.value = "";
+    const options: HTMLOptionElement[] = [allOpt];
+    for (const item of apps) {
+      const opt = el("option", "", t("appCountOption", { name: item.name, count: item.count }));
+      opt.value = item.name;
+      options.push(opt);
+    }
+    appSelect.replaceChildren(...options);
+    appSelect.value = sourceApp ?? "";
+  };
+
   const applyStaticLabels = () => {
     searchInput.placeholder = t("searchPlaceholder");
     searchInput.setAttribute("aria-label", t("searchPlaceholder"));
     searchClearBtn.setAttribute("aria-label", t("clearSearch"));
     searchClearBtn.title = t("clearSearch");
+    appSelect.setAttribute("aria-label", t("sourceAppFilter"));
+    appSelect.title = t("sourceAppFilter");
     tabAll.textContent = t("filterAll");
     tabPinned.textContent = t("filterPinned");
     tabSaved.textContent = t("filterSaved");
     restoreBtn.setAttribute("aria-label", t("restoreInteractive"));
     restoreBtn.title = t("restoreInteractive");
     syncTabs();
+    syncAppFilter();
   };
 
   const makeIconAction = (
@@ -220,17 +272,21 @@ export function createLibraryView(
     }
 
     const preview = el("div", "lib-card-preview");
+    const recording = isRecordingEntry(entry);
 
-    if (isImageSource(entry.source)) {
+    if (recording || isImageSource(entry.source)) {
       const stage = el("div", "lib-card-media");
       const img = el("img", "lib-card-img");
       img.loading = "lazy";
       img.decoding = "async";
+      // Static first-frame thumbnail only — never auto-play video/GIF in grid.
       img.src = mediaUrl("thumb", entry.id);
-      img.alt = entry.source_app || sourceLabel(t, entry.source);
-      img.style.transform = buildTransformCss(entry.transform);
-      if (Math.abs(entry.transform.rotation) % 180 === 90) {
-        img.dataset.rotated = "1";
+      img.alt = entry.source_app || (recording ? t("sourceRecording") : sourceLabel(t, entry.source));
+      if (!recording) {
+        img.style.transform = buildTransformCss(entry.transform);
+        if (Math.abs(entry.transform.rotation) % 180 === 90) {
+          img.dataset.rotated = "1";
+        }
       }
       const fallback = el("span", "lib-card-fallback", t("previewUnavailable"));
       fallback.hidden = true;
@@ -246,14 +302,24 @@ export function createLibraryView(
       };
       stage.append(img, fallback);
       preview.append(stage);
-      const overlay = el(
-        "div",
-        "lib-card-overlay",
-        badges,
-        entry.width > 0 && entry.height > 0
-          ? el("span", "lib-card-dim mono kit-value", `${entry.width} × ${entry.height}`)
-          : null,
-      );
+
+      let rightBadge: HTMLElement | null = null;
+      if (recording) {
+        const badgeText =
+          entry.media_kind === "gif"
+            ? t("badgeGif")
+            : formatDuration(entry.duration_ms) || t("badgeMp4");
+        rightBadge = el(
+          "span",
+          "lib-card-media-badge mono kit-value",
+          svgIcon([...PLAY_ICON], "0 0 24 24", true),
+          badgeText,
+        );
+      } else if (entry.width > 0 && entry.height > 0) {
+        rightBadge = el("span", "lib-card-dim mono kit-value", `${entry.width} × ${entry.height}`);
+      }
+
+      const overlay = el("div", "lib-card-overlay", badges, rightBadge);
       preview.append(overlay);
       return preview;
     }
@@ -282,8 +348,9 @@ export function createLibraryView(
   };
 
   const renderCard = (entry: LibraryEntryView) => {
+    const recording = isRecordingEntry(entry);
     const preview = renderPreview(entry);
-    const titleText = entry.source_app || sourceLabel(t, entry.source);
+    const titleText = entry.source_app || (recording ? t("sourceRecording") : sourceLabel(t, entry.source));
     const timeText = formatRelativeTime(t, entry.created_at);
 
     const meta = el(
@@ -293,19 +360,12 @@ export function createLibraryView(
       el("span", "lib-muted mono kit-value", timeText || formatBytes(entry.file_size) || ""),
     );
 
-    const snippetText = isImageSource(entry.source) ? entry.ocr_text : entry.translated_text;
+    const snippetText = recording
+      ? null
+      : isImageSource(entry.source)
+        ? entry.ocr_text
+        : entry.translated_text;
     const snippet = snippetText ? el("p", "lib-card-ocr", snippetText) : null;
-
-    const pinBtn = makeIconAction(
-      ICONS.pin,
-      entry.is_pinned ? t("locatePin") : t("pinEntry"),
-      entry.is_pinned ? "is-active" : "",
-      entry.is_pinned,
-    );
-    pinBtn.onclick = (e) => {
-      e.stopPropagation();
-      handlers.onPin(entry.id);
-    };
 
     const saveBtn = makeIconAction(
       ICONS.bookmark,
@@ -318,7 +378,7 @@ export function createLibraryView(
       handlers.onToggleSaved(entry.id);
     };
 
-    const copyBtn = makeIconAction(ICONS.copy, t("copyEntry"));
+    const copyBtn = makeIconAction(ICONS.copy, recording ? t("detailCopyFile") : t("copyEntry"));
     copyBtn.onclick = (e) => {
       e.stopPropagation();
       void handlers.onCopy(entry).then(() => {
@@ -358,15 +418,32 @@ export function createLibraryView(
       handlers.onDelete(entry.id);
     };
 
-    const sizeBadge = isImageSource(entry.source)
-      ? el("span", "lib-card-size mono kit-value", formatBytes(entry.file_size) || "")
-      : null;
+    const sizeBadge =
+      recording || isImageSource(entry.source)
+        ? el("span", "lib-card-size mono kit-value", formatBytes(entry.file_size) || "")
+        : null;
+
+    const actionItems: HTMLElement[] = [];
+    if (!recording) {
+      const pinBtn = makeIconAction(
+        ICONS.pin,
+        entry.is_pinned ? t("locatePin") : t("pinEntry"),
+        entry.is_pinned ? "is-active" : "",
+        entry.is_pinned,
+      );
+      pinBtn.onclick = (e) => {
+        e.stopPropagation();
+        handlers.onPin(entry.id);
+      };
+      actionItems.push(pinBtn);
+    }
+    actionItems.push(saveBtn, copyBtn, delBtn);
 
     const actions = el(
       "div",
       "lib-card-foot",
       sizeBadge,
-      el("div", "lib-card-actions", pinBtn, saveBtn, copyBtn, delBtn),
+      el("div", "lib-card-actions", ...actionItems),
     );
 
     const card = el("article", "lib-card", preview, meta, snippet, actions);
@@ -385,7 +462,7 @@ export function createLibraryView(
   };
 
   const renderEmpty = (): HTMLElement => {
-    const hasQuery = search.trim().length > 0 || filter !== "all";
+    const hasQuery = search.trim().length > 0 || filter !== "all" || Boolean(sourceApp);
     const box = el("section", "lib-empty");
     const mark = svgIcon([...ICONS.capture]);
     box.append(mark, el("h2", "", hasQuery ? t("emptyNoMatch") : t("emptyTitle")));
@@ -395,10 +472,13 @@ export function createLibraryView(
       resetBtn.onclick = () => {
         filter = "all";
         search = "";
+        sourceApp = null;
         searchInput.value = "";
+        appSelect.value = "";
         syncClearBtn();
         syncTabs();
-        handlers.onQueryChange(filter, search);
+        syncAppFilter();
+        emitQuery();
       };
       box.append(resetBtn);
     } else {
@@ -433,6 +513,7 @@ export function createLibraryView(
     if (!lastSnapshot) {
       quotaEl.textContent = "";
       restoreBtn.hidden = true;
+      appFilterWrap.hidden = true;
       const frag = el("div", "lib-body-inner");
       if (banner) frag.append(banner);
       frag.append(renderEmpty());
@@ -440,10 +521,22 @@ export function createLibraryView(
       return;
     }
 
+    syncAppFilter();
+
     const used = formatBytes(lastSnapshot.total_bytes) || "0 B";
-    quotaEl.textContent = lastSnapshot.retention_days
-      ? t("quotaDays", { used, days: lastSnapshot.retention_days })
-      : t("quotaNever", { used });
+    const imgDays = lastSnapshot.retention_policy?.images.days ?? lastSnapshot.retention_days;
+    const recDays = lastSnapshot.retention_policy?.recordings.days ?? null;
+    if (lastSnapshot.recording_count > 0) {
+      quotaEl.textContent = t("quotaDualPool", {
+        used,
+        imgDays: imgDays ? t("quotaShortDays", { days: imgDays }) : t("quotaShortNever"),
+        recDays: recDays ? t("quotaShortDays", { days: recDays }) : t("quotaShortNever"),
+      });
+    } else {
+      quotaEl.textContent = imgDays
+        ? t("quotaDays", { used, days: imgDays })
+        : t("quotaNever", { used });
+    }
 
     const clickThroughCount = lastSnapshot.click_through_count ?? 0;
     restoreBtn.hidden = clickThroughCount <= 0;
@@ -486,6 +579,7 @@ export function createLibraryView(
     root,
     getFilter: () => filter,
     getSearch: () => search,
+    getSourceApp: () => sourceApp,
     focusSearch: () => {
       searchInput.focus();
       searchInput.select();
@@ -499,7 +593,7 @@ export function createLibraryView(
         window.clearTimeout(searchTimer);
         searchTimer = null;
       }
-      handlers.onQueryChange(filter, search);
+      emitQuery();
     },
     setTranslator: (nextT) => {
       t = nextT;

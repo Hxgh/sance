@@ -1,5 +1,6 @@
 import {
   bindDialogBackdropClose,
+  formatBytes,
   isActionableUpdateState,
   isMacPlatform,
   keyboardEventToShortcut,
@@ -11,12 +12,41 @@ import type {
   AppSnapshot,
   CaptureTools,
   CustomTranslateKind,
+  LibrarySnapshot,
+  RecordingPrefs,
+  RetentionPolicy,
   ShortcutAction,
   ShortcutStatus,
+  TranslatePriority,
   UpdateState,
 } from "../model/types";
 import { el, ICONS, renderKeycaps, svgIcon } from "../ui/dom";
 import { RELEASES_URL } from "./update";
+
+const MIB = 1024 * 1024;
+
+function providerLabel(t: Translator, id: string): string {
+  switch (id) {
+    case "google":
+      return t("providerGoogle");
+    case "mymemory":
+      return t("providerMyMemory");
+    case "libretranslate":
+      return t("providerLibreTranslate");
+    case "openai_compatible":
+      return t("providerOpenAi");
+    case "deepl":
+      return t("providerDeepl");
+    default:
+      return id;
+  }
+}
+
+function setSelectNumeric(select: HTMLSelectElement, val: number, fallback: string) {
+  const str = String(val);
+  const exists = Array.from(select.options).some((opt) => opt.value === str);
+  select.value = exists ? str : fallback;
+}
 
 export interface SettingsPrefsView {
   theme: ThemeMode;
@@ -28,7 +58,11 @@ export interface SettingsDialogView {
   dialog: HTMLDialogElement;
   open: (sectionId?: string) => void;
   close: () => void;
-  render: (backend: AppSnapshot | null, prefs: SettingsPrefsView) => void;
+  render: (
+    backend: AppSnapshot | null,
+    prefs: SettingsPrefsView,
+    library?: LibrarySnapshot | null,
+  ) => void;
   showToast: (text: string) => void;
   setTranslator: (t: Translator) => void;
   dispose: () => void;
@@ -59,7 +93,9 @@ export function createSettingsDialog(
     onShortcutRecording: (active: boolean) => void;
     onSetShortcut: (action: ShortcutAction, value: string) => Promise<void>;
     onRestoreShortcut: (action: ShortcutAction) => Promise<void>;
-    onRetentionChange: (days: number | null, maxMb: number) => void;
+    onRetentionPoolsChange: (policy: RetentionPolicy) => Promise<void>;
+    onRecordingPrefsChange: (prefs: RecordingPrefs) => Promise<void>;
+    onOpenLibraryDir: () => void;
     onClearUnpinned: () => void;
     onControlSnapChange: (enabled: boolean) => void;
     onCapturePrefsChange: (tools: CaptureTools) => Promise<void>;
@@ -75,6 +111,7 @@ export function createSettingsDialog(
       endpoint: string,
       libreEndpoint: string,
       targetLang: string,
+      priority: TranslatePriority,
     ) => Promise<void>;
     onSaveApiKey: (apiKey: string) => Promise<void>;
     onCheckUpdate: () => Promise<UpdateState | null>;
@@ -84,6 +121,7 @@ export function createSettingsDialog(
 ): SettingsDialogView {
   let t = initialT;
   let lastBackend: AppSnapshot | null = null;
+  let lastLibrary: LibrarySnapshot | null = null;
   let recordingAction: ShortcutAction | null = null;
   let recordingPreview: string | null = null;
   let recordingController: AbortController | null = null;
@@ -438,33 +476,216 @@ export function createSettingsDialog(
     }
   };
 
-  // --- Section 4: Library & Retention ---
-  const daysSelect = el("select");
-  const optDays1 = el("option"); optDays1.value = "1";
-  const optDays7 = el("option"); optDays7.value = "7";
-  const optDays30 = el("option"); optDays30.value = "30";
-  const optDaysNever = el("option"); optDaysNever.value = "0";
-  daysSelect.append(optDays1, optDays7, optDays30, optDaysNever);
-  daysSelect.onchange = () => {
-    const val = Number(daysSelect.value);
-    const maxMb = Number(budgetSelect.value) || 500;
-    handlers.onRetentionChange(val > 0 ? val : null, maxMb);
-  };
-
-  const budgetSelect = el("select");
-  for (const mb of [200, 500, 1024, 2048]) {
-    const opt = el("option", "", mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`);
-    opt.value = String(mb);
-    budgetSelect.append(opt);
-  }
-  budgetSelect.onchange = () => {
-    const days = Number(daysSelect.value);
-    handlers.onRetentionChange(days > 0 ? days : null, Number(budgetSelect.value) || 500);
-  };
-
+  // --- Section 4: Capture & Recording + Section 5: Library & Retention ---
+  const storageOverviewLabel = el("div", "");
+  const storageOverviewDesc = el("p", "");
+  const poolImagesRowLabel = el("span", "sance-storage-name");
+  const poolImagesRowVal = el("span", "sance-storage-val mono kit-value", "—");
+  const poolRecsRowLabel = el("span", "sance-storage-name");
+  const poolRecsRowVal = el("span", "sance-storage-val mono kit-value", "—");
+  const poolSavedRowLabel = el("span", "sance-storage-name");
+  const poolSavedRowVal = el("span", "sance-storage-val mono kit-value", "—");
+  const storageGrid = el(
+    "div",
+    "sance-storage-grid",
+    el("div", "sance-storage-line", poolImagesRowLabel, poolImagesRowVal),
+    el("div", "sance-storage-line", poolRecsRowLabel, poolRecsRowVal),
+    el("div", "sance-storage-line", poolSavedRowLabel, poolSavedRowVal),
+  );
+  const openDirBtn = el("button", "kit-btn", "");
+  openDirBtn.type = "button";
+  openDirBtn.onclick = () => handlers.onOpenLibraryDir();
   const clearBtn = el("button", "kit-btn", "");
   clearBtn.type = "button";
   clearBtn.onclick = handlers.onClearUnpinned;
+  const storageActions = el("div", "sance-storage-actions", openDirBtn, clearBtn);
+
+  const imgDaysSelect = el("select");
+  const optImgDays1 = el("option"); optImgDays1.value = "1";
+  const optImgDays7 = el("option"); optImgDays7.value = "7";
+  const optImgDays30 = el("option"); optImgDays30.value = "30";
+  const optImgDaysNever = el("option"); optImgDaysNever.value = "0";
+  imgDaysSelect.append(optImgDays1, optImgDays7, optImgDays30, optImgDaysNever);
+
+  const imgItemsSelect = el("select");
+  const imgItemOptions = [100, 300, 500, 1000, 0].map((v) => {
+    const opt = el("option");
+    opt.value = String(v);
+    imgItemsSelect.append(opt);
+    return { v, opt };
+  });
+
+  const imgBytesSelect = el("select");
+  for (const mb of [200, 500, 1024, 2048]) {
+    const opt = el("option", "", mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`);
+    opt.value = String(mb);
+    imgBytesSelect.append(opt);
+  }
+
+  const recDaysSelect = el("select");
+  const optRecDays1 = el("option"); optRecDays1.value = "1";
+  const optRecDays3 = el("option"); optRecDays3.value = "3";
+  const optRecDays7 = el("option"); optRecDays7.value = "7";
+  const optRecDays30 = el("option"); optRecDays30.value = "30";
+  const optRecDaysNever = el("option"); optRecDaysNever.value = "0";
+  recDaysSelect.append(optRecDays1, optRecDays3, optRecDays7, optRecDays30, optRecDaysNever);
+
+  const recItemsSelect = el("select");
+  const recItemOptions = [20, 50, 100, 200, 0].map((v) => {
+    const opt = el("option");
+    opt.value = String(v);
+    recItemsSelect.append(opt);
+    return { v, opt };
+  });
+
+  const recBytesSelect = el("select");
+  for (const mb of [500, 1024, 2048, 5120]) {
+    const opt = el("option", "", mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`);
+    opt.value = String(mb);
+    recBytesSelect.append(opt);
+  }
+
+  const poolControls = [
+    imgDaysSelect,
+    imgItemsSelect,
+    imgBytesSelect,
+    recDaysSelect,
+    recItemsSelect,
+    recBytesSelect,
+  ];
+
+  const renderStorageAndPools = () => {
+    const policy = lastBackend?.retention_policy ?? lastLibrary?.retention_policy;
+    if (policy) {
+      setSelectNumeric(imgDaysSelect, policy.images.days ?? 0, "7");
+      setSelectNumeric(imgItemsSelect, policy.images.max_items ?? 0, "500");
+      setSelectNumeric(imgBytesSelect, Math.round(policy.images.max_bytes / MIB), "500");
+      setSelectNumeric(recDaysSelect, policy.recordings.days ?? 0, "3");
+      setSelectNumeric(recItemsSelect, policy.recordings.max_items ?? 0, "50");
+      setSelectNumeric(recBytesSelect, Math.round(policy.recordings.max_bytes / MIB), "1024");
+    }
+
+    if (lastLibrary && policy) {
+      poolImagesRowVal.textContent = t("storagePoolUsage", {
+        used: formatBytes(lastLibrary.image_bytes) || "0 B",
+        limit: formatBytes(policy.images.max_bytes) || "0 B",
+        count: lastLibrary.image_count,
+      });
+      poolRecsRowVal.textContent = t("storagePoolUsage", {
+        used: formatBytes(lastLibrary.recording_bytes) || "0 B",
+        limit: formatBytes(policy.recordings.max_bytes) || "0 B",
+        count: lastLibrary.recording_count,
+      });
+      poolSavedRowVal.textContent = formatBytes(lastLibrary.saved_bytes) || "0 B";
+    } else if (policy) {
+      poolImagesRowVal.textContent = `— / ${formatBytes(policy.images.max_bytes) || "0 B"}`;
+      poolRecsRowVal.textContent = `— / ${formatBytes(policy.recordings.max_bytes) || "0 B"}`;
+      poolSavedRowVal.textContent = "—";
+    } else {
+      poolImagesRowVal.textContent = "—";
+      poolRecsRowVal.textContent = "—";
+      poolSavedRowVal.textContent = "—";
+    }
+  };
+
+  const commitPools = () => {
+    if (!lastBackend) return;
+    const base = lastBackend.retention_policy;
+    const next: RetentionPolicy = {
+      images: {
+        days: Number(imgDaysSelect.value) > 0 ? Number(imgDaysSelect.value) : null,
+        max_items: Number(imgItemsSelect.value) > 0 ? Number(imgItemsSelect.value) : null,
+        max_bytes: (Number(imgBytesSelect.value) || Math.round(base.images.max_bytes / MIB)) * MIB,
+      },
+      recordings: {
+        days: Number(recDaysSelect.value) > 0 ? Number(recDaysSelect.value) : null,
+        max_items: Number(recItemsSelect.value) > 0 ? Number(recItemsSelect.value) : null,
+        max_bytes: (Number(recBytesSelect.value) || Math.round(base.recordings.max_bytes / MIB)) * MIB,
+      },
+    };
+    poolControls.forEach((c) => { c.disabled = true; });
+    void handlers
+      .onRetentionPoolsChange(next)
+      .then(
+        () => showToast(t("saved")),
+        (err) => {
+          renderStorageAndPools();
+          showToast(t("actionFailed", { msg: String(err) }));
+        },
+      )
+      .finally(() => {
+        poolControls.forEach((c) => { c.disabled = false; });
+      });
+  };
+
+  for (const ctrl of poolControls) ctrl.onchange = commitPools;
+
+  // Recording preferences controls (in sec-capture)
+  const recFormatSelect = el("select");
+  const optFmtMp4 = el("option"); optFmtMp4.value = "mp4";
+  const optFmtGif = el("option"); optFmtGif.value = "gif";
+  recFormatSelect.append(optFmtMp4, optFmtGif);
+
+  const recFpsSelect = el("select");
+  const optFps30 = el("option"); optFps30.value = "30";
+  const optFps60 = el("option"); optFps60.value = "60";
+  recFpsSelect.append(optFps30, optFps60);
+
+  const recCursorToggle = switchInput("Show cursor");
+
+  const recPostSelect = el("select");
+  const optPostLib = el("option"); optPostLib.value = "library_only";
+  const optPostCopy = el("option"); optPostCopy.value = "copy_file";
+  const optPostOpen = el("option"); optPostOpen.value = "open_library";
+  recPostSelect.append(optPostLib, optPostCopy, optPostOpen);
+
+  const recControls = [recFormatSelect, recFpsSelect, recCursorToggle, recPostSelect];
+  const recFormatLabel = el("div", "");
+  const recFormatDesc = el("p", "");
+  const recFpsLabel = el("div", "");
+  const recFpsDesc = el("p", "");
+  const recCursorLabel = el("div", "");
+  const recCursorDesc = el("p", "");
+  const recPostLabel = el("div", "");
+  const recPostDesc = el("p", "");
+
+  const recFpsRow = el("div", "kit-row", el("div", "", recFpsLabel, recFpsDesc), selectWrap(recFpsSelect));
+
+  const renderRecordingPrefs = () => {
+    if (!lastBackend) return;
+    const rec = lastBackend.recording;
+    recFormatSelect.value = rec.format === "gif" ? "gif" : "mp4";
+    recFpsSelect.value = lastBackend.supports_60fps && rec.fps === 60 ? "60" : "30";
+    recFpsRow.hidden = rec.format === "gif" || !lastBackend.supports_60fps;
+    recCursorToggle.checked = Boolean(rec.show_cursor);
+    recPostSelect.value = rec.post_action || "library_only";
+  };
+
+  const commitRecordingPrefs = () => {
+    if (!lastBackend) return;
+    const next: RecordingPrefs = {
+      format: recFormatSelect.value === "gif" ? "gif" : "mp4",
+      fps: lastBackend.supports_60fps && recFpsSelect.value === "60" ? 60 : 30,
+      show_cursor: recCursorToggle.checked,
+      post_action: recPostSelect.value as RecordingPrefs["post_action"],
+    };
+    recFpsRow.hidden = next.format === "gif" || !lastBackend.supports_60fps;
+    recControls.forEach((c) => { c.disabled = true; });
+    void handlers
+      .onRecordingPrefsChange(next)
+      .then(
+        () => showToast(t("saved")),
+        (err) => {
+          renderRecordingPrefs();
+          showToast(t("actionFailed", { msg: String(err) }));
+        },
+      )
+      .finally(() => {
+        recControls.forEach((c) => { c.disabled = false; });
+      });
+  };
+
+  for (const ctrl of recControls) ctrl.onchange = commitRecordingPrefs;
 
   const controlSnapToggle = switchInput("UI element snapping");
   controlSnapToggle.onchange = () => handlers.onControlSnapChange(controlSnapToggle.checked);
@@ -537,12 +758,20 @@ export function createSettingsDialog(
 
   const secCaptureTitle = el("h2", "");
   const secLibraryTitle = el("h2", "");
-  const retentionLabel = el("div", "");
-  const retentionDesc = el("p", "");
-  const budgetLabel = el("div", "");
-  const budgetDesc = el("p", "");
-  const clearLabel = el("div", "");
-  const clearDesc = el("p", "");
+  const poolImagesHeading = el("h3", "sance-pool-heading");
+  const poolRecordingsHeading = el("h3", "sance-pool-heading");
+  const imgDaysLabel = el("div", "");
+  const imgDaysDesc = el("p", "");
+  const imgItemsLabel = el("div", "");
+  const imgItemsDesc = el("p", "");
+  const imgBytesLabel = el("div", "");
+  const imgBytesDesc = el("p", "");
+  const recDaysLabel = el("div", "");
+  const recDaysDesc = el("p", "");
+  const recItemsLabel = el("div", "");
+  const recItemsDesc = el("p", "");
+  const recBytesLabel = el("div", "");
+  const recBytesDesc = el("p", "");
   const snapLabel = el("div", "");
   const snapDesc = el("p", "");
 
@@ -606,6 +835,10 @@ export function createSettingsDialog(
       el("div", "kit-row", el("div", "", strengthLabel, strengthDesc), el("div", "sance-strength", strength, percent)),
       el("div", "kit-row", el("div", "", rememberLabel, rememberDesc), remember),
       el("div", "kit-row sance-row-status-host", el("div", "", snapLabel, snapDesc), controlSnapToggle, accStatusRow),
+      el("div", "kit-row", el("div", "", recFormatLabel, recFormatDesc), selectWrap(recFormatSelect)),
+      recFpsRow,
+      el("div", "kit-row", el("div", "", recCursorLabel, recCursorDesc), recCursorToggle),
+      el("div", "kit-row", el("div", "", recPostLabel, recPostDesc), selectWrap(recPostSelect)),
     ),
   );
   secCapture.id = "sec-capture";
@@ -617,15 +850,72 @@ export function createSettingsDialog(
     el(
       "div",
       "kit-group",
-      el("div", "kit-row", el("div", "", retentionLabel, retentionDesc), selectWrap(daysSelect)),
-      el("div", "kit-row", el("div", "", budgetLabel, budgetDesc), selectWrap(budgetSelect)),
-      el("div", "kit-row", el("div", "", clearLabel, clearDesc), clearBtn),
+      el(
+        "div",
+        "kit-row sance-row-stack sance-storage-overview",
+        el("div", "", storageOverviewLabel, storageOverviewDesc),
+        storageGrid,
+        storageActions,
+      ),
+    ),
+    poolImagesHeading,
+    el(
+      "div",
+      "kit-group",
+      el("div", "kit-row", el("div", "", imgDaysLabel, imgDaysDesc), selectWrap(imgDaysSelect)),
+      el("div", "kit-row", el("div", "", imgItemsLabel, imgItemsDesc), selectWrap(imgItemsSelect)),
+      el("div", "kit-row", el("div", "", imgBytesLabel, imgBytesDesc), selectWrap(imgBytesSelect)),
+    ),
+    poolRecordingsHeading,
+    el(
+      "div",
+      "kit-group",
+      el("div", "kit-row", el("div", "", recDaysLabel, recDaysDesc), selectWrap(recDaysSelect)),
+      el("div", "kit-row", el("div", "", recItemsLabel, recItemsDesc), selectWrap(recItemsSelect)),
+      el("div", "kit-row", el("div", "", recBytesLabel, recBytesDesc), selectWrap(recBytesSelect)),
     ),
   );
   secLibrary.id = "sec-library";
 
   // --- Section 5: Translation ---
   const freeChainToggle = switchInput("Free fallback chain");
+
+  const chainListEl = el("div", "sance-chain-list");
+  const chainNoteEl = el("p", "sance-chain-note");
+  const chainRow = el("div", "kit-row sance-row-stack sance-chain-row", chainListEl, chainNoteEl);
+
+  const prioritySelect = el("select");
+  const optPrioAuto = el("option"); optPrioAuto.value = "auto";
+  const optPrioMyMemory = el("option"); optPrioMyMemory.value = "prefer_mymemory";
+  const optPrioCustom = el("option"); optPrioCustom.value = "prefer_custom";
+  prioritySelect.append(optPrioAuto, optPrioMyMemory, optPrioCustom);
+
+  const renderTranslateChain = () => {
+    const chain = lastBackend?.translate_chain ?? [];
+    chainListEl.replaceChildren();
+    if (!chain.length) {
+      chainListEl.append(el("span", "lib-muted", t("translateChainEmpty")));
+      return;
+    }
+    chain.forEach((step, idx) => {
+      if (idx > 0) {
+        chainListEl.append(el("span", "sance-chain-arrow", "→"));
+      }
+      const chip = el(
+        "span",
+        "sance-chain-chip",
+        el("span", "sance-chain-num mono kit-value", String(idx + 1)),
+        el("span", "sance-chain-name", providerLabel(t, step.id)),
+      );
+      if (step.cooldown_secs > 0) {
+        const mins = Math.max(1, Math.ceil(step.cooldown_secs / 60));
+        const pill = el("span", "kit-badge sance-chain-cooldown", t("translateCooling", { mins }));
+        pill.dataset.tone = "warn";
+        chip.append(pill);
+      }
+      chainListEl.append(chip);
+    });
+  };
 
   const targetLangSelect = el("select");
   const optLangAuto = el("option"); optLangAuto.value = "auto";
@@ -681,6 +971,7 @@ export function createSettingsDialog(
         endpointInput.value.trim(),
         libreInput.value.trim(),
         targetLangSelect.value,
+        (prioritySelect.value || "auto") as TranslatePriority,
       )
       .then(
         () => showToast(t("saved")),
@@ -696,6 +987,7 @@ export function createSettingsDialog(
   };
 
   freeChainToggle.onchange = saveTranslate;
+  prioritySelect.onchange = saveTranslate;
   targetLangSelect.onchange = saveTranslate;
   saveLibreBtn.onclick = saveTranslate;
   libreInput.onkeydown = (e) => {
@@ -754,6 +1046,8 @@ export function createSettingsDialog(
   const secTransTitle = el("h2", "");
   const freeLabel = el("div", "");
   const freeDesc = el("p", "");
+  const priorityLabel = el("div", "");
+  const priorityDesc = el("p", "");
   const targetLangLabel = el("div", "");
   const targetLangDesc = el("p", "");
   const libreLabel = el("div", "");
@@ -769,6 +1063,8 @@ export function createSettingsDialog(
       "div",
       "kit-group",
       el("div", "kit-row", el("div", "", freeLabel, freeDesc), freeChainToggle),
+      chainRow,
+      el("div", "kit-row", el("div", "", priorityLabel, priorityDesc), selectWrap(prioritySelect)),
       el("div", "kit-row", el("div", "", targetLangLabel, targetLangDesc), selectWrap(targetLangSelect)),
       el(
         "div",
@@ -863,6 +1159,9 @@ export function createSettingsDialog(
         delete row.state.dataset.tone;
       } else if (granted) {
         row.state.textContent = t("permGranted");
+        delete row.state.dataset.tone;
+      } else if (row.key === "accessibility" && !lastBackend?.control_snap) {
+        row.state.textContent = t("permOptionalOff");
         delete row.state.dataset.tone;
       } else {
         row.state.textContent = t("permInactive");
@@ -1120,17 +1419,75 @@ export function createSettingsDialog(
     autoFallbackDesc.textContent = t("autoFallbackDesc");
 
     secLibraryTitle.textContent = t("librarySection");
-    retentionLabel.textContent = t("retentionDays");
-    retentionDesc.textContent = t("retentionDaysDesc");
-    optDays1.textContent = t("days1");
-    optDays7.textContent = t("days7");
-    optDays30.textContent = t("days30");
-    optDaysNever.textContent = t("daysNever");
-    budgetLabel.textContent = t("maxBudget");
-    budgetDesc.textContent = t("maxBudgetDesc");
-    clearLabel.textContent = t("clearUnpinned");
-    clearDesc.textContent = t("clearUnpinnedDesc");
+    storageOverviewLabel.textContent = t("storageOverview");
+    storageOverviewDesc.textContent = t("storageOverviewDesc");
+    poolImagesRowLabel.textContent = t("poolImages");
+    poolRecsRowLabel.textContent = t("poolRecordings");
+    poolSavedRowLabel.textContent = t("poolSaved");
+    openDirBtn.textContent = t("openLibraryDir");
     clearBtn.textContent = t("clearUnpinnedBtn");
+
+    poolImagesHeading.textContent = t("poolImagesTitle");
+    imgDaysLabel.textContent = t("retentionDays");
+    imgDaysDesc.textContent = t("retentionImagesDesc");
+    optImgDays1.textContent = t("days1");
+    optImgDays7.textContent = t("days7");
+    optImgDays30.textContent = t("days30");
+    optImgDaysNever.textContent = t("daysNever");
+    imgItemsLabel.textContent = t("maxItems");
+    imgItemsDesc.textContent = t("maxItemsImagesDesc");
+    for (const { v, opt } of imgItemOptions) {
+      opt.textContent = v > 0 ? t("itemsCount", { count: v }) : t("limitUnlimited");
+    }
+    imgBytesLabel.textContent = t("maxBudget");
+    imgBytesDesc.textContent = t("budgetImagesDesc");
+
+    poolRecordingsHeading.textContent = t("poolRecordingsTitle");
+    recDaysLabel.textContent = t("retentionDays");
+    recDaysDesc.textContent = t("retentionRecordingsDesc");
+    optRecDays1.textContent = t("days1");
+    optRecDays3.textContent = t("days3");
+    optRecDays7.textContent = t("days7");
+    optRecDays30.textContent = t("days30");
+    optRecDaysNever.textContent = t("daysNever");
+    recItemsLabel.textContent = t("maxItems");
+    recItemsDesc.textContent = t("maxItemsRecordingsDesc");
+    for (const { v, opt } of recItemOptions) {
+      opt.textContent = v > 0 ? t("itemsCount", { count: v }) : t("limitUnlimited");
+    }
+    recBytesLabel.textContent = t("maxBudget");
+    recBytesDesc.textContent = t("budgetRecordingsDesc");
+
+    imgDaysSelect.setAttribute("aria-label", `${t("poolImagesTitle")} · ${t("retentionDays")}`);
+    imgItemsSelect.setAttribute("aria-label", `${t("poolImagesTitle")} · ${t("maxItems")}`);
+    imgBytesSelect.setAttribute("aria-label", `${t("poolImagesTitle")} · ${t("maxBudget")}`);
+    recDaysSelect.setAttribute("aria-label", `${t("poolRecordingsTitle")} · ${t("retentionDays")}`);
+    recItemsSelect.setAttribute("aria-label", `${t("poolRecordingsTitle")} · ${t("maxItems")}`);
+    recBytesSelect.setAttribute("aria-label", `${t("poolRecordingsTitle")} · ${t("maxBudget")}`);
+
+    recFormatLabel.textContent = t("recFormat");
+    recFormatDesc.textContent = t("recFormatDesc");
+    optFmtMp4.textContent = t("recFormatMp4");
+    optFmtGif.textContent = t("recFormatGif");
+    recFormatSelect.setAttribute("aria-label", t("recFormat"));
+    recFpsLabel.textContent = t("recFps");
+    recFpsDesc.textContent = t("recFpsDesc");
+    optFps30.textContent = t("recFps30");
+    optFps60.textContent = t("recFps60");
+    recFpsSelect.setAttribute("aria-label", t("recFps"));
+    recCursorLabel.textContent = t("recShowCursor");
+    recCursorDesc.textContent = t("recShowCursorDesc");
+    recCursorToggle.setAttribute("aria-label", t("recShowCursor"));
+    recPostLabel.textContent = t("recPostAction");
+    recPostDesc.textContent = t("recPostActionDesc");
+    optPostLib.textContent = t("recPostLibraryOnly");
+    optPostCopy.textContent = t("recPostCopyFile");
+    optPostOpen.textContent = t("recPostOpenLibrary");
+    recPostSelect.setAttribute("aria-label", t("recPostAction"));
+
+    renderStorageAndPools();
+    renderRecordingPrefs();
+
     snapLabel.textContent = t("controlSnap");
     snapDesc.textContent = t("controlSnapDesc");
     frameColorLabel.textContent = t("captureFrameColor");
@@ -1149,6 +1506,14 @@ export function createSettingsDialog(
     secTransTitle.textContent = t("translationSection");
     freeLabel.textContent = t("freeChain");
     freeDesc.textContent = t("freeChainDesc");
+    chainNoteEl.textContent = t("translateChainNote");
+    priorityLabel.textContent = t("translatePriority");
+    priorityDesc.textContent = t("translatePriorityDesc");
+    optPrioAuto.textContent = t("translatePriorityAuto");
+    optPrioMyMemory.textContent = t("translatePriorityMymemory");
+    optPrioCustom.textContent = t("translatePriorityCustom");
+    prioritySelect.setAttribute("aria-label", t("translatePriority"));
+    renderTranslateChain();
     targetLangLabel.textContent = t("targetLang");
     targetLangDesc.textContent = t("targetLangDesc");
     optLangAuto.textContent = t("targetLangAuto");
@@ -1218,12 +1583,16 @@ export function createSettingsDialog(
       clearDelayedPermChecks();
       if (dialog.open) dialog.close();
     },
-    render: (backend, prefs) => {
+    render: (backend, prefs, library) => {
       lastBackend = backend;
+      if (library !== undefined) lastLibrary = library;
       themeSelect.value = prefs.theme;
       langSelect.value = prefs.language;
       headerSelect.value = prefs.header;
-      if (!backend) return;
+      if (!backend) {
+        renderStorageAndPools();
+        return;
+      }
 
       if (backend.platform && backend.platform !== "macos" && !permissionsRemoved) {
         permissionsRemoved = true;
@@ -1244,10 +1613,10 @@ export function createSettingsDialog(
       loginDesc.textContent = backend.autostart_supported ? t("autostartDesc") : t("autostartBlocked");
       autoFallbackToggle.checked = backend.auto;
 
-      daysSelect.value = backend.retention.days ? String(backend.retention.days) : "0";
-      budgetSelect.value = String(backend.retention.max_mb);
       controlSnapToggle.checked = backend.control_snap;
       renderTools(backend);
+      renderRecordingPrefs();
+      renderStorageAndPools();
       const activeColor = (backend.capture_frame_color || "#C7A96B").toUpperCase();
       frameColorPicker.value = /^#[0-9A-F]{6}$/.test(activeColor) ? activeColor : "#C7A96B";
       frameColorChip.style.backgroundColor = frameColorPicker.value;
@@ -1265,6 +1634,7 @@ export function createSettingsDialog(
       accStatusRow.hidden = !showAccWarn;
 
       freeChainToggle.checked = backend.translate.free_chain_enabled;
+      prioritySelect.value = backend.translate.priority || "auto";
       targetLangSelect.value = backend.translate.target_lang || "auto";
       if (document.activeElement !== libreInput) {
         libreInput.value = backend.translate.libre_endpoint ?? "";
@@ -1280,6 +1650,7 @@ export function createSettingsDialog(
         ? t("customApiKeySaved")
         : t("customApiKeyUnset");
       clearKeyBtn.hidden = !backend.translate.has_custom_key;
+      renderTranslateChain();
 
       renderPermissions();
       renderShortcuts(backend);

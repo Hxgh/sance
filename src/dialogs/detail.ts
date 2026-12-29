@@ -1,4 +1,4 @@
-import { bindDialogBackdropClose, formatBytes } from "../kit/panel";
+import { bindDialogBackdropClose, formatBytes, isMacPlatform } from "../kit/panel";
 import type { Translator } from "../app/i18n";
 import { api, mediaUrl } from "../app/transport";
 import type { LibraryEntryView } from "../model/types";
@@ -24,6 +24,18 @@ export interface DetailDialogView {
   getCurrentId: () => string | null;
   setTranslator: (t: Translator) => void;
   dispose: () => void;
+}
+
+const FOLDER_ICON = ["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"] as const;
+
+function formatDuration(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "";
+  const totalSec = Math.floor(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
 const HTTP_URL_RE = /^https?:\/\//i;
@@ -119,6 +131,18 @@ export function createDetailDialog(
   const isRecording = (entry: LibraryEntryView) =>
     entry.media_kind === "mp4" || entry.media_kind === "gif";
   let protectedId: string | null = null;
+  let activeVideo: HTMLVideoElement | null = null;
+  const releaseVideo = () => {
+    if (!activeVideo) return;
+    try {
+      activeVideo.pause();
+      activeVideo.removeAttribute("src");
+      activeVideo.load();
+    } catch {
+      // ignore teardown errors
+    }
+    activeVideo = null;
+  };
   const protect = (id: string | null) => {
     if (protectedId === id) return;
     if (protectedId) void api.setProtectedEntry(protectedId, false).catch(() => {});
@@ -127,8 +151,10 @@ export function createDetailDialog(
   };
 
   dialog.addEventListener("close", () => {
+    releaseVideo();
     protect(null);
     delete bodyEl.dataset.recording;
+    bodyEl.classList.remove("sance-detail-body--single");
     bodyEl.replaceChildren();
     resetPerItemState();
     current = null;
@@ -162,7 +188,10 @@ export function createDetailDialog(
     if (!current) return;
     if (isRecording(current)) {
       void api.copyEntryFile(current.id).then(
-        () => showToast(t("detailCopied")),
+        () => {
+          if (btn) flashIconBtn(btn, ICONS.copy);
+          showToast(t("detailFileCopied"));
+        },
         (err) => showToast(t("actionFailed", { msg: String(err) })),
       );
       return;
@@ -189,12 +218,14 @@ export function createDetailDialog(
 
   const onDialogKeyDown = (e: KeyboardEvent) => {
     if (!dialog.open || !current) return;
-    if (e.key === "ArrowLeft" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const videoFocused =
+      e.target instanceof HTMLVideoElement || document.activeElement?.tagName === "VIDEO";
+    if (!videoFocused && e.key === "ArrowLeft" && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       stepEntry(-1);
       return;
     }
-    if (e.key === "ArrowRight" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (!videoFocused && e.key === "ArrowRight" && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       stepEntry(1);
       return;
@@ -207,11 +238,16 @@ export function createDetailDialog(
       }
       return;
     }
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s" && !isRecording(current) && isImageSource(current.source)) {
+    if (
+      (e.metaKey || e.ctrlKey) &&
+      e.key.toLowerCase() === "s" &&
+      (isRecording(current) || isImageSource(current.source))
+    ) {
       e.preventDefault();
+      const targetRec = isRecording(current);
       void handlers.onSaveAs(current.id).then(
         (saved) => {
-          if (saved) showToast(t("detailSavedPng"));
+          if (saved) showToast(targetRec ? t("detailSavedFile") : t("detailSavedPng"));
         },
         (err) => showToast(t("actionFailed", { msg: String(err) })),
       );
@@ -239,13 +275,34 @@ export function createDetailDialog(
   const renderPreviewCol = (entry: LibraryEntryView): HTMLElement => {
     const col = el("div", "sance-detail-col-left");
     const stage = el("div", "sance-detail-stage");
+    const recording = isRecording(entry);
 
     if (entry.media_kind === "mp4") {
-      const video = el("video", "sance-detail-img is-loaded");
+      releaseVideo();
+      const video = el("video", "sance-detail-video");
       video.controls = true;
-      video.src = mediaUrl("original", entry.id, entry.media_kind);
+      video.preload = "metadata";
+      video.setAttribute("aria-label", t("detailVideoLabel"));
+      video.src = mediaUrl("original", entry.id, "mp4");
+      activeVideo = video;
       stage.append(video);
+    } else if (entry.media_kind === "gif") {
+      releaseVideo();
+      const img = el("img", "sance-detail-img");
+      img.src = mediaUrl("original", entry.id, "gif");
+      img.alt = entry.source_app || t("sourceRecording");
+      const fallback = el("span", "lib-card-fallback", t("previewUnavailable"));
+      fallback.hidden = true;
+      const markLoaded = () => img.classList.add("is-loaded");
+      if (img.complete && img.naturalWidth > 0) markLoaded();
+      else img.onload = markLoaded;
+      img.onerror = () => {
+        img.hidden = true;
+        fallback.hidden = false;
+      };
+      stage.append(img, fallback);
     } else if (isImageSource(entry.source)) {
+      releaseVideo();
       const img = el("img", "sance-detail-img");
       img.src = mediaUrl("original", entry.id, entry.media_kind);
       img.alt = entry.source_app || sourceLabel(t, entry.source);
@@ -264,6 +321,7 @@ export function createDetailDialog(
       };
       stage.append(img, fallback);
     } else if (entry.source === "clipboard_color") {
+      releaseVideo();
       const rawColor = entry.payload?.trim() || "";
       const validColor = safeCssColor(rawColor);
       const swatch = el("div", "sance-detail-swatch");
@@ -271,17 +329,25 @@ export function createDetailDialog(
       const hex = el("span", "sance-detail-hex mono kit-value", rawColor || "—");
       stage.append(el("div", "sance-detail-color", swatch, hex));
     } else {
+      releaseVideo();
       const fullText = (entry.payload ?? entry.ocr_text ?? "").trim();
       stage.append(el("pre", "sance-detail-text mono", fullText || t("sourceClipboardText")));
     }
 
     const parts: string[] = [];
     if (entry.width > 0 && entry.height > 0) parts.push(`${entry.width} × ${entry.height}`);
+    if (recording) {
+      const dur = formatDuration(entry.duration_ms);
+      if (dur) parts.push(dur);
+      if (entry.fps && entry.fps > 0) parts.push(t("detailFps", { fps: entry.fps }));
+    }
     const sz = formatBytes(entry.file_size);
-    if (isImageSource(entry.source) && sz) parts.push(sz);
-    if (entry.transform.rotation !== 0) parts.push(`${entry.transform.rotation}°`);
-    if (entry.opacity < 0.999) {
-      parts.push(t("detailOpacity", { pct: Math.round(entry.opacity * 100) }));
+    if ((recording || isImageSource(entry.source)) && sz) parts.push(sz);
+    if (!recording) {
+      if (entry.transform.rotation !== 0) parts.push(`${entry.transform.rotation}°`);
+      if (entry.opacity < 0.999) {
+        parts.push(t("detailOpacity", { pct: Math.round(entry.opacity * 100) }));
+      }
     }
     const ts = formatTimestamp(entry.created_at);
     if (ts) parts.push(ts);
@@ -503,8 +569,13 @@ export function createDetailDialog(
       pagerCount.textContent = `${idx + 1} / ${entries.length}`;
     }
 
-    titleEl.textContent = entry.source_app || sourceLabel(t, entry.source);
+    titleEl.textContent = entry.source_app || (recording ? t("sourceRecording") : sourceLabel(t, entry.source));
     badgesEl.replaceChildren();
+    if (recording) {
+      badgesEl.append(
+        el("span", "kit-badge mono", entry.media_kind === "gif" ? t("badgeGif") : t("badgeMp4")),
+      );
+    }
     if (entry.is_pinned) badgesEl.append(el("span", "kit-badge", t("badgePinned")));
     if (entry.is_saved) badgesEl.append(el("span", "kit-badge", t("badgeSaved")));
     if (entry.click_through) badgesEl.append(el("span", "kit-badge", t("badgeClickThrough")));
@@ -514,14 +585,16 @@ export function createDetailDialog(
     badgesEl.append(expiryBadge);
 
     if (recording) {
+      bodyEl.classList.add("sance-detail-body--single");
       if (bodyEl.dataset.recording !== entry.id) {
-        const preview = renderPreviewCol(entry);
-        preview.style.gridColumn = "1 / -1";
-        bodyEl.replaceChildren(preview);
+        releaseVideo();
+        bodyEl.replaceChildren(renderPreviewCol(entry));
         bodyEl.dataset.recording = entry.id;
       }
     } else {
+      releaseVideo();
       delete bodyEl.dataset.recording;
+      bodyEl.classList.remove("sance-detail-body--single");
       const rightCol = el("div", "sance-detail-col-right");
       const qrPanel = renderQrPanel(entry);
       if (qrPanel) rightCol.append(qrPanel);
@@ -531,55 +604,93 @@ export function createDetailDialog(
     }
 
     leftActions.replaceChildren();
-    const primaryLabel =
-      entry.is_pinned && entry.click_through
-        ? t("detailRestoreInteractive")
-        : entry.is_pinned
-          ? t("detailLocatePin")
-          : t("detailRepin");
-    const primaryIcon =
-      entry.is_pinned && entry.click_through
-        ? svgIcon([...ICONS.pointer])
-        : svgIcon([...ICONS.pin], "0 0 24 24", entry.is_pinned);
-    const primaryBtn = el("button", "kit-btn primary sance-detail-primary", primaryIcon, primaryLabel);
-    primaryBtn.type = "button";
-    primaryBtn.onclick = () => {
-      if (entry.is_pinned && entry.click_through) {
-        void handlers.onRestoreInteractive();
-      } else {
-        void handlers.onPin(entry.id);
-      }
-    };
+    if (recording) {
+      const copyFileBtn = el(
+        "button",
+        "kit-btn primary sance-detail-primary",
+        svgIcon([...ICONS.copy]),
+        t("detailCopyFile"),
+      );
+      copyFileBtn.type = "button";
+      copyFileBtn.onclick = () => copyCurrentPrimary();
 
-    const saveBtn = makePanelIconBtn(
-      ICONS.bookmark,
-      entry.is_saved ? t("unsaveEntry") : t("saveEntry"),
-      entry.is_saved ? "is-active sance-foot-icon" : "sance-foot-icon",
-      entry.is_saved,
-    );
-    saveBtn.onclick = () => void handlers.onToggleSaved(entry.id);
-
-    const copyBtn = makePanelIconBtn(
-      ICONS.copy,
-      recording ? t("detailCopyFile") : isImg ? t("detailCopyImage") : t("detailCopyText"),
-      "sance-foot-icon",
-    );
-    copyBtn.onclick = () => copyCurrentPrimary(copyBtn);
-
-    if (!recording) leftActions.append(primaryBtn);
-    leftActions.append(saveBtn, copyBtn);
-
-    if (isImg && !recording) {
-      const savePngBtn = makePanelIconBtn(ICONS.download, t("detailSavePng"), "sance-foot-icon");
-      savePngBtn.onclick = () => {
+      const saveAsBtn = makePanelIconBtn(ICONS.download, t("detailSaveAs"), "sance-foot-icon");
+      saveAsBtn.onclick = () => {
         void handlers.onSaveAs(entry.id).then(
           (saved) => {
-            if (saved) showToast(t("detailSavedPng"));
+            if (saved) showToast(t("detailSavedFile"));
           },
           (err) => showToast(t("actionFailed", { msg: String(err) })),
         );
       };
-      leftActions.append(savePngBtn);
+
+      const revealLabel = isMacPlatform() ? t("detailRevealFinder") : t("detailRevealExplorer");
+      const revealBtn = makePanelIconBtn(FOLDER_ICON, revealLabel, "sance-foot-icon");
+      revealBtn.onclick = () => {
+        void api.revealEntryFile(entry.id).catch((err) => {
+          showToast(t("actionFailed", { msg: String(err) }));
+        });
+      };
+
+      const saveBtn = makePanelIconBtn(
+        ICONS.bookmark,
+        entry.is_saved ? t("unsaveEntry") : t("saveEntry"),
+        entry.is_saved ? "is-active sance-foot-icon" : "sance-foot-icon",
+        entry.is_saved,
+      );
+      saveBtn.onclick = () => void handlers.onToggleSaved(entry.id);
+
+      leftActions.append(copyFileBtn, saveAsBtn, revealBtn, saveBtn);
+    } else {
+      const primaryLabel =
+        entry.is_pinned && entry.click_through
+          ? t("detailRestoreInteractive")
+          : entry.is_pinned
+            ? t("detailLocatePin")
+            : t("detailRepin");
+      const primaryIcon =
+        entry.is_pinned && entry.click_through
+          ? svgIcon([...ICONS.pointer])
+          : svgIcon([...ICONS.pin], "0 0 24 24", entry.is_pinned);
+      const primaryBtn = el("button", "kit-btn primary sance-detail-primary", primaryIcon, primaryLabel);
+      primaryBtn.type = "button";
+      primaryBtn.onclick = () => {
+        if (entry.is_pinned && entry.click_through) {
+          void handlers.onRestoreInteractive();
+        } else {
+          void handlers.onPin(entry.id);
+        }
+      };
+
+      const saveBtn = makePanelIconBtn(
+        ICONS.bookmark,
+        entry.is_saved ? t("unsaveEntry") : t("saveEntry"),
+        entry.is_saved ? "is-active sance-foot-icon" : "sance-foot-icon",
+        entry.is_saved,
+      );
+      saveBtn.onclick = () => void handlers.onToggleSaved(entry.id);
+
+      const copyBtn = makePanelIconBtn(
+        ICONS.copy,
+        isImg ? t("detailCopyImage") : t("detailCopyText"),
+        "sance-foot-icon",
+      );
+      copyBtn.onclick = () => copyCurrentPrimary(copyBtn);
+
+      leftActions.append(primaryBtn, saveBtn, copyBtn);
+
+      if (isImg) {
+        const savePngBtn = makePanelIconBtn(ICONS.download, t("detailSavePng"), "sance-foot-icon");
+        savePngBtn.onclick = () => {
+          void handlers.onSaveAs(entry.id).then(
+            (saved) => {
+              if (saved) showToast(t("detailSavedPng"));
+            },
+            (err) => showToast(t("actionFailed", { msg: String(err) })),
+          );
+        };
+        leftActions.append(savePngBtn);
+      }
     }
 
     const delBtn = makePanelIconBtn(
@@ -636,6 +747,8 @@ export function createDetailDialog(
       if (dialog.open && current) redraw();
     },
     dispose: () => {
+      releaseVideo();
+      protect(null);
       dialog.removeEventListener("keydown", onDialogKeyDown);
       stopBackdrop();
       if (toastTimer !== null) window.clearTimeout(toastTimer);

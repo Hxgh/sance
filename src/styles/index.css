@@ -163,6 +163,21 @@ body {
   outline-offset: -1px;
 }
 
+.sance-app-filter {
+  width: auto;
+  min-width: 112px;
+  max-width: 184px;
+  height: 32px;
+  flex: 0 1 auto;
+}
+.sance-app-filter select {
+  height: 32px;
+  padding: 0 26px 0 9px;
+  background: var(--kit-card);
+  border-color: var(--kit-border);
+  font-size: 12px;
+}
+
 .lib-restore-btn {
   display: inline-flex;
   align-items: center;
@@ -473,6 +488,27 @@ body {
   padding: 1px 5px;
   white-space: nowrap;
 }
+.lib-card-media-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  color: var(--kit-text);
+  background: var(--kit-card);
+  border: 1px solid var(--kit-edge);
+  border-radius: 5px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+.lib-card-media-badge > svg {
+  width: 9px;
+  height: 9px;
+  fill: currentColor;
+  stroke: none;
+  flex: none;
+}
 
 .lib-card-meta {
   display: flex;
@@ -669,6 +705,9 @@ body {
   overscroll-behavior: contain;
   background: var(--kit-bg);
 }
+.sance-detail-body--single {
+  grid-template-columns: minmax(0, 1fr);
+}
 .sance-detail-col-left {
   display: flex;
   flex-direction: column;
@@ -687,6 +726,25 @@ body {
   background: var(--kit-subtle);
   overflow: hidden;
   padding: 12px;
+}
+.sance-detail-body--single .sance-detail-stage {
+  min-height: 280px;
+  max-height: min(500px, 64dvh);
+  padding: 8px;
+}
+.sance-detail-video {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  max-height: min(480px, 60dvh);
+  object-fit: contain;
+  border-radius: 6px;
+  background: var(--kit-bg);
+  outline: none;
+}
+.sance-detail-video:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--kit-text) 38%, transparent);
+  outline-offset: 2px;
 }
 .sance-detail-img {
   max-width: 100%;
@@ -857,6 +915,92 @@ body {
 .kit-group .kit-row.sance-row-stack {
   grid-template-columns: minmax(0, 1fr);
   row-gap: 8px;
+}
+.sance-pool-heading {
+  margin: 16px 0 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--kit-muted);
+}
+.sance-storage-grid {
+  display: flex;
+  flex-direction: column;
+  border-radius: 8px;
+  border: 1px solid var(--kit-border);
+  background: var(--kit-subtle);
+  overflow: hidden;
+}
+.sance-storage-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 11px;
+  font-size: 12px;
+}
+.sance-storage-line + .sance-storage-line {
+  border-top: 1px solid var(--kit-border);
+}
+.sance-storage-name {
+  color: var(--kit-muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.sance-storage-val {
+  color: var(--kit-text);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sance-storage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.sance-storage-actions .kit-btn {
+  height: 32px;
+}
+
+.sance-chain-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.sance-chain-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--kit-border);
+  background: var(--kit-subtle);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--kit-text);
+  white-space: nowrap;
+}
+.sance-chain-num {
+  color: var(--kit-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.sance-chain-arrow {
+  color: var(--kit-faint);
+  font-size: 11px;
+  user-select: none;
+}
+.sance-chain-cooldown {
+  padding: 0 5px;
+  height: 18px;
+  font-size: 10px;
+}
+.sance-chain-note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--kit-muted);
 }
 .sance-inline-field {
   display: flex;
