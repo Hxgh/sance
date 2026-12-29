@@ -114,6 +114,16 @@ static id clipboard(NSDictionary *args, NSData *bytes) {
     }
     return @YES;
 }
+BOOL SNOpenPrivacyPane(NSString *pane) {
+    NSURL *url = [NSURL URLWithString:[@"x-apple.systempreferences:com.apple.preference.security?Privacy_"
+                                          stringByAppendingString:pane]];
+    return [NSWorkspace.sharedWorkspace openURL:url];
+}
+
+static BOOL hasAccessibility(void) {
+    return AXIsProcessTrusted() || CGPreflightPostEventAccess();
+}
+
 static id mainCall(NSDictionary *a, NSData *bytes) {
     NSString *op = a[@"op"];
     if ([op hasPrefix:@"capture"])
@@ -139,22 +149,25 @@ static id mainCall(NSDictionary *a, NSData *bytes) {
     }
     if ([op isEqual:@"permissions"])
         return @{
-            @"screen_capture" : @(CGPreflightScreenCaptureAccess() || SNIsScreenCaptureVerified()),
-            @"accessibility" : @(AXIsProcessTrusted())
+            @"screen_capture" : @(SNHasScreenCapturePermission()),
+            @"accessibility" : @(hasAccessibility())
         };
     if ([op isEqual:@"ax"]) {
+        if (hasAccessibility())
+            return @YES;
         AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)
                                           @{(__bridge id)kAXTrustedCheckOptionPrompt : @YES});
-        return @YES;
+        if (hasAccessibility())
+            return @YES;
+        SNOpenPrivacyPane(@"Accessibility");
+        return @NO;
     }
     if ([op isEqual:@"settings"]) {
         NSString *pane =
             @{@"screen_capture" : @"ScreenCapture", @"accessibility" : @"Accessibility"}[a[@"pane"]];
         if (!pane)
             return SNError(@"invalid_pane");
-        NSURL *url = [NSURL URLWithString:[@"x-apple.systempreferences:com.apple.preference.security?Privacy_"
-                                              stringByAppendingString:pane]];
-        return [NSWorkspace.sharedWorkspace openURL:url] ? @YES : SNError(@"open_settings");
+        return SNOpenPrivacyPane(pane) ? @YES : SNError(@"open_settings");
     }
     return SNError(@"unknown_operation");
 }
@@ -182,7 +195,7 @@ char *sn_call(const char *json, const uint8_t *bytes, size_t count) {
           }
         };
         if ([args[@"op"] isEqual:@"secret"] || [args[@"op"] isEqual:@"recognize"] ||
-            [args[@"op"] isEqual:@"screen"] || NSThread.isMainThread)
+            [args[@"op"] isEqual:@"screen"] || [args[@"op"] isEqual:@"permissions"] || NSThread.isMainThread)
             invoke();
         else
             dispatch_sync(dispatch_get_main_queue(), invoke);

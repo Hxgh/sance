@@ -9,8 +9,32 @@ static _Atomic BOOL gScreenCaptureVerified = NO;
 BOOL SNIsScreenCaptureVerified(void) { return atomic_load(&gScreenCaptureVerified); }
 void SNMarkScreenCaptureVerified(BOOL verified) { atomic_store(&gScreenCaptureVerified, verified); }
 
+static NSArray *onScreenWindows(void) {
+    return CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+}
+
+BOOL SNHasScreenCapturePermission(void) {
+    if (CGPreflightScreenCaptureAccess() || SNIsScreenCaptureVerified())
+        return YES;
+
+    // Other apps' titles are redacted without access. Never cache this passive signal.
+    NSArray *excluded = @[ @"Window Server", @"Dock", @"Control Center", @"Notification Center",
+                           @"Spotlight", @"SystemUIServer", @"loginwindow" ];
+    for (NSDictionary *w in onScreenWindows()) {
+        NSString *owner = w[(__bridge id)kCGWindowOwnerName];
+        NSString *title = w[(__bridge id)kCGWindowName];
+        if ([w[(__bridge id)kCGWindowLayer] intValue] == 0 &&
+            [w[(__bridge id)kCGWindowOwnerPID] intValue] != getpid() &&
+            [w[(__bridge id)kCGWindowAlpha] doubleValue] > 0.01 &&
+            ![excluded containsObject:owner] && title.length > 0)
+            return YES;
+    }
+    return NO;
+}
+
 id SNRequestScreenCapture(void) {
-    if (CGPreflightScreenCaptureAccess()) {
+    if (SNHasScreenCapturePermission()) {
         SNMarkScreenCaptureVerified(YES);
         return @YES;
     }
@@ -28,18 +52,22 @@ id SNRequestScreenCapture(void) {
                                    }
                                    dispatch_semaphore_signal(sem);
                                  }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2500 * NSEC_PER_MSEC)));
-    if (granted) {
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2000 * NSEC_PER_MSEC)) == 0 &&
+        granted) {
         SNMarkScreenCaptureVerified(YES);
+        return @YES;
     }
-    return @(granted || CGPreflightScreenCaptureAccess());
+    if (SNHasScreenCapturePermission())
+        return @YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      SNOpenPrivacyPane(@"ScreenCapture");
+    });
+    return @NO;
 }
 
 static NSArray *windows(void) {
-    NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
     NSMutableArray *result = [NSMutableArray array];
-    for (NSDictionary *w in list) {
+    for (NSDictionary *w in onScreenWindows()) {
         NSNumber *pid = w[(__bridge id)kCGWindowOwnerPID];
         CGRect r;
         if (pid.intValue == getpid() || [w[(__bridge id)kCGWindowAlpha] doubleValue] <= 0.01 ||
@@ -113,6 +141,8 @@ static NSData *pixels(CGImageRef image) {
                                            ([error.domain isEqualToString:SCStreamErrorDomain] &&
                                             error.code == SCStreamErrorUserDeclined) ||
                                            !CGPreflightScreenCaptureAccess();
+                                       if (denied)
+                                           SNMarkScreenCaptureVerified(NO);
                                        NSString *reason =
                                            denied ? @"permission_denied:screen_capture"
                                                   : (error.localizedDescription ?: @"no_displays");

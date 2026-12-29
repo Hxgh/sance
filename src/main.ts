@@ -146,6 +146,27 @@ const renderBackend = () => {
   updateDialog.render(backend.update, backend.current_version);
 };
 
+const applyBackendSnapshot = (next: AppSnapshot | null) => {
+  if (!next) return;
+  const prevUpdate = backend ? backend.update : pendingUpdate;
+  backend = prevUpdate ? { ...next, update: prevUpdate } : next;
+  renderBackend();
+};
+
+const checkPermissionsLive = async (silent: boolean) => {
+  try {
+    const next = await api.checkPermissions();
+    applyBackendSnapshot(next);
+  } catch (err) {
+    if (!silent) throw err;
+  }
+};
+
+const authorizePermissionLive = async (permission: "screen_capture" | "accessibility") => {
+  const next = await api.authorizePermission(permission);
+  applyBackendSnapshot(next);
+};
+
 const openSystemSettingsPane = (pane: "screen_capture" | "accessibility") => {
   void api.openSystemSettings(pane).catch(() => {});
 };
@@ -320,7 +341,12 @@ const settingsDialog = createSettingsDialog(t, {
       })
       .catch(() => {});
   },
+  onCheckPermissions: checkPermissionsLive,
+  onAuthorizePermission: authorizePermissionLive,
   onOpenSystemSettings: openSystemSettingsPane,
+  onRelaunch: () => {
+    void api.relaunchApp().catch(() => {});
+  },
   onSaveTranslate: async (freeChain, kind, endpoint, libreEndpoint, targetLang) => {
     const next = await api.setTranslateConfig(
       freeChain,
@@ -390,18 +416,9 @@ const libraryView = createLibraryView(t, {
       .then(() => refreshLibrary())
       .catch(() => {});
   },
-  onRequestScreenPermission: () => {
-    void api
-      .requestScreenCapturePermission()
-      .then((next) => {
-        backend = next;
-        renderBackend();
-      })
-      .catch(() => {});
-  },
-  onOpenSystemSettings: openSystemSettingsPane,
-  onRelaunch: () => {
-    void api.relaunchApp().catch(() => {});
+  onOpenPermissions: () => {
+    settingsDialog.render(backend, prefs);
+    settingsDialog.open("sec-permissions");
   },
 });
 
@@ -468,24 +485,13 @@ const unlistenShortcut = onShortcutTrigger(() => {
   refreshLibrary();
 });
 
-const refreshBackendState = () => {
-  void api
-    .getState()
-    .then((next) => {
-      if (!next) return;
-      const prevUpdate = backend ? backend.update : pendingUpdate;
-      backend = prevUpdate ? { ...next, update: prevUpdate } : next;
-      renderBackend();
-    })
-    .catch(() => {});
-};
-
 const onWindowFocus = () => {
   if (
+    !settingsDialog.dialog.open &&
     backend?.platform === "macos" &&
     (!backend.permissions?.screen_capture || !backend.permissions?.accessibility)
   ) {
-    refreshBackendState();
+    void checkPermissionsLive(true);
   }
 };
 window.addEventListener("focus", onWindowFocus);
@@ -493,7 +499,7 @@ window.addEventListener("focus", onWindowFocus);
 const unlistenLibrary = onLibraryChanged(() => {
   refreshLibrary();
   if (backend?.platform === "macos" && !backend.permissions?.screen_capture) {
-    refreshBackendState();
+    void checkPermissionsLive(true);
   }
 });
 

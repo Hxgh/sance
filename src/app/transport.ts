@@ -75,10 +75,9 @@ export const api = {
     }),
   setTranslateApiKey: (apiKey: string) =>
     invoke<AppSnapshot>("set_translate_api_key", { apiKey }),
-  requestScreenCapturePermission: () =>
-    invoke<AppSnapshot>("request_screen_capture_permission"),
-  requestAccessibilityPermission: () =>
-    invoke<AppSnapshot>("request_accessibility_permission"),
+  checkPermissions: () => invoke<AppSnapshot>("check_permissions"),
+  authorizePermission: (permission: "screen_capture" | "accessibility") =>
+    invoke<AppSnapshot>("authorize_permission", { permission }),
   openSystemSettings: (pane: "screen_capture" | "accessibility") =>
     invoke<void>("open_system_settings", { pane }),
   relaunchApp: () => invoke<void>("relaunch_app"),

@@ -548,10 +548,14 @@ pub fn handle_run_event(app: &AppHandle, event: &RunEvent) {
     }
 }
 
-async fn make_snapshot(app: &AppHandle, ctx: &DesktopCtx) -> AppSnapshot {
+async fn make_snapshot(app: &AppHandle, ctx: &DesktopCtx) -> Result<AppSnapshot, String> {
+    let platform = ctx.platform.clone();
+    let permissions = tauri::async_runtime::spawn_blocking(move || platform.permissions())
+        .await
+        .map_err(|_| "permission_check_failed")?;
     let prefs = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let update = ctx.updater.snapshot().await;
-    AppSnapshot {
+    Ok(AppSnapshot {
         tray: prefs.tray,
         auto: prefs.auto,
         login: prefs.login,
@@ -573,10 +577,10 @@ async fn make_snapshot(app: &AppHandle, ctx: &DesktopCtx) -> AppSnapshot {
             max_mb: prefs.max_mb,
         },
         control_snap: prefs.control_snap,
-        permissions: ctx.platform.permissions(),
+        permissions,
         translate: prefs.translate,
         update,
-    }
+    })
 }
 
 fn library_snapshot(
@@ -598,7 +602,7 @@ fn library_snapshot(
 
 #[tauri::command]
 pub async fn get_state(app: AppHandle, ctx: State<'_, DesktopCtx>) -> Result<AppSnapshot, String> {
-    Ok(make_snapshot(&app, &ctx).await)
+    make_snapshot(&app, &ctx).await
 }
 
 #[tauri::command]
@@ -626,7 +630,7 @@ pub async fn set_tray(
         save_prefs(&ctx.prefs_path, &guard);
     }
     refresh_tray(&app, &ctx);
-    Ok(make_snapshot(&app, &ctx).await)
+    make_snapshot(&app, &ctx).await
 }
 
 #[tauri::command]
@@ -640,7 +644,7 @@ pub async fn set_auto_fallback(
         guard.auto = enabled;
         save_prefs(&ctx.prefs_path, &guard);
     }
-    Ok(make_snapshot(&app, &ctx).await)
+    make_snapshot(&app, &ctx).await
 }
 
 #[tauri::command]
@@ -656,7 +660,7 @@ pub async fn set_login(
         guard.login = actual;
         save_prefs(&ctx.prefs_path, &guard);
     }
-    Ok(make_snapshot(&app, &ctx).await)
+    make_snapshot(&app, &ctx).await
 }
 
 #[tauri::command]
@@ -696,7 +700,7 @@ pub async fn set_header(
         guard.header = normalized.to_owned();
         save_prefs(&ctx.prefs_path, &guard);
     }
-    Ok(make_snapshot(&app, &ctx).await)
+    make_snapshot(&app, &ctx).await
 }
 
 #[tauri::command]
@@ -741,7 +745,7 @@ pub async fn set_shortcut(
         update_pref_key(&mut guard, action, status.active.clone());
         save_prefs(&ctx.prefs_path, &guard);
     }
-    Ok(make_snapshot(&app, &ctx).await)
+    make_snapshot(&app, &ctx).await
 }
 
 #[tauri::command]
@@ -756,7 +760,7 @@ pub async fn restore_default_shortcut(
         update_pref_key(&mut guard, action, status.active.clone());
         save_prefs(&ctx.prefs_path, &guard);
     }
-    Ok(make_snapshot(&app, &ctx).await)
+    make_snapshot(&app, &ctx).await
 }
 
 #[tauri::command]
@@ -834,7 +838,7 @@ pub async fn set_retention(
         Ok(())
     })
     .await?;
-    Ok(make_snapshot(&app, &ctx).await)
+    make_snapshot(&app, &ctx).await
 }
 fn tray_entries(lang: &str, recent: &[HistoryEntry], through: usize) -> Vec<TrayEntry> {
     let zh = lang.starts_with("zh");
@@ -1725,6 +1729,32 @@ pub async fn translate_entry(
     view(&app.state::<DesktopCtx>(), &id)
 }
 #[tauri::command]
+pub async fn check_permissions(
+    app: AppHandle,
+    ctx: State<'_, DesktopCtx>,
+) -> Result<AppSnapshot, String> {
+    make_snapshot(&app, &ctx).await
+}
+
+#[tauri::command]
+pub async fn authorize_permission(
+    app: AppHandle,
+    ctx: State<'_, DesktopCtx>,
+    permission: String,
+) -> Result<AppSnapshot, String> {
+    let platform = ctx.platform.clone();
+    let request = match permission.as_str() {
+        "screen_capture" => NativePlatform::request_screen_capture,
+        "accessibility" => NativePlatform::request_accessibility,
+        _ => return Err("invalid_permission".into()),
+    };
+    tauri::async_runtime::spawn_blocking(move || request(&platform))
+        .await
+        .map_err(|_| "permission_request_failed")??;
+    check_permissions(app, ctx).await
+}
+
+#[tauri::command]
 pub async fn request_screen_capture_permission(
     app: AppHandle,
     ctx: State<'_, DesktopCtx>,
@@ -1733,7 +1763,7 @@ pub async fn request_screen_capture_permission(
     tauri::async_runtime::spawn_blocking(move || platform.request_screen_capture())
         .await
         .map_err(|_| "permission_request_failed".to_owned())??;
-    Ok(make_snapshot(&app, &ctx).await)
+    make_snapshot(&app, &ctx).await
 }
 #[tauri::command]
 pub fn relaunch_app(app: AppHandle, ctx: State<'_, DesktopCtx>) -> Result<(), String> {
@@ -1791,7 +1821,7 @@ pub async fn request_accessibility_permission(
     ctx: State<'_, DesktopCtx>,
 ) -> Result<AppSnapshot, String> {
     ctx.platform.request_accessibility()?;
-    Ok(make_snapshot(&app, &ctx).await)
+    make_snapshot(&app, &ctx).await
 }
 #[tauri::command]
 pub async fn open_system_settings(ctx: State<'_, DesktopCtx>, pane: String) -> Result<(), String> {
@@ -1814,7 +1844,7 @@ pub async fn set_translate_api_key(
         prefs.translate.has_custom_key = !key.is_empty();
         save_prefs(&ctx.prefs_path, &prefs);
     }
-    Ok(make_snapshot(&app, &ctx).await)
+    make_snapshot(&app, &ctx).await
 }
 fn endpoint(raw: &str) -> Result<String, String> {
     if raw.trim().is_empty() {
@@ -1835,7 +1865,7 @@ pub async fn set_control_snap(
         guard.control_snap = enabled;
         save_prefs(&ctx.prefs_path, &guard);
     }
-    Ok(make_snapshot(&app, &ctx).await)
+    make_snapshot(&app, &ctx).await
 }
 
 #[tauri::command]
@@ -1859,7 +1889,7 @@ pub async fn set_translate_config(
         guard.translate.target_lang = target_lang.trim().into();
         save_prefs(&ctx.prefs_path, &guard);
     }
-    Ok(make_snapshot(&app, &ctx).await)
+    make_snapshot(&app, &ctx).await
 }
 
 #[tauri::command]

@@ -36,6 +36,8 @@ CGImageRef SNImage(NSDictionary *args, NSData *bytes) CF_RETURNS_RETAINED;
 id SNRecognize(NSDictionary *args, NSData *bytes);
 id SNCapture(NSDictionary *args);
 BOOL SNIsScreenCaptureVerified(void);
+BOOL SNHasScreenCapturePermission(void);
+BOOL SNOpenPrivacyPane(NSString *pane);
 void SNMarkScreenCaptureVerified(BOOL verified);
 id SNRequestScreenCapture(void);
 id SNPin(NSDictionary *args, NSData *bytes);

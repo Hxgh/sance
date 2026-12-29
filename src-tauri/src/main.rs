@@ -82,6 +82,8 @@ fn main() {
             desktop::run_entry_ocr,
             desktop::translate_entry,
             desktop::set_translate_api_key,
+            desktop::check_permissions,
+            desktop::authorize_permission,
             desktop::request_screen_capture_permission,
             desktop::request_accessibility_permission,
             desktop::open_system_settings,

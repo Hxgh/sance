@@ -35,9 +35,7 @@ export function createLibraryView(
     onToggleSaved: (id: string) => void;
     onDelete: (id: string) => void;
     onRestoreInteractive: () => void;
-    onRequestScreenPermission: () => void;
-    onOpenSystemSettings: (pane: "screen_capture" | "accessibility") => void;
-    onRelaunch: () => void;
+    onOpenPermissions: () => void;
   },
 ): LibraryView {
   let t = initialT;
@@ -114,17 +112,9 @@ export function createLibraryView(
     ) {
       return null;
     }
-    const grantBtn = el("button", "kit-btn", t("grantPermission"));
-    grantBtn.type = "button";
-    grantBtn.onclick = () => handlers.onRequestScreenPermission();
-
-    const openBtn = el("button", "kit-btn ghost", t("openSystemSettings"));
-    openBtn.type = "button";
-    openBtn.onclick = () => handlers.onOpenSystemSettings("screen_capture");
-
-    const relaunchBtn = el("button", "kit-btn ghost", t("relaunchApp"));
-    relaunchBtn.type = "button";
-    relaunchBtn.onclick = () => handlers.onRelaunch();
+    const viewBtn = el("button", "kit-btn", t("viewPermissions"));
+    viewBtn.type = "button";
+    viewBtn.onclick = () => handlers.onOpenPermissions();
 
     const icon = svgIcon([
       "M12 9v4",
@@ -134,10 +124,10 @@ export function createLibraryView(
 
     return el(
       "div",
-      "lib-perm-banner",
+      "lib-perm-notice",
       icon,
-      el("span", "lib-perm-text", t("screenPermBanner")),
-      el("div", "lib-perm-actions", grantBtn, openBtn, relaunchBtn),
+      el("span", "lib-perm-notice-text", t("screenPermNotice")),
+      viewBtn,
     );
   };
 

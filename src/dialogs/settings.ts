@@ -60,7 +60,10 @@ export function createSettingsDialog(
     onRetentionChange: (days: number | null, maxMb: number) => void;
     onClearUnpinned: () => void;
     onControlSnapChange: (enabled: boolean) => void;
+    onCheckPermissions: (silent: boolean) => Promise<void>;
+    onAuthorizePermission: (permission: "screen_capture" | "accessibility") => Promise<void>;
     onOpenSystemSettings: (pane: "screen_capture" | "accessibility") => void;
+    onRelaunch: () => void;
     onSaveTranslate: (
       freeChain: boolean,
       kind: CustomTranslateKind,
@@ -78,6 +81,9 @@ export function createSettingsDialog(
   let lastBackend: AppSnapshot | null = null;
   let recordingAction: ShortcutAction | null = null;
   let toastTimer: number | null = null;
+  let delayedPermChecks: number[] = [];
+  let permissionsRemoved = false;
+  const attemptedPermissions = new Set<"screen_capture" | "accessibility">();
   const shortcutFeedback = new Map<ShortcutAction, { tone: string; text: string }>();
 
   const titleEl = el("strong", "", t("settings"));
@@ -117,6 +123,10 @@ export function createSettingsDialog(
   const navShortcuts = makeNavBtn("sec-shortcuts", ["M2 6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z", "M7 16h10", "M7 10h2", "M11 10h2", "M15 10h2"]);
   const navLibrary = makeNavBtn("sec-library", ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "m3 16 5-5 4 4 3-3 6 6"]);
   const navTranslate = makeNavBtn("sec-translate", ["m5 8 6 6", "m4 14 6-6 2-3", "M2 5h12", "M7 2h1", "m22 22-5-10-5 10", "M14 18h6"]);
+  const navPermissions = makeNavBtn("sec-permissions", [
+    "M12 2 4 5v6q0 7 8 11 8-4 8-11V5Z",
+    "m8.5 11.5 2.5 2.5 4.5-5",
+  ]);
   const infoCircle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
   infoCircle.setAttribute("cx", "12");
   infoCircle.setAttribute("cy", "12");
@@ -131,6 +141,7 @@ export function createSettingsDialog(
     navShortcuts.btn,
     navLibrary.btn,
     navTranslate.btn,
+    navPermissions.btn,
     navUpdates.btn,
   );
   nav.setAttribute("aria-label", "Settings sections");
@@ -361,10 +372,12 @@ export function createSettingsDialog(
   controlSnapToggle.onchange = () => handlers.onControlSnapChange(controlSnapToggle.checked);
 
   const accStatusText = el("span", "sance-warn-text");
-  const accOpenBtn = el("button", "kit-btn ghost sance-btn-xs", "");
+  const accOpenBtn = el("button", "kit-btn ghost sance-link-btn", "");
   accOpenBtn.type = "button";
-  accOpenBtn.onclick = () => handlers.onOpenSystemSettings("accessibility");
-  const accStatusRow = el("div", "sance-row-status", accStatusText, accOpenBtn);
+  accOpenBtn.onclick = () => {
+    if (!permissionsRemoved) navPermissions.btn.click();
+  };
+  const accStatusRow = el("div", "sance-row-status", accStatusText, el("span", "", "·"), accOpenBtn);
   accStatusRow.hidden = true;
 
   const secLibraryTitle = el("h2", "");
@@ -551,7 +564,151 @@ export function createSettingsDialog(
   );
   secTranslate.id = "sec-translate";
 
-  // --- Section 6: About & Updates ---
+  // --- Section 6: Permissions ---
+  const secPermissionsTitleText = el("span", "");
+  const permCheckBtn = el("button", "kit-btn ghost", "");
+  permCheckBtn.id = "checkPermissions";
+  permCheckBtn.type = "button";
+  const secPermissionsTitle = el("h2", "", secPermissionsTitleText, permCheckBtn);
+
+  const makePermRow = (key: "screen_capture" | "accessibility") => {
+    const label = el("div", "");
+    const desc = el("p", "");
+    const state = el("span", "permission-state");
+    const btn = el("button", "kit-btn", "");
+    btn.type = "button";
+    const row = el(
+      "div",
+      "kit-row",
+      el("div", "", label, desc),
+      el("div", "", state, btn),
+    );
+    row.id = `perm-${key}`;
+    return { key, label, desc, state, btn, row };
+  };
+
+  const permScreenRow = makePermRow("screen_capture");
+  const permAccRow = makePermRow("accessibility");
+  const permRows = [permScreenRow, permAccRow];
+
+  const permHintText = el("p", "perm-hint-text");
+  const permRelaunchBtn = el("button", "kit-btn sance-btn-xs", "");
+  permRelaunchBtn.type = "button";
+  permRelaunchBtn.onclick = () => handlers.onRelaunch();
+  const permHint = el("div", "perm-hint", permHintText, permRelaunchBtn);
+  permHint.id = "permissionHint";
+  permHint.hidden = true;
+
+  const secPermissions = el(
+    "section",
+    "",
+    secPermissionsTitle,
+    el("div", "kit-group", permScreenRow.row, permAccRow.row),
+    permHint,
+  );
+  secPermissions.id = "sec-permissions";
+
+  const clearDelayedPermChecks = () => {
+    delayedPermChecks.forEach((id) => window.clearTimeout(id));
+    delayedPermChecks = [];
+  };
+
+  const schedulePermRechecks = () => {
+    clearDelayedPermChecks();
+    delayedPermChecks = [250, 900, 1800].map((delay) =>
+      window.setTimeout(() => {
+        if (dialog.open && !permissionsRemoved) {
+          void handlers.onCheckPermissions(true).catch(() => {});
+        }
+      }, delay),
+    );
+  };
+
+  const triggerPermRecheck = () => {
+    if (dialog.open && !permissionsRemoved) {
+      void handlers.onCheckPermissions(true).catch(() => {});
+      schedulePermRechecks();
+    }
+  };
+
+  const renderPermissions = () => {
+    if (permissionsRemoved) return;
+    const perms = lastBackend?.permissions;
+    for (const row of permRows) {
+      const granted = perms ? perms[row.key] : undefined;
+      if (granted === true) {
+        attemptedPermissions.delete(row.key);
+      }
+      if (granted === undefined) {
+        row.state.textContent = t("permPending");
+        delete row.state.dataset.tone;
+      } else if (granted) {
+        row.state.textContent = t("permGranted");
+        delete row.state.dataset.tone;
+      } else {
+        row.state.textContent = t("permInactive");
+        row.state.dataset.tone = "warn";
+      }
+      row.btn.hidden = granted === true;
+      row.btn.disabled = granted === undefined;
+      const btnText = attemptedPermissions.has(row.key)
+        ? t("permOpenSettings")
+        : t("permAuthorize");
+      row.btn.textContent = btnText;
+      row.btn.setAttribute("aria-label", `${row.label.textContent} · ${btnText}`);
+    }
+
+    if (perms && !perms.screen_capture) {
+      permHintText.textContent = t("permHintScreenMissing");
+      permHint.hidden = false;
+    } else if (
+      perms &&
+      perms.screen_capture &&
+      !perms.accessibility &&
+      lastBackend?.control_snap
+    ) {
+      permHintText.textContent = t("permHintAccessibilityMissing");
+      permHint.hidden = false;
+    } else {
+      permHintText.textContent = "";
+      permHint.hidden = true;
+    }
+  };
+
+  for (const row of permRows) {
+    row.btn.onclick = async () => {
+      const alreadyAttempted = attemptedPermissions.has(row.key);
+      attemptedPermissions.add(row.key);
+      row.btn.disabled = true;
+      try {
+        if (alreadyAttempted) {
+          await handlers.onOpenSystemSettings(row.key);
+        } else {
+          await handlers.onAuthorizePermission(row.key);
+        }
+        schedulePermRechecks();
+      } catch (err) {
+        showToast(t("actionFailed", { msg: String(err) }));
+      } finally {
+        row.btn.disabled = false;
+        renderPermissions();
+      }
+    };
+  }
+
+  permCheckBtn.onclick = async () => {
+    permCheckBtn.disabled = true;
+    try {
+      await handlers.onCheckPermissions(false);
+      showToast(t("permChecked"));
+    } catch (err) {
+      showToast(t("actionFailed", { msg: String(err) }));
+    } finally {
+      permCheckBtn.disabled = false;
+    }
+  };
+
+  // --- Section 7: About & Updates ---
   const secUpdatesTitle = el("h2", "");
   const verLabel = el("div", "");
   const updateSub = el("p", "kit-value");
@@ -597,7 +754,7 @@ export function createSettingsDialog(
   );
   secUpdates.id = "sec-updates";
 
-  const scroll = el("div", "kit-scroll", secGeneral, secWindow, secShortcuts, secLibrary, secTranslate, secUpdates);
+  const scroll = el("div", "kit-scroll", secGeneral, secWindow, secShortcuts, secLibrary, secTranslate, secPermissions, secUpdates);
   const content = el("div", "kit-content", nav, scroll);
   const dialog = el("dialog", "kit-dialog kit-panel", header, content, toastEl);
   dialog.id = "panel";
@@ -605,9 +762,15 @@ export function createSettingsDialog(
 
   dialog.addEventListener("close", () => {
     stopRecording(true);
+    clearDelayedPermChecks();
     apiKeyInput.value = "";
   });
-  const stopSections = sections(dialog);
+  const onPermWindowFocus = () => {
+    triggerPermRecheck();
+  };
+  window.addEventListener("focus", onPermWindowFocus);
+  navPermissions.btn.addEventListener("click", triggerPermRecheck);
+  let stopSections = sections(dialog);
   const stopBackdrop = bindDialogBackdropClose(dialog, () => {
     stopRecording(true);
     return true;
@@ -682,6 +845,7 @@ export function createSettingsDialog(
     navShortcuts.label.textContent = t("shortcuts");
     navLibrary.label.textContent = t("librarySection");
     navTranslate.label.textContent = t("translationSection");
+    navPermissions.label.textContent = t("permissionsSection");
     navUpdates.label.textContent = t("aboutUpdates");
 
     secGeneralTitle.textContent = t("general");
@@ -734,8 +898,8 @@ export function createSettingsDialog(
     clearBtn.textContent = t("clearUnpinnedBtn");
     snapLabel.textContent = t("controlSnap");
     snapDesc.textContent = t("controlSnapDesc");
-    accStatusText.textContent = t("accessibilityMissing");
-    accOpenBtn.textContent = t("accessibilityGrant");
+    accStatusText.textContent = t("controlSnapNeedsAccessibility");
+    accOpenBtn.textContent = t("viewPermissions");
 
     secTransTitle.textContent = t("translationSection");
     freeLabel.textContent = t("freeChain");
@@ -765,6 +929,15 @@ export function createSettingsDialog(
     saveKeyBtn.textContent = t("saveKey");
     clearKeyBtn.textContent = t("clearKey");
 
+    secPermissionsTitleText.textContent = t("permissionsSection");
+    permCheckBtn.textContent = t("permCheckAgain");
+    permScreenRow.label.textContent = t("permScreenCapture");
+    permScreenRow.desc.textContent = t("permScreenCaptureDesc");
+    permAccRow.label.textContent = t("permAccessibility");
+    permAccRow.desc.textContent = t("permAccessibilityDesc");
+    permRelaunchBtn.textContent = t("relaunchApp");
+    renderPermissions();
+
     secUpdatesTitle.textContent = t("aboutUpdates");
     verLabel.textContent = t("currentVersion");
     releasesLabel.textContent = t("releasesPage");
@@ -776,7 +949,20 @@ export function createSettingsDialog(
   return {
     dialog,
     open: (sectionId) => {
-      if (!dialog.open) dialog.showModal();
+      const wasOpen = dialog.open;
+      if (!wasOpen) dialog.showModal();
+      if (sectionId === "sec-permissions" && !permissionsRemoved) {
+        if (!wasOpen) {
+          const offset = secPermissions.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+          scroll.scrollTop = Math.max(0, scroll.scrollTop + offset - 20);
+          scroll.dispatchEvent(new Event("scroll"));
+          triggerPermRecheck();
+        } else {
+          navPermissions.btn.click();
+        }
+        navPermissions.btn.focus({ preventScroll: true });
+        return;
+      }
       if (sectionId) {
         const target = dialog.querySelector(`#${sectionId}`);
         target?.scrollIntoView({ block: "start" });
@@ -784,6 +970,7 @@ export function createSettingsDialog(
     },
     close: () => {
       stopRecording(true);
+      clearDelayedPermChecks();
       if (dialog.open) dialog.close();
     },
     render: (backend, prefs) => {
@@ -792,6 +979,15 @@ export function createSettingsDialog(
       langSelect.value = prefs.language;
       headerSelect.value = prefs.header;
       if (!backend) return;
+
+      if (backend.platform && backend.platform !== "macos" && !permissionsRemoved) {
+        permissionsRemoved = true;
+        clearDelayedPermChecks();
+        stopSections();
+        navPermissions.btn.remove();
+        secPermissions.remove();
+        stopSections = sections(dialog);
+      }
 
       sizeVal.textContent = `${backend.window_size.width} × ${backend.window_size.height}`;
       resetWinBtn.disabled = backend.window_size.is_default;
@@ -828,6 +1024,7 @@ export function createSettingsDialog(
         : t("customApiKeyUnset");
       clearKeyBtn.hidden = !backend.translate.has_custom_key;
 
+      renderPermissions();
       renderShortcuts(backend);
       renderUpdateInline(backend.update, backend.current_version);
     },
@@ -838,6 +1035,9 @@ export function createSettingsDialog(
     },
     dispose: () => {
       document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("focus", onPermWindowFocus);
+      navPermissions.btn.removeEventListener("click", triggerPermRecheck);
+      clearDelayedPermChecks();
       stopRecording(true);
       stopSections();
       stopBackdrop();
