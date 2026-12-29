@@ -298,6 +298,10 @@ unsafe extern "C" fn sn_event(ctx: u64, json: *const c_char) {
         // SNEmit passes a borrowed, NUL-terminated UTF-8 JSON object.
         let v: Value = serde_json::from_slice(unsafe { CStr::from_ptr(json) }.to_bytes()).ok()?;
         let kind = v["kind"].as_str().unwrap_or("error");
+        if let Some(state) = kind.strip_prefix("record.") {
+            recording_event(ctx, state, &v);
+            return Some(());
+        }
         let mut registry = CALLBACKS.lock().ok()?;
         let context = registry.get_mut(&ctx)?;
         let sink = context.sink.clone();
@@ -333,6 +337,16 @@ unsafe extern "C" fn sn_event(ctx: u64, json: *const c_char) {
                         sink(NativeEvent::CaptureTools(tools));
                     }
                     let event = match kind {
+                        "record" => {
+                            drop(d);
+                            drop(baked);
+                            NativeEvent::RecordingRequested {
+                                session,
+                                rect: serde_json::from_value(v["rect"].clone()).ok()?,
+                                display_id: v["display_id"].as_str().map(str::to_owned),
+                                source_app: v["source"].as_str().map(str::to_owned),
+                            }
+                        }
                         "cancel" => NativeEvent::CaptureCancelled { session },
                         "color" => NativeEvent::CaptureColorCopied {
                             session,
@@ -465,7 +479,88 @@ impl PinWindowBackend for MacosPlatform {
     }
 }
 
-impl super::RecordingBackend for MacosPlatform {}
+static RECORDINGS: LazyLock<Mutex<HashMap<u64, RecordingEventSink>>> =
+    LazyLock::new(Default::default);
+
+fn recording_event(session: u64, state: &str, v: &Value) {
+    let event = match state {
+        "started" => RecordingEvent::Started,
+        "paused" => RecordingEvent::Paused,
+        "resumed" => RecordingEvent::Resumed,
+        "cancelled" => RecordingEvent::Cancelled,
+        "completed" => {
+            let completed = || {
+                Some(RecordingCompleted {
+                    width: v["width"].as_u64()?.try_into().ok()?,
+                    height: v["height"].as_u64()?.try_into().ok()?,
+                    duration_ms: v["duration_ms"].as_u64()?,
+                    has_audio: false,
+                    thumb_png: base64::engine::general_purpose::STANDARD
+                        .decode(v["thumb"].as_str()?)
+                        .ok()?,
+                })
+            };
+            completed()
+                .map(RecordingEvent::Completed)
+                .unwrap_or_else(|| RecordingEvent::Failed("invalid_recording".into()))
+        }
+        _ => RecordingEvent::Failed(v["message"].as_str().unwrap_or("recording_failed").into()),
+    };
+    let sink = {
+        let mut sinks = RECORDINGS.lock().unwrap();
+        match event {
+            RecordingEvent::Started | RecordingEvent::Paused | RecordingEvent::Resumed => {
+                sinks.get(&session).cloned()
+            }
+            _ => sinks.remove(&session),
+        }
+    };
+    if let Some(sink) = sink {
+        sink(event);
+    }
+}
+
+impl RecordingBackend for MacosPlatform {
+    fn start_recording(
+        &self,
+        mut request: RecordingRequest,
+        sink: RecordingEventSink,
+    ) -> Result<(), String> {
+        request.prefs.normalize(self.supports_60fps());
+        let (seconds, bytes, side) = request.prefs.format.limits();
+        let session = request.session;
+        let args = json!({"op":"recordStart", "session":session, "rect":request.rect,
+            "display_id":request.display_id, "prefs":request.prefs, "path":request.staged_path,
+            "seconds":seconds, "bytes":bytes, "side":side});
+        {
+            let mut sinks = RECORDINGS.lock().unwrap();
+            if !sinks.is_empty() {
+                return Err("recording_busy".into());
+            }
+            sinks.insert(session, sink);
+        }
+        let result = call(args, &[]).map(drop);
+        if result.is_err() {
+            RECORDINGS.lock().unwrap().remove(&session);
+        }
+        result
+    }
+    fn pause_recording(&self, session: u64) -> Result<(), String> {
+        call(json!({"op":"recordPause","session":session}), &[]).map(drop)
+    }
+    fn resume_recording(&self, session: u64) -> Result<(), String> {
+        call(json!({"op":"recordResume","session":session}), &[]).map(drop)
+    }
+    fn stop_recording(&self, session: u64) -> Result<(), String> {
+        call(json!({"op":"recordStop","session":session}), &[]).map(drop)
+    }
+    fn cancel_recording(&self, session: u64) -> Result<(), String> {
+        call(json!({"op":"recordCancel","session":session}), &[]).map(drop)
+    }
+    fn supports_60fps(&self) -> bool {
+        true
+    }
+}
 impl MacosPlatform {
     pub fn copy_file_to_clipboard(&self, path: &std::path::Path) -> Result<(), String> {
         call(json!({"op":"write","file":path}), &[]).map(|_| ())

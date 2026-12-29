@@ -227,6 +227,39 @@ int main(void) {
         assert([lastEvent[@"tools"][@"default_annotation_color"] intValue] == 3);
         assert([lastEvent[@"tools"][@"default_redact_brush"] boolValue]);
         assert([lastEvent[@"tools"][@"default_redact_strength"] doubleValue] == .32);
+
+        current = [SNCaptureSession new];
+        current.ctx = 1;
+        current.panels = [NSMutableArray arrayWithObject:panel];
+        current.annotations = [NSMutableArray array];
+        current.locked = YES;
+        current.english = YES;
+        current.source = @"Terminal";
+        view.capture = current;
+        view.displayID = @"42";
+        view.bar = CGRectMake(0, 0, kBarW, kBarH);
+        current.selection = CGRectMake(view.screen.origin.x, view.screen.origin.y, 15, 16);
+        assert(view.recordRestriction);
+        current.selection = CGRectOffset(view.screen, 1, 0);
+        assert(view.recordRestriction);
+        current.selection = view.screen;
+        current.translated = YES;
+        assert(view.recordRestriction);
+        current.translated = NO;
+        [current.annotations addObject:[SNAnnotation new]];
+        assert(view.recordRestriction);
+        [current.annotations removeAllObjects];
+        assert(!view.recordRestriction && [[view tooltipForAction:12] isEqual:@"Record"]);
+        assert([[view tooltipForAction:13] isEqual:@"Cancel Esc"]);
+        CGRect record = [view barButtonRect:12];
+        CGPoint point = NSMakePoint(NSMidX(record), NSMidY(record));
+        assert([view hitAction:point] == 12);
+        [view mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+            location:[view convertPoint:point toView:nil] modifierFlags:0 timestamp:0
+            windowNumber:panel.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+        assert(!current && !panel.visible && !view.data && !view.image);
+        assert([lastEvent[@"kind"] isEqual:@"record"] && [lastEvent[@"display_id"] isEqual:@"42"]);
+        assert([lastEvent[@"source"] isEqual:@"Terminal"] && CGRectEqualToRect(SNBounds(lastEvent[@"rect"]), view.screen));
     }
     return 0;
 }

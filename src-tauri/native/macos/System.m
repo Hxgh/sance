@@ -124,6 +124,8 @@ bool sn_accessibility_access(void) { return AXIsProcessTrusted(); }
 
 static id mainCall(NSDictionary *a, NSData *bytes) {
     NSString *op = a[@"op"];
+    if ([op hasPrefix:@"record"])
+        return SNRecording(a);
     if ([op hasPrefix:@"capture"])
         return SNCapture(a);
     if ([op hasPrefix:@"pin"])

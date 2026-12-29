@@ -4,6 +4,8 @@
 #import <unistd.h>
 
 static SNCaptureSession *current; // main queue only
+static BOOL recordingEnglish;
+BOOL SNRecordingEnglish(void) { return recordingEnglish; }
 // Only bridge a stale negative preflight after an actual grant. Once preflight
 // catches up, a later revocation must not be hidden by an old successful capture.
 static atomic_bool verifiedWhilePreflightPending = false;
@@ -143,6 +145,8 @@ static NSData *pixels(CGImageRef image) {
     if (!self.active)
         return;
     uint64_t ctx = self.ctx;
+    if ([event[@"kind"] isEqual:@"record"])
+        recordingEnglish = self.english;
     NSMutableDictionary *result = event.mutableCopy;
     if (self.rememberTools && event[@"kind"])
         result[@"tools"] = @{@"remember_capture_tools":@YES, @"default_redact_style":@(_mosaicStyle),
@@ -152,8 +156,11 @@ static NSData *pixels(CGImageRef image) {
     NSArray *closing = self.panels.copy;
     [self.panels removeAllObjects];
     current = nil;
-    for (NSPanel *p in closing)
+    for (NSPanel *p in closing) {
         [p orderOut:nil];
+        if ([event[@"kind"] isEqual:@"record"])
+            SNReleaseOverlay(p);
+    }
     [NSCursor.arrowCursor set];
     SNEmit(ctx, result);
 }

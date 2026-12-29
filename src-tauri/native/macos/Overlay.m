@@ -407,7 +407,7 @@ static const CGFloat kBarCell = 30.0;
 static const CGFloat kBarPad = 4.0;
 static const CGFloat kBarGap = 7.0;
 static const CGFloat kBarH = 34.0;
-static const NSInteger kBarCount = 13;
+static const NSInteger kBarCount = 14;
 static const CGFloat kBarW = kBarPad * 2 + kBarCell * kBarCount + kBarGap * 4;
 static const CGFloat kSubH = 34.0;
 
@@ -415,6 +415,7 @@ static const CGFloat kSubH = 34.0;
 @property(weak) SNCaptureSession *capture;
 @property(strong) NSImage *image;
 @property(strong) NSData *data;
+@property(copy) NSString *displayID;
 @property CGSize pixels;
 @property CGRect screen, work, initial, bar, subBar, sliderRect;
 @property CGPoint start;
@@ -861,8 +862,26 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     CGPoint p = [self.window convertPointToScreen:e.locationInWindow];
     return SNFlip((CGRect){p, CGSizeZero}).origin;
 }
+- (NSString *)recordDisplay {
+    for (NSPanel *panel in self.capture.panels) {
+        SNOverlay *view = (SNOverlay *)panel.contentView;
+        if (CGRectContainsRect(view.screen, self.capture.selection))
+            return view.displayID;
+    }
+    return nil;
+}
+- (NSString *)recordRestriction {
+    SNCaptureSession *s = self.capture;
+    if (s.annotations.count || s.translated || self.textEditor.stringValue.length)
+        return s.english ? @"Remove annotations and translations first" : @"请先清除标注和翻译";
+    if (s.selection.size.width < 16 || s.selection.size.height < 16)
+        return s.english ? @"Select at least 16 × 16 pt" : @"选区至少为 16 × 16 点";
+    if (!self.recordDisplay)
+        return s.english ? @"Select an area on one display" : @"请在单个屏幕内选择区域";
+    return nil;
+}
 - (CGRect)barButtonRect:(NSInteger)index {
-    CGFloat gap = kBarGap * ((index >= 5) + (index >= 7) + (index >= 9) + (index >= 12));
+    CGFloat gap = kBarGap * ((index >= 5) + (index >= 7) + (index >= 9) + (index >= 13));
     CGFloat x = self.bar.origin.x + kBarPad + index * kBarCell + gap;
     return CGRectMake(x, self.bar.origin.y + 3, kBarCell, kBarH - 6);
 }
@@ -1395,6 +1414,10 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         } else if (action == 7 || action == 8) {
             [self preview:action == 8];
         } else if (action == 12) {
+            if (!self.recordRestriction)
+                [s finish:@{@"kind":@"record", @"rect":SNRect(s.selection),
+                            @"display_id":self.recordDisplay, @"source":s.source ?: NSNull.null}];
+        } else if (action == 13) {
             [self cancel];
         } else {
             [s commit:@[ @"copy", @"pin", @"save" ][action - 9]];
@@ -1697,7 +1720,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
             @"Rect 1", @"Arrow 2", @"Pen 3", @"Redact 4", @"Text 5", @"Undo ⌘Z",
             @"Redo ⇧⌘Z", reading ? @"Exit text selection" : @"Select text",
             transOn ? @"Show original" : @"Translate", @"Copy ↵",
-            [NSString stringWithFormat:@"Pin %@", pinKey], @"Save ⌘S", @"Cancel Esc"
+            [NSString stringWithFormat:@"Pin %@", pinKey], @"Save ⌘S", self.recordRestriction ?: @"Record", @"Cancel Esc"
         ];
         return index >= 0 && index < kBarCount ? tips[index] : nil;
     }
@@ -1705,7 +1728,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         @"矩形 1", @"箭头 2", @"画笔 3", @"打码 4", @"文字 5", @"撤销 ⌘Z",
         @"重做 ⇧⌘Z", reading ? @"关闭划字" : @"划字复制",
         transOn ? @"取消翻译" : @"翻译", @"复制 ↵",
-        [NSString stringWithFormat:@"贴图 %@", pinKey], @"保存 ⌘S", @"取消 Esc"
+        [NSString stringWithFormat:@"贴图 %@", pinKey], @"保存 ⌘S", self.recordRestriction ?: @"录屏 / GIF", @"取消 Esc"
     ];
     return index >= 0 && index < kBarCount ? tips[index] : nil;
 }
@@ -1793,7 +1816,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
 
             // Hairline dividers between annotations, actions, and cancel.
             [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
-            for (NSNumber *index in @[@5,@7,@9,@12]) {
+            for (NSNumber *index in @[@5,@7,@9,@13]) {
                 CGFloat x = NSMinX([self barButtonRect:index.integerValue]) - kBarGap / 2;
                 NSRectFill(NSMakeRect(round(x), self.bar.origin.y + 8, 1, kBarH - 16));
             }
@@ -1816,23 +1839,25 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
                 @"doc.on.doc",
                 @"pin",
                 @"square.and.arrow.down",
+                @"record.circle",
                 @"xmark",
             ];
             for (NSInteger i = 0; i < kBarCount; i++) {
                 CGRect btn = [self barButtonRect:i];
                 BOOL activeTool = (i <= 4 && s.activeTool == i + 1) || (i == 7 && s.reader) || (i == 8 && (s.translated || s.translating));
-                BOOL disabled = (i == 5 && s.annotations.count == 0 && !_textEditor) || (i == 6 && !s.redoStack.count);
+                BOOL disabled = (i == 5 && s.annotations.count == 0 && !_textEditor) || (i == 6 && !s.redoStack.count) ||
+                                (i == 12 && self.recordRestriction);
                 if (activeTool) {
                     [accent setFill];
                     [[NSBezierPath bezierPathWithRoundedRect:btn xRadius:5 yRadius:5] fill];
                 } else if (_hoveredAction == i && !disabled) {
-                    NSColor *hi = i == 12 ? [NSColor colorWithSRGBRed:0.86 green:0.26 blue:0.26 alpha:0.32]
+                    NSColor *hi = i == 13 ? [NSColor colorWithSRGBRed:0.86 green:0.26 blue:0.26 alpha:0.32]
                                           : [NSColor colorWithWhite:1.0 alpha:0.15];
                     [hi setFill];
                     [[NSBezierPath bezierPathWithRoundedRect:btn xRadius:5 yRadius:5] fill];
                 }
                 NSColor *tint = disabled ? [NSColor colorWithWhite:1.0 alpha:0.32]
-                                         : (i == 12 && _hoveredAction == i
+                                         : (i == 13 && _hoveredAction == i
                                                 ? [NSColor colorWithSRGBRed:1.0 green:0.60 blue:0.60 alpha:1.0]
                                                 : NSColor.whiteColor);
                 if (activeTool && accent.brightnessComponent > 0.65) tint = NSColor.blackColor;
@@ -2076,6 +2101,13 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
 }
 @end
 
+void SNReleaseOverlay(NSPanel *panel) {
+    SNOverlay *view = (SNOverlay *)panel.contentView;
+    view.image = nil;
+    view.data = nil;
+    panel.contentView = nil;
+}
+
 BOOL SNPrepareCommit(SNCaptureSession *self) {
     for (NSPanel *p in self.panels) {
         SNOverlay *v = (SNOverlay *)p.contentView;
@@ -2172,6 +2204,7 @@ void SNPresent(SNCaptureSession *self, NSDictionary<NSNumber *, NSData *> *frame
                                          owner:view
                                       userInfo:nil]];
         view.capture = self;
+        view.displayID = key.stringValue;
         view.screen = SNFlip(screen.frame);
         view.work = SNFlip(screen.visibleFrame);
         view.data = data;
