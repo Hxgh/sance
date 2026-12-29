@@ -627,7 +627,7 @@ pub fn setup(
             RESTORE_FALLBACKS,
         ),
     ] {
-        let status = runtime_for(&ctx, action).init(
+        let _status = runtime_for(&ctx, action).init(
             app,
             key,
             prefs.auto,
@@ -644,9 +644,7 @@ pub fn setup(
                 })
             }),
         );
-        if !status.active.is_empty() {
-            update_pref_key(&mut ctx.prefs.lock().unwrap(), action, status.active);
-        }
+        // 启动时的备用键仅为运行期回退，保留用户请求的 prefs 键。
     }
     save_prefs(&ctx.prefs_path, &ctx.prefs.lock().unwrap());
     app.on_menu_event(|app, event| {
@@ -1018,29 +1016,6 @@ pub fn list_library(
     )
 }
 
-#[tauri::command]
-pub async fn set_retention(
-    app: AppHandle,
-    ctx: State<'_, DesktopCtx>,
-    days: Option<u32>,
-    max_mb: u64,
-) -> Result<AppSnapshot, String> {
-    let normalized_days = days.filter(|d| *d > 0);
-    let normalized_mb = max_mb.clamp(50, 10_240);
-    {
-        let mut guard = ctx.prefs.lock().unwrap();
-        guard.retention_days = normalized_days;
-        guard.max_mb = normalized_mb;
-        save_prefs(&ctx.prefs_path, &guard);
-    }
-    submit(&app, |a, c| {
-        cleanup(c, false)?;
-        changed(a, c);
-        Ok(())
-    })
-    .await?;
-    make_snapshot(&app, &ctx).await
-}
 fn tray_entries(lang: &str, recent: &[HistoryEntry], through: usize) -> Vec<TrayEntry> {
     let zh = lang.starts_with("zh");
     let mut extras = Vec::new();
@@ -1059,7 +1034,14 @@ fn tray_entries(lang: &str, recent: &[HistoryEntry], through: usize) -> Vec<Tray
                         .unwrap_or_default(),
                     _ => {
                         let size = format!("{}×{}", e.width, e.height);
-                        if let Some(app) = &e.source_app {
+                        let format = match e.media_kind {
+                            MediaKind::Mp4 => Some("MP4"),
+                            MediaKind::Gif => Some("GIF"),
+                            _ => None,
+                        };
+                        if let Some(format) = format {
+                            format!("{format} · {size}")
+                        } else if let Some(app) = &e.source_app {
                             format!("{} · {size}", app.chars().take(30).collect::<String>())
                         } else {
                             size
@@ -1706,9 +1688,34 @@ fn recording_event(app: &AppHandle, c: &DesktopCtx, r: RecordingRequest, event: 
     }
     c.recording.lock().unwrap().transition(r.session, Idle);
     if let Err(code) = result {
-        let _ = app.emit_to("main", "sance-recording-error", code);
+        let zh = c.prefs.lock().unwrap().language.starts_with("zh");
+        let notice = localized_recording_error(zh, &code);
+        let _ = app.emit_to("main", "sance-recording-error", &code);
+        c.platform.show_record_notice(notice);
     }
     changed(app, c);
+}
+fn localized_recording_error(zh: bool, code: &str) -> &'static str {
+    match (zh, code) {
+        (true, "recording_start_timeout") => "录制启动超时",
+        (false, "recording_start_timeout") => "Recording start timed out",
+        (true, "recording_writer_failed") => "录制写入失败",
+        (false, "recording_writer_failed") => "Recording writer failed",
+        (true, "gif_export_failed") => "GIF 导出失败",
+        (false, "gif_export_failed") => "GIF export failed",
+        (true, "recording_limit") => "录制超出限制",
+        (false, "recording_limit") => "Recording limit exceeded",
+        (true, "recording_busy") => "已有录制正在进行",
+        (false, "recording_busy") => "A recording is already in progress",
+        (true, "media_foundation_unavailable") => "系统媒体组件不可用",
+        (false, "media_foundation_unavailable") => "System media components unavailable",
+        (true, "display_configuration_changed") => "显示器配置已改变，录制失败",
+        (false, "display_configuration_changed") => {
+            "Recording failed: display configuration changed"
+        }
+        (true, _) => "录制失败",
+        (false, _) => "Recording failed",
+    }
 }
 fn commit_completed(
     app: &AppHandle,
@@ -2632,6 +2639,26 @@ pub async fn convert_entry_to_gif(
         let staged = db.staging_path(&new_id, "gif")?;
         (entry.source_app, new_id, staged)
     };
+    struct ExportGuard<'a> {
+        exports: &'a Mutex<HashMap<String, usize>>,
+        id: String,
+    }
+    impl Drop for ExportGuard<'_> {
+        fn drop(&mut self) {
+            let mut exports = self.exports.lock().unwrap();
+            if let Some(count) = exports.get_mut(&self.id) {
+                *count -= 1;
+                if *count == 0 {
+                    exports.remove(&self.id);
+                }
+            }
+        }
+    }
+    *ctx.exports.lock().unwrap().entry(id.clone()).or_default() += 1;
+    let _export_guard = ExportGuard {
+        exports: &ctx.exports,
+        id: id.clone(),
+    };
     let platform = ctx.platform.clone();
     let rec_prefs = ctx
         .prefs
@@ -2689,6 +2716,12 @@ pub async fn convert_entry_to_gif(
     }
     let _ = cleanup(&ctx, false);
     changed(&app, &ctx);
+    let entry = ctx
+        .history
+        .lock()
+        .unwrap()
+        .get_entry(&new_id)?
+        .ok_or("entry_not_found")?;
     Ok(LibraryEntryView {
         entry,
         is_pinned: false,
@@ -2832,17 +2865,6 @@ pub async fn authorize_permission(
 }
 
 #[tauri::command]
-pub async fn request_screen_capture_permission(
-    app: AppHandle,
-    ctx: State<'_, DesktopCtx>,
-) -> Result<AppSnapshot, String> {
-    let platform = ctx.platform.clone();
-    tauri::async_runtime::spawn_blocking(move || platform.request_screen_capture())
-        .await
-        .map_err(|_| "permission_request_failed".to_owned())??;
-    make_snapshot(&app, &ctx).await
-}
-#[tauri::command]
 pub fn relaunch_app(app: AppHandle, ctx: State<'_, DesktopCtx>) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let pid = std::process::id();
@@ -2891,14 +2913,6 @@ pub fn relaunch_app(app: AppHandle, ctx: State<'_, DesktopCtx>) -> Result<(), St
         let _ = (app, ctx, exe, pid);
         Err("unsupported".to_owned())
     }
-}
-#[tauri::command]
-pub async fn request_accessibility_permission(
-    app: AppHandle,
-    ctx: State<'_, DesktopCtx>,
-) -> Result<AppSnapshot, String> {
-    ctx.platform.request_accessibility()?;
-    make_snapshot(&app, &ctx).await
 }
 #[tauri::command]
 pub async fn open_system_settings(ctx: State<'_, DesktopCtx>, pane: String) -> Result<(), String> {
@@ -3054,6 +3068,7 @@ pub async fn set_translate_config(
     libre_endpoint: String,
     target_lang: String,
     priority: Option<TranslatePriority>,
+    custom_model: Option<String>,
 ) -> Result<AppSnapshot, String> {
     let custom = endpoint(&custom_endpoint)?;
     let libre = endpoint(&libre_endpoint)?;
@@ -3066,6 +3081,9 @@ pub async fn set_translate_config(
         guard.translate.target_lang = target_lang.trim().into();
         if let Some(p) = priority {
             guard.translate.priority = p;
+        }
+        if let Some(model) = custom_model {
+            guard.translate.custom_model = model.trim().into();
         }
         save_prefs(&ctx.prefs_path, &guard);
     }
@@ -3214,6 +3232,24 @@ mod tests {
                 matches!(tray_entries(lang,&recent,1).last(),Some(TrayEntry::Item{id,..}) if id=="sance:restore-interactive")
             );
         }
+    }
+
+    #[test]
+    fn tray_recent_recordings_include_format_labels() {
+        let mut mp4 = sample("mp4", 1, 10);
+        mp4.media_kind = MediaKind::Mp4;
+        mp4.width = 1280;
+        mp4.height = 720;
+        let mut gif = sample("gif", 1, 10);
+        gif.media_kind = MediaKind::Gif;
+        gif.width = 960;
+        gif.height = 540;
+        let items = tray_entries("en", &[mp4, gif], 0);
+        let TrayEntry::Submenu { items, .. } = &items[0] else {
+            panic!()
+        };
+        assert!(matches!(&items[0], TrayEntry::Item { label, .. } if label == "MP4 · 1280×720"));
+        assert!(matches!(&items[1], TrayEntry::Item { label, .. } if label == "GIF · 960×540"));
     }
 
     #[test]

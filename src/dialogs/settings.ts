@@ -1,6 +1,7 @@
 import {
   bindDialogBackdropClose,
   formatBytes,
+  formatShortcutReadable,
   isActionableUpdateState,
   isMacPlatform,
   keyboardEventToShortcut,
@@ -121,8 +122,10 @@ export function createSettingsDialog(
       libreEndpoint: string,
       targetLang: string,
       priority: TranslatePriority,
+      customModel?: string,
     ) => Promise<void>;
     onSaveApiKey: (apiKey: string) => Promise<void>;
+    onRefreshState?: () => void;
     onCheckUpdate: () => Promise<UpdateState | null>;
     onOpenUpdateModal: () => void;
     onOpenUrl: (url: string) => void;
@@ -588,7 +591,10 @@ export function createSettingsDialog(
         limit: formatBytes(policy.recordings.max_bytes) || "0 B",
         count: lastLibrary.recording_count,
       });
-      poolSavedRowVal.textContent = formatBytes(lastLibrary.saved_bytes) || "0 B";
+      poolSavedRowVal.textContent = t("storageSavedUsage", {
+        used: formatBytes(lastLibrary.saved_bytes) || "0 B",
+        count: lastLibrary.saved_count,
+      });
     } else if (policy) {
       poolImagesRowVal.textContent = `— / ${formatBytes(policy.images.max_bytes) || "0 B"}`;
       poolRecsRowVal.textContent = `— / ${formatBytes(policy.recordings.max_bytes) || "0 B"}`;
@@ -1016,6 +1022,15 @@ export function createSettingsDialog(
   const saveTransBtn = el("button", "kit-btn", "");
   saveTransBtn.type = "button";
 
+  const modelInput = el("input", "sance-input mono");
+  modelInput.type = "text";
+  modelInput.placeholder = "gpt-4o-mini";
+  modelInput.setAttribute("autocomplete", "off");
+  modelInput.setAttribute("spellcheck", "false");
+  const modelLabel = el("div", "");
+  const modelDesc = el("p", "");
+  const modelRow = el("div", "kit-row", el("div", "", modelLabel, modelDesc), modelInput);
+
   const apiKeyInput = el("input", "sance-input mono");
   apiKeyInput.type = "password";
   apiKeyInput.setAttribute("autocomplete", "new-password");
@@ -1042,15 +1057,20 @@ export function createSettingsDialog(
         libreInput.value.trim(),
         targetLangSelect.value,
         (prioritySelect.value || "auto") as TranslatePriority,
+        modelInput.value.trim(),
       )
       .then(
         () => showToast(t("saved")),
         (err) => {
+          renderDirty = true;
+          flushRender();
           const raw = String(err);
           showToast(
             raw.includes("invalid_endpoint")
               ? t("invalidEndpoint")
-              : t("actionFailed", { msg: raw }),
+              : raw.includes("invalid_model")
+                ? t("invalidModel")
+                : t("actionFailed", { msg: raw }),
           );
         },
       );
@@ -1068,7 +1088,9 @@ export function createSettingsDialog(
   };
   customKindSelect.onchange = () => {
     const showCustom = customKindSelect.value !== "none";
+    const showModel = customKindSelect.value === "open_ai_compatible";
     endpointRow.hidden = !showCustom;
+    modelRow.hidden = !showModel;
     apiKeyRow.hidden = !showCustom;
     saveTranslate();
   };
@@ -1078,6 +1100,18 @@ export function createSettingsDialog(
       e.preventDefault();
       saveTranslate();
     }
+  };
+  modelInput.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveTranslate();
+    }
+  };
+  modelInput.onblur = () => {
+    if (!lastBackend || lastBackend.translate.custom_kind !== "open_ai_compatible") return;
+    const val = modelInput.value.trim();
+    const prev = (lastBackend.translate.custom_model ?? "").trim();
+    if (val !== prev) saveTranslate();
   };
 
   const commitApiKey = (value: string, clearing: boolean) => {
@@ -1144,6 +1178,7 @@ export function createSettingsDialog(
       ),
       el("div", "kit-row", el("div", "", customLabel, customDesc), selectWrap(customKindSelect)),
       endpointRow,
+      modelRow,
       apiKeyRow,
     ),
   );
@@ -1391,7 +1426,7 @@ export function createSettingsDialog(
       } else if (st.requested && st.active && st.requested !== st.active) {
         row.status.hidden = false;
         row.status.dataset.tone = "warn";
-        row.status.textContent = t("shortcutFallbackNotice", { active: st.active });
+        row.status.textContent = t("shortcutFallbackNotice", { active: formatShortcutReadable(st.active) });
       } else {
         row.status.hidden = true;
       }
@@ -1430,6 +1465,7 @@ export function createSettingsDialog(
   const applyStaticLabels = () => {
     titleEl.textContent = t("settings");
     doneBtn.textContent = t("done");
+    nav.setAttribute("aria-label", t("settingsNavAria"));
     navGeneral.label.textContent = t("general");
     navWindow.label.textContent = t("window");
     navShortcuts.label.textContent = t("shortcuts");
@@ -1474,6 +1510,7 @@ export function createSettingsDialog(
     optTray.textContent = t("closeTray");
     optQuit.textContent = t("closeQuit");
     loginLabel.textContent = t("autostart");
+    loginToggle.setAttribute("aria-label", t("autostart"));
 
     secShortcutsTitle.textContent = t("shortcuts");
     scCapture.label.textContent = t("shortcutCapture");
@@ -1488,6 +1525,7 @@ export function createSettingsDialog(
     }
     autoFallbackLabel.textContent = t("autoFallback");
     autoFallbackDesc.textContent = t("autoFallbackDesc");
+    autoFallbackToggle.setAttribute("aria-label", t("autoFallback"));
 
     secLibraryTitle.textContent = t("librarySection");
     storageOverviewLabel.textContent = t("storageOverview");
@@ -1567,6 +1605,7 @@ export function createSettingsDialog(
 
     snapLabel.textContent = t("controlSnap");
     snapDesc.textContent = t("controlSnapDesc");
+    controlSnapToggle.setAttribute("aria-label", t("controlSnap"));
     frameColorLabel.textContent = t("captureFrameColor");
     frameColorDesc.textContent = t("captureFrameColorDesc");
     frameColorPickerWrap.title = t("colorPickerTip");
@@ -1583,6 +1622,7 @@ export function createSettingsDialog(
     secTransTitle.textContent = t("translationSection");
     freeLabel.textContent = t("freeChain");
     freeDesc.textContent = t("freeChainDesc");
+    freeChainToggle.setAttribute("aria-label", t("freeChain"));
     chainNoteEl.textContent = t("translateChainNote");
     priorityLabel.textContent = t("translatePriority");
     priorityDesc.textContent = t("translatePriorityDesc");
@@ -1610,6 +1650,9 @@ export function createSettingsDialog(
     endpointLabel.textContent = t("customEndpoint");
     endpointDesc.textContent = t("customEndpointDesc");
     endpointInput.placeholder = t("customEndpointPlaceholder");
+    modelLabel.textContent = t("customModel");
+    modelDesc.textContent = t("customModelDesc");
+    modelInput.setAttribute("aria-label", t("customModel"));
     saveTransBtn.textContent = t("save");
     apiKeyLabel.textContent = t("customApiKey");
     apiKeyInput.placeholder = t("customApiKeyPlaceholder");
@@ -1700,8 +1743,13 @@ export function createSettingsDialog(
     if (document.activeElement !== endpointInput) {
       endpointInput.value = backend.translate.custom_endpoint ?? "";
     }
+    if (document.activeElement !== modelInput) {
+      modelInput.value = backend.translate.custom_model ?? "";
+    }
     const showCustom = backend.translate.custom_kind !== "none";
+    const showModel = backend.translate.custom_kind === "open_ai_compatible";
     endpointRow.hidden = !showCustom;
+    modelRow.hidden = !showModel;
     apiKeyRow.hidden = !showCustom;
     apiKeyStatus.textContent = backend.translate.has_custom_key
       ? t("customApiKeySaved")
@@ -1723,6 +1771,7 @@ export function createSettingsDialog(
       const wasOpen = dialog.open;
       flushRender();
       if (!wasOpen) dialog.showModal();
+      handlers.onRefreshState?.();
       if (sectionId === "sec-permissions" && !permissionsRemoved) {
         if (!wasOpen) {
           const offset = secPermissions.getBoundingClientRect().top - scroll.getBoundingClientRect().top;

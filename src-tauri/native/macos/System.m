@@ -1,6 +1,7 @@
 #import "SanceNative.h"
 #import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <unistd.h>
 
 @implementation SNKeyPanel
 - (BOOL)canBecomeKeyWindow {
@@ -150,11 +151,26 @@ static id mainCall(NSDictionary *a, NSData *bytes) {
             return @NO;
         NSError *error = nil;
         NSFileManager *fm = NSFileManager.defaultManager;
-        if ([fm fileExistsAtPath:panel.URL.path])
-            [fm removeItemAtURL:panel.URL error:nil];
-        return [fm copyItemAtURL:srcUrl toURL:panel.URL error:&error]
-                   ? @YES
-                   : SNError(error.localizedDescription ?: @"save_failed");
+        NSURL *dstUrl = panel.URL;
+        id srcID = [srcUrl resourceValuesForKeys:@[NSURLFileResourceIdentifierKey] error:nil][NSURLFileResourceIdentifierKey];
+        id dstID = [dstUrl resourceValuesForKeys:@[NSURLFileResourceIdentifierKey] error:nil][NSURLFileResourceIdentifierKey];
+        BOOL same = (srcID && dstID && [srcID isEqual:dstID]) ||
+                    [srcUrl.URLByResolvingSymlinksInPath.standardizedURL.path
+                        isEqual:dstUrl.URLByResolvingSymlinksInPath.standardizedURL.path];
+        if (same) return @YES;
+        NSURL *tmp = [[dstUrl.URLByDeletingLastPathComponent URLByAppendingPathComponent:
+                       [NSString stringWithFormat:@".sance-save-%@", NSUUID.UUID.UUIDString]]
+                      URLByAppendingPathExtension:dstUrl.pathExtension];
+        if (![fm copyItemAtURL:srcUrl toURL:tmp error:&error])
+            return SNError(error.localizedDescription ?: @"save_failed");
+        BOOL replaced = [fm fileExistsAtPath:dstUrl.path]
+                            ? (rename(tmp.path.fileSystemRepresentation, dstUrl.path.fileSystemRepresentation) == 0)
+                            : [fm moveItemAtURL:tmp toURL:dstUrl error:&error];
+        if (!replaced) {
+            [fm removeItemAtURL:tmp error:nil];
+            return SNError(error.localizedDescription ?: @"save_failed");
+        }
+        return @YES;
     }
     if (a[@"file"]) {
         NSURL *url = [NSURL fileURLWithPath:a[@"file"]];

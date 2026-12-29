@@ -50,7 +50,45 @@ pub(super) fn open(spec: PinSpec, sink: EventSink) -> Result<(), String> {
         }
         old.close(false)?;
     }
-    let r = rect(spec.record.x as i32, spec.record.y as i32, 1, 1);
+    let (pw, ph) = size(&spec);
+    let mut px = spec.record.x as i32;
+    let mut py = spec.record.y as i32;
+    let target = rect(px, py, pw, ph);
+    let monitor = unsafe { MonitorFromRect(&target, MONITOR_DEFAULTTONULL) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let visible = !monitor.is_null() && unsafe { GetMonitorInfoW(monitor, &mut info) != 0 } && {
+        let x = target
+            .left
+            .max(info.rcWork.left)
+            .min(target.right.min(info.rcWork.right));
+        let y = target
+            .top
+            .max(info.rcWork.top)
+            .min(target.bottom.min(info.rcWork.bottom));
+        (x - target.left.min(info.rcWork.left)).max(0) >= 32
+            && (y - target.top.min(info.rcWork.top)).max(0) >= 32
+    };
+    if !visible {
+        let main = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST) };
+        unsafe {
+            GetMonitorInfoW(main, &mut info);
+        }
+        px = px.clamp(
+            info.rcWork.left,
+            (info.rcWork.right - pw).max(info.rcWork.left),
+        );
+        py = py.clamp(
+            info.rcWork.top,
+            (info.rcWork.bottom - ph).max(info.rcWork.top),
+        );
+    }
+    let r = rect(px, py, pw, ph);
+    let mut spec = spec;
+    spec.record.x = px.into();
+    spec.record.y = py.into();
     let pin = Rc::new(Pin {
         h: Cell::new(null_mut()),
         layer: RefCell::new(None),
@@ -180,6 +218,26 @@ fn content(
             {
                 for p in row[..w as usize * 4].chunks_exact_mut(4) {
                     p.copy_from_slice(&color)
+                }
+            }
+            let text = format!("#{r:02X}{g:02X}{b:02X}");
+            let luminance = u32::from(*r) * 299 + u32::from(*g) * 587 + u32::from(*b) * 114;
+            unsafe {
+                SetBkMode(surface.dc, TRANSPARENT as i32);
+                SetTextColor(surface.dc, if luminance >= 128_000 { 0 } else { 0xffffff });
+                let mut area = rect(0, 0, w, h);
+                DrawTextW(
+                    surface.dc,
+                    wide(&text).as_ptr(),
+                    -1,
+                    &mut area,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                let border =
+                    CreateSolidBrush(u32::from(*r) | (u32::from(*g) << 8) | (u32::from(*b) << 16));
+                if !border.is_null() {
+                    FrameRect(surface.dc, &area, border);
+                    DeleteObject(border);
                 }
             }
         }
@@ -549,7 +607,14 @@ impl Pin {
             return None;
         }
         match m {
-            WM_CLOSE | WM_LBUTTONDBLCLK => {
+            WM_CLOSE => {
+                let _ = self.close(true);
+            }
+            WM_LBUTTONDBLCLK
+                if !(self.hover.get()
+                    && (0..30).contains(&((l >> 16) as i16 as i32))
+                    && (0..360).contains(&(l as i16 as i32))) =>
+            {
                 let _ = self.close(true);
             }
             WM_MOUSEMOVE => {

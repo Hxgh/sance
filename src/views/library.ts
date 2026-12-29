@@ -108,7 +108,7 @@ export function createLibraryView(
     onOpenDetail: (entry: LibraryEntryView) => void;
     onPin: (id: string) => void;
     onToggleSaved: (id: string) => void;
-    onCopy: (entry: LibraryEntryView) => Promise<void>;
+    onCopy: (entry: LibraryEntryView) => Promise<boolean>;
     onDelete: (id: string) => void;
     onRestoreInteractive: () => void;
     onOpenPermissions: () => void;
@@ -233,28 +233,34 @@ export function createLibraryView(
     }
   };
 
-  const syncAppFilter = () => {
+  const syncAppFilter = (): boolean => {
     const apps = lastSnapshot?.source_apps ?? [];
+    let resetMissing = false;
     if (sourceApp && !apps.some((a) => a.name === sourceApp)) {
       sourceApp = null;
-      window.setTimeout(() => emitQuery(), 0);
+      resetMissing = true;
     }
     const appsKey = `${localeRev}|${sourceApp ?? ""}|${apps.map((a) => `${a.name}:${a.count}`).join("\u001f")}`;
-    if (appsKey === lastAppFilterKey) return;
-    lastAppFilterKey = appsKey;
-    const shouldShow = apps.length > 0 || Boolean(sourceApp);
-    appFilterWrap.hidden = !shouldShow;
-    const allOpt = el("option", "", t("allApps"));
-    allOpt.value = "";
-    const options: HTMLOptionElement[] = [allOpt];
-    for (const item of apps) {
-      const opt = el("option", "", t("appCountOption", { name: item.name, count: item.count }));
-      opt.value = item.name;
-      options.push(opt);
+    if (appsKey !== lastAppFilterKey) {
+      lastAppFilterKey = appsKey;
+      const shouldShow = apps.length > 0 || Boolean(sourceApp);
+      appFilterWrap.hidden = !shouldShow;
+      const allOpt = el("option", "", t("allApps"));
+      allOpt.value = "";
+      const options: HTMLOptionElement[] = [allOpt];
+      for (const item of apps) {
+        const opt = el("option", "", t("appCountOption", { name: item.name, count: item.count }));
+        opt.value = item.name;
+        options.push(opt);
+      }
+      appSelect.replaceChildren(...options);
+      appSelect.value = sourceApp ?? "";
+      syncKitSelects(appFilterWrap);
     }
-    appSelect.replaceChildren(...options);
-    appSelect.value = sourceApp ?? "";
-    syncKitSelects(appFilterWrap);
+    if (resetMissing) {
+      emitQuery();
+    }
+    return resetMissing;
   };
 
   const applyStaticLabels = () => {
@@ -730,8 +736,8 @@ export function createLibraryView(
 
     copyBtn.onclick = (e) => {
       e.stopPropagation();
-      void handlers.onCopy(rec.entry).then(() => {
-        if (!rec.copyBtn.isConnected) return;
+      void handlers.onCopy(rec.entry).then((copied) => {
+        if (!copied || !rec.copyBtn.isConnected) return;
         rec.copyBtn.replaceChildren(svgIcon([...ICONS.check]));
         rec.copyBtn.classList.add("is-active");
         if (rec.copyTimer !== null) window.clearTimeout(rec.copyTimer);
@@ -855,7 +861,10 @@ export function createLibraryView(
       return;
     }
 
-    syncAppFilter();
+    const resetMissingApp = syncAppFilter();
+    if (resetMissingApp && !lastSnapshot.entries.length) {
+      return;
+    }
 
     const used = formatBytes(lastSnapshot.total_bytes) || "0 B";
     const imgDays = lastSnapshot.retention_policy?.images.days ?? lastSnapshot.retention_days;

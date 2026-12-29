@@ -1,8 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+
+test("macOS native regressions keep fullscreen bar fallback and guarded double-click undo", () => {
+  const recording = readFileSync("src-tauri/native/macos/Recording.m", "utf8");
+  const overlay = readFileSync("src-tauri/native/macos/Overlay.m", "utf8");
+  if (!/CGFloat x0 = round\(NSMidX\(work\) - w \/ 2\.0\)[\s\S]*return CGRectMake\(x0, y0/.test(recording))
+    throw new Error("barFrame fullscreen fallback missing");
+  if (!/BOOL justPointTool = s\.activeTool == SNToolPen/.test(overlay))
+    throw new Error("double-click annotation guard missing");
+});
 
 test("macOS window filtering, hover depth and Retina redaction", {
   skip: process.platform !== "darwin",

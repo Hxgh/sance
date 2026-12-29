@@ -27,7 +27,7 @@ export function buildTransformCss(transform: TransformState): string {
   const rot = Number.isFinite(transform.rotation) ? transform.rotation : 0;
   const sx = transform.flip_x ? -1 : 1;
   const sy = transform.flip_y ? -1 : 1;
-  return `rotate(${rot}deg) scaleX(${sx}) scaleY(${sy})`;
+  return `scaleX(${sx}) scaleY(${sy}) rotate(${rot}deg)`;
 }
 
 export function isExpiringSoon(entry: LibraryEntryView, nowSec = Math.floor(Date.now() / 1000)): boolean {
@@ -189,6 +189,10 @@ export function initFlatTooltips(): () => void {
   };
 
   const showFor = (target: HTMLElement) => {
+    if (!target.isConnected) {
+      hide();
+      return;
+    }
     const text = (target.getAttribute("data-tip") || target.getAttribute("title") || "").trim();
     if (!text) {
       hide();
@@ -232,8 +236,9 @@ export function initFlatTooltips(): () => void {
   };
 
   const onOver = (e: PointerEvent) => {
+    if (activeTarget && !activeTarget.isConnected) hide();
     const target = findTipTarget(e.target);
-    if (!target) {
+    if (!target || !target.isConnected) {
       if (activeTarget) hide();
       return;
     }
@@ -257,6 +262,8 @@ export function initFlatTooltips(): () => void {
         showTimer = null;
         if (activeTarget === target && target.isConnected) {
           showFor(target);
+        } else if (activeTarget && !activeTarget.isConnected) {
+          hide();
         }
       }, delay);
     }
@@ -264,6 +271,36 @@ export function initFlatTooltips(): () => void {
 
   const onOut = (e: PointerEvent) => {
     if (!activeTarget) return;
+    if (!activeTarget.isConnected) {
+      hide();
+      return;
+    }
+    const rel = e.relatedTarget;
+    if (rel instanceof Node && activeTarget.contains(rel)) return;
+    hide();
+  };
+
+  const onFocusIn = (e: FocusEvent) => {
+    if (activeTarget && !activeTarget.isConnected) hide();
+    const target = findTipTarget(e.target);
+    if (!target || !target.isConnected) {
+      if (activeTarget) hide();
+      return;
+    }
+    if (showTimer !== null) {
+      window.clearTimeout(showTimer);
+      showTimer = null;
+    }
+    activeTarget = target;
+    showFor(target);
+  };
+
+  const onFocusOut = (e: FocusEvent) => {
+    if (!activeTarget) return;
+    if (!activeTarget.isConnected) {
+      hide();
+      return;
+    }
     const rel = e.relatedTarget;
     if (rel instanceof Node && activeTarget.contains(rel)) return;
     hide();
@@ -271,6 +308,8 @@ export function initFlatTooltips(): () => void {
 
   document.addEventListener("pointerover", onOver, true);
   document.addEventListener("pointerout", onOut, true);
+  document.addEventListener("focusin", onFocusIn, true);
+  document.addEventListener("focusout", onFocusOut, true);
   document.addEventListener("pointerdown", hide, true);
   document.addEventListener("scroll", hide, true);
   window.addEventListener("keydown", hide, true);
@@ -281,6 +320,8 @@ export function initFlatTooltips(): () => void {
     tip.remove();
     document.removeEventListener("pointerover", onOver, true);
     document.removeEventListener("pointerout", onOut, true);
+    document.removeEventListener("focusin", onFocusIn, true);
+    document.removeEventListener("focusout", onFocusOut, true);
     document.removeEventListener("pointerdown", hide, true);
     document.removeEventListener("scroll", hide, true);
     window.removeEventListener("keydown", hide, true);
@@ -486,6 +527,12 @@ export function kitSelectWrap(selectEl: HTMLSelectElement, extraClass = ""): HTM
   };
 
   selectEl.addEventListener("change", sync);
+
+  const observer = new MutationObserver(() => sync());
+  observer.observe(selectEl, {
+    attributes: true,
+    attributeFilter: ["disabled", "aria-label", "title"],
+  });
 
   const wrap = el(
     "div",

@@ -24,6 +24,7 @@ struct Overlay {
     resolved: Option<(LogicalRect, Option<String>)>,
     locked: bool,
     drag: Option<POINT>,
+    drag_start: Option<(POINT, LogicalRect)>,
     grip: Option<usize>,
     latches: [Option<f64>; 2],
     choices: Vec<LogicalRect>,
@@ -263,6 +264,22 @@ impl Overlay {
     fn motion(&mut self, p: POINT) {
         let previous = (self.selection, self.candidate);
         if let Some(a) = self.drag {
+            if self.locked
+                && self.grip.is_none()
+                && let Some((origin, selection)) = self.drag_start
+            {
+                let dx = p.x - origin.x;
+                let dy = p.y - origin.y;
+                self.selection = LogicalRect {
+                    x: selection.x + dx as f64,
+                    y: selection.y + dy as f64,
+                    ..selection
+                };
+                self.clamp_selection();
+                self.point = p;
+                self.redraw();
+                return;
+            }
             self.point = p;
             let mut endpoint = point(p);
             endpoint.width = 0.;
@@ -345,6 +362,40 @@ impl Overlay {
             (self.point.x - f.bounds.x as i32) as u32,
             (self.point.y - f.bounds.y as i32) as u32,
         )
+    }
+
+    fn clamp_selection(&mut self) {
+        let bounds = self
+            .desktop
+            .frozen
+            .frames
+            .iter()
+            .fold(None::<RECT>, |acc, f| {
+                let r = area(f.bounds);
+                Some(match acc {
+                    None => r,
+                    Some(mut b) => {
+                        b.left = b.left.min(r.left);
+                        b.top = b.top.min(r.top);
+                        b.right = b.right.max(r.right);
+                        b.bottom = b.bottom.max(r.bottom);
+                        b
+                    }
+                })
+            });
+        if let Some(b) = bounds {
+            let mut r = area(self.selection);
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            r.left = r.left.clamp(b.left, (b.right - w).max(b.left));
+            r.top = r.top.clamp(b.top, (b.bottom - h).max(b.top));
+            self.selection = LogicalRect {
+                x: r.left.into(),
+                y: r.top.into(),
+                width: w.max(1).into(),
+                height: h.max(1).into(),
+            };
+        }
     }
 
     fn paint(&mut self, i: usize, target: HDC, dirty: RECT) {
@@ -433,11 +484,33 @@ impl Overlay {
                     &rect(left + 50, top + 50, 10, 10),
                     GetStockObject(WHITE_BRUSH),
                 );
-                label(
+                let color = self.color().unwrap_or_default();
+                let text = format_hex(color);
+                let luminance = u32::from(color[0]) * 299
+                    + u32::from(color[1]) * 587
+                    + u32::from(color[2]) * 114;
+                let mut text_rect = rect(left, top + 110, 110, 24);
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(
                     dc,
-                    rect(left, top + 110, 110, 24),
-                    &format_hex(self.color().unwrap_or_default()),
+                    if luminance >= 128_000 {
+                        0x000000
+                    } else {
+                        0xffffff
+                    },
                 );
+                DrawTextW(
+                    dc,
+                    wide(&text).as_ptr(),
+                    -1,
+                    &mut text_rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                let border = CreateSolidBrush(self.frame_color_bgr);
+                if !border.is_null() {
+                    FrameRect(dc, &text_rect, border);
+                    DeleteObject(border);
+                }
             }
             if let Some((j, t)) = self.toolbar()
                 && i == j
@@ -640,6 +713,7 @@ fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
                 } else {
                     p
                 });
+                o.drag_start = (o.locked && o.grip.is_none()).then_some((p, o.selection));
                 o.latches = [None, None];
                 o.redraw();
                 unsafe {
@@ -649,6 +723,7 @@ fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
         }
         WM_LBUTTONUP if o.drag.is_some() => {
             o.drag = None;
+            o.drag_start = None;
             o.locked = true;
             o.resolved = Some((o.selection, o.source()));
             unsafe {
@@ -656,7 +731,10 @@ fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
             }
             o.redraw()
         }
-        WM_LBUTTONDBLCLK if contains(area(o.selection), p) => {
+        WM_LBUTTONDBLCLK
+            if contains(area(o.selection), p)
+                && !o.toolbar().is_some_and(|(_, t)| contains(t, p)) =>
+        {
             done = Some(Some(CaptureAction::Copy))
         }
         WM_RBUTTONDOWN | WM_CLOSE | WM_DISPLAYCHANGE => done = Some(None),
@@ -670,6 +748,7 @@ fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
             VK_S if down(VK_CONTROL) => done = Some(Some(CaptureAction::Save)),
             VK_CONTROL if !o.locked => o.motion(p),
             VK_C => {
+                let mut copied = false;
                 if let Some(color) = o.color() {
                     let hex = format_hex(color);
                     let rgb = format_rgb(color);
@@ -685,15 +764,28 @@ fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
                             &o.sink,
                             NativeEvent::CaptureColorCopied { session, hex, rgb },
                         );
+                        copied = true;
                     }
+                }
+                if copied {
+                    drop(o);
+                    ACTIVE.replace(None);
+                    drop(active);
+                    return Some(0);
                 }
             }
             key @ (VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) => {
                 let dx = i32::from(key == VK_RIGHT) - i32::from(key == VK_LEFT);
                 let dy = i32::from(key == VK_DOWN) - i32::from(key == VK_UP);
                 if o.locked {
-                    o.selection.x += dx as f64;
-                    o.selection.y += dy as f64;
+                    if down(VK_SHIFT) {
+                        o.selection.width = (o.selection.width + dx as f64).max(1.);
+                        o.selection.height = (o.selection.height + dy as f64).max(1.);
+                    } else {
+                        o.selection.x += dx as f64;
+                        o.selection.y += dy as f64;
+                    }
+                    o.clamp_selection();
                     o.resolved = Some((o.selection, o.source()));
                     o.redraw()
                 } else {
@@ -779,6 +871,7 @@ pub(super) fn start(session: u64, options: CaptureOptions, sink: EventSink) -> R
         resolved: None,
         locked: false,
         drag: None,
+        drag_start: None,
         grip: None,
         latches: [None, None],
         choices: vec![],

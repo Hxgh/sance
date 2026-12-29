@@ -896,6 +896,13 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         return s.english ? @"Select an area on one display" : @"请在单个屏幕内选择区域";
     return nil;
 }
+- (void)enforceRecordRestriction {
+    SNCaptureSession *s = self.capture;
+    if (s.activeTool == SNToolRecord && self.recordRestriction) {
+        s.activeTool = SNToolNone;
+        s.notice = self.recordRestriction;
+    }
+}
 - (CGRect)barButtonRect:(NSInteger)index {
     CGFloat gap = kBarGap * ((index >= 5) + (index >= 7) + (index >= 9) + (index >= 13));
     CGFloat x = self.bar.origin.x + kBarPad + index * kBarCell + gap;
@@ -1491,7 +1498,8 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     if (e.clickCount == 2 && contains(s.selection, p) &&
         [self hitHandle:p rect:s.selection] < 0) {
         SNAnnotation *last = s.annotations.lastObject;
-        if (last && last.points.count == 1) {
+        BOOL justPointTool = s.activeTool == SNToolPen || (s.activeTool == SNToolMosaic && s.mosaicBrush);
+        if (justPointTool && last && last.points.count == 1) {
             [s.annotations removeLastObject];
         }
         [s commit:@"copy"];
@@ -1605,6 +1613,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         if (snap)
             moved.origin = sn_snap(s.ctx, moved, &_latch);
         s.selection = [self clampedRect:moved];
+        [self enforceRecordRestriction];
     } else {
         CGPoint a = self.drag < 0 ? self.start : handle(r, 8 - self.drag);
         if (snap) {
@@ -1744,6 +1753,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         if (!CGRectIsEmpty(r)) {
             s.selection = r;
             s.source = SNResolveSource(s.windows, s.selection);
+            [self enforceRecordRestriction];
         }
         [self refresh];
     }

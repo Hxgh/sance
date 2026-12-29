@@ -18,6 +18,7 @@ export interface UpdateDialogView {
   open: () => void;
   close: () => void;
   render: (u: UpdateState, currentVersion: string) => void;
+  showToast: (text: string) => void;
   setTranslator: (t: Translator) => void;
   dispose: () => void;
 }
@@ -36,6 +37,7 @@ export function createUpdateDialog(
   let t = initialT;
   let lastState: UpdateState = { status: "idle" };
   let lastVersion = "";
+  let toastTimer: number | null = null;
 
   const titleEl = el("strong", "");
   titleEl.id = "updateModalTitle";
@@ -57,9 +59,28 @@ export function createUpdateDialog(
   const actionsEl = el("div", "kit-modal-actions");
   const footer = el("footer", "", linkBtn, actionsEl);
 
-  const dialog = el("dialog", "kit-dialog kit-modal", header, bodyEl, footer);
+  const toastEl = el("div", "kit-toast");
+  toastEl.hidden = true;
+  const showToast = (text: string) => {
+    toastEl.textContent = text;
+    toastEl.hidden = false;
+    if (toastTimer !== null) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      toastTimer = null;
+      toastEl.hidden = true;
+    }, 2600);
+  };
+
+  const dialog = el("dialog", "kit-dialog kit-modal", header, bodyEl, footer, toastEl);
   dialog.id = "updateModal";
   dialog.setAttribute("aria-labelledby", "updateModalTitle");
+  dialog.addEventListener("close", () => {
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    toastEl.hidden = true;
+  });
 
   const stopBackdrop = bindDialogBackdropClose(dialog, () => lastState.status !== "installing");
 
@@ -249,11 +270,16 @@ export function createUpdateDialog(
       lastVersion = currentVersion;
       if (dialog.open) redraw();
     },
+    showToast,
     setTranslator: (nextT) => {
       t = nextT;
       if (dialog.open) redraw();
     },
     dispose: () => {
+      if (toastTimer !== null) {
+        window.clearTimeout(toastTimer);
+        toastTimer = null;
+      }
       stopBackdrop();
     },
   };

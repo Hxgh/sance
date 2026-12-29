@@ -175,7 +175,14 @@ static CGRect barFrame(CGRect area, CGRect work) {
     for (int i = 0; i < 4; i++)
         if (CGRectContainsRect(work, candidates[i]))
             return candidates[i];
-    return CGRectZero;
+    // Full-screen selections have no usable outside edge. Keep the controls
+    // visible by placing them inside the work area (the bar is excluded from
+    // the capture filter).
+    CGFloat x0 = round(NSMidX(work) - w / 2.0);
+    CGFloat y0 = round(NSMinY(work) + 12.0);
+    x0 = MAX(NSMinX(work), MIN(x0, NSMaxX(work) - w));
+    y0 = MAX(NSMinY(work), MIN(y0, NSMaxY(work) - h));
+    return CGRectMake(x0, y0, MIN(w, NSWidth(work)), MIN(h, NSHeight(work)));
 }
 
 static void drawSymbolRec(NSString *name, CGRect box, CGFloat pt, NSColor *tint) {
@@ -480,7 +487,7 @@ static double now(void) {
         if (self->_ending)
             return;
         if ([op isEqual:@"recordStop"] || [op isEqual:@"recordCancel"]) {
-            [self finish:[op isEqual:@"recordCancel"] error:nil];
+            [self finish:[op isEqual:@"recordCancel"] || !_thumb error:nil];
             return;
         }
         BOOL pause = [op isEqual:@"toggle"] ? !self->_paused : [op isEqual:@"recordPause"];
@@ -759,22 +766,38 @@ id SNConvertMp4ToGif(NSDictionary *args) {
 
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:srcUrl options:nil];
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSObject *gate = [NSObject new];
+    __block BOOL completed = NO;
     __block AVAssetTrack *track = nil;
     __block double totalSecs = 0;
     [asset loadTracksWithMediaType:AVMediaTypeVideo completionHandler:^(NSArray<AVAssetTrack *> *tracks,
                                                                        NSError *err) {
         (void)err;
-        track = tracks.firstObject;
+        @synchronized (gate) {
+            if (completed) return;
+            track = tracks.firstObject;
+        }
         if (track) {
             [asset loadValuesAsynchronouslyForKeys:@[@"duration"] completionHandler:^{
-                totalSecs = CMTimeGetSeconds(asset.duration);
+                @synchronized (gate) {
+                    if (completed) return;
+                    AVKeyValueStatus status = [asset statusOfValueForKey:@"duration" error:nil];
+                    if (status == AVKeyValueStatusLoaded)
+                        totalSecs = CMTimeGetSeconds(asset.duration);
+                    completed = YES;
+                }
                 dispatch_semaphore_signal(sem);
             }];
         } else {
+            @synchronized (gate) { completed = YES; }
             dispatch_semaphore_signal(sem);
         }
     }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+    BOOL ready = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) == 0;
+    if (!ready) {
+        @synchronized (gate) { completed = YES; }
+        return SNError(@"gif_source_timeout");
+    }
     if (!track || !isfinite(totalSecs) || totalSecs <= 0)
         return SNError(@"gif_source_invalid");
 

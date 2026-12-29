@@ -47,13 +47,26 @@ function copyText(text: string): Promise<void> {
   return Promise.reject(new Error("Clipboard unavailable"));
 }
 
+const flashBtnTimers = new WeakMap<HTMLButtonElement, number>();
+const activeFlashTimers = new Set<number>();
+
 function flashIconBtn(btn: HTMLButtonElement, restorePaths: readonly string[], restoreFilled = false) {
+  const prev = flashBtnTimers.get(btn);
+  if (prev !== undefined) {
+    window.clearTimeout(prev);
+    activeFlashTimers.delete(prev);
+  }
   btn.replaceChildren(svgIcon([...ICONS.check]));
   btn.classList.add("is-active");
-  window.setTimeout(() => {
+  const timerId = window.setTimeout(() => {
+    flashBtnTimers.delete(btn);
+    activeFlashTimers.delete(timerId);
+    if (!btn.isConnected) return;
     btn.replaceChildren(svgIcon([...restorePaths], "0 0 24 24", restoreFilled));
     btn.classList.remove("is-active");
   }, 900);
+  flashBtnTimers.set(btn, timerId);
+  activeFlashTimers.add(timerId);
 }
 
 export function createDetailDialog(
@@ -68,6 +81,7 @@ export function createDetailDialog(
     onTranslate: (id: string, excludeProvider?: string | null) => Promise<LibraryEntryView>;
     onDelete: (id: string) => Promise<void> | void;
     onOpenUrl: (url: string) => void;
+    getGifFps?: () => number;
   },
 ): DetailDialogView {
   let t = initialT;
@@ -79,7 +93,7 @@ export function createDetailDialog(
   let ocrRanEmpty = false;
   let transBusy = false;
   let transError: string | null = null;
-  let gifBusy = false;
+  const convertingIds = new Set<string>();
   let toastTimer: number | null = null;
   let confirmDelete = false;
   let confirmTimer: number | null = null;
@@ -120,7 +134,6 @@ export function createDetailDialog(
   const resetPerItemState = () => {
     ocrBusy = false;
     transBusy = false;
-    gifBusy = false;
     ocrError = null;
     ocrRanEmpty = false;
     transError = null;
@@ -174,6 +187,14 @@ export function createDetailDialog(
   };
 
   const currentIndex = () => (current ? entries.findIndex((e) => e.id === current?.id) : -1);
+
+  const syncPager = () => {
+    const idx = currentIndex();
+    pager.hidden = entries.length < 2 || idx < 0;
+    if (!pager.hidden) {
+      pagerCount.textContent = `${idx + 1} / ${entries.length}`;
+    }
+  };
 
   const stepEntry = (delta: number) => {
     if (entries.length < 2) return;
@@ -283,10 +304,31 @@ export function createDetailDialog(
     return btn;
   };
 
+  const buildMetaText = (entry: LibraryEntryView): string => {
+    const recording = isRecording(entry);
+    const parts: string[] = [];
+    if (entry.width > 0 && entry.height > 0) parts.push(`${entry.width} × ${entry.height}`);
+    if (recording) {
+      const dur = formatDuration(entry.duration_ms);
+      if (dur) parts.push(dur);
+      if (entry.fps && entry.fps > 0) parts.push(t("detailFps", { fps: entry.fps }));
+    }
+    const sz = formatBytes(entry.file_size);
+    if ((recording || isImageSource(entry.source)) && sz) parts.push(sz);
+    if (!recording) {
+      if (entry.transform.rotation !== 0) parts.push(`${entry.transform.rotation}°`);
+      if (entry.opacity < 0.999) {
+        parts.push(t("detailOpacity", { pct: Math.round(entry.opacity * 100) }));
+      }
+    }
+    const ts = formatTimestamp(entry.created_at);
+    if (ts) parts.push(ts);
+    return parts.join(" · ");
+  };
+
   const renderPreviewCol = (entry: LibraryEntryView): HTMLElement => {
     const col = el("div", "sance-detail-col-left");
     const stage = el("div", "sance-detail-stage");
-    const recording = isRecording(entry);
 
     if (entry.media_kind === "mp4") {
       releaseVideo();
@@ -345,25 +387,7 @@ export function createDetailDialog(
       stage.append(el("pre", "sance-detail-text mono", fullText || t("sourceClipboardText")));
     }
 
-    const parts: string[] = [];
-    if (entry.width > 0 && entry.height > 0) parts.push(`${entry.width} × ${entry.height}`);
-    if (recording) {
-      const dur = formatDuration(entry.duration_ms);
-      if (dur) parts.push(dur);
-      if (entry.fps && entry.fps > 0) parts.push(t("detailFps", { fps: entry.fps }));
-    }
-    const sz = formatBytes(entry.file_size);
-    if ((recording || isImageSource(entry.source)) && sz) parts.push(sz);
-    if (!recording) {
-      if (entry.transform.rotation !== 0) parts.push(`${entry.transform.rotation}°`);
-      if (entry.opacity < 0.999) {
-        parts.push(t("detailOpacity", { pct: Math.round(entry.opacity * 100) }));
-      }
-    }
-    const ts = formatTimestamp(entry.created_at);
-    if (ts) parts.push(ts);
-
-    const meta = el("div", "sance-detail-meta mono kit-value", parts.join(" · "));
+    const meta = el("div", "sance-detail-meta mono kit-value", buildMetaText(entry));
     col.append(stage, meta);
     return col;
   };
@@ -578,11 +602,7 @@ export function createDetailDialog(
 
     const recording = isRecording(entry);
     protect(recording ? entry.id : null);
-    const idx = currentIndex();
-    pager.hidden = entries.length < 2 || idx < 0;
-    if (!pager.hidden) {
-      pagerCount.textContent = `${idx + 1} / ${entries.length}`;
-    }
+    syncPager();
 
     titleEl.textContent = entry.source_app || (recording ? t("sourceRecording") : sourceLabel(t, entry.source));
     badgesEl.replaceChildren();
@@ -605,6 +625,17 @@ export function createDetailDialog(
         releaseVideo();
         bodyEl.replaceChildren(renderPreviewCol(entry));
         bodyEl.dataset.recording = entry.id;
+      } else {
+        const meta = bodyEl.querySelector<HTMLElement>(".sance-detail-meta");
+        if (meta) meta.textContent = buildMetaText(entry);
+        if (activeVideo) {
+          activeVideo.setAttribute("aria-label", t("detailVideoLabel"));
+        } else {
+          const img = bodyEl.querySelector<HTMLImageElement>(".sance-detail-img");
+          if (img) img.alt = entry.source_app || t("sourceRecording");
+        }
+        const fallback = bodyEl.querySelector<HTMLElement>(".lib-card-fallback");
+        if (fallback) fallback.textContent = t("previewUnavailable");
       }
     } else {
       releaseVideo();
@@ -663,38 +694,43 @@ export function createDetailDialog(
 
       leftActions.append(copyFileBtn, saveAsBtn, revealBtn, saveBtn);
       if (entry.media_kind === "mp4" && isMacPlatform()) {
+        const isConverting = convertingIds.has(entry.id);
+        const gifTip = t("detailConvertGifTip", { fps: handlers.getGifFps?.() ?? 15 });
         const gifBtn = el(
           "button",
-          `kit-btn sance-detail-primary${gifBusy ? " is-spinning" : ""}`,
-          svgIcon(gifBusy ? [...ICONS.refresh] : [...ICONS.clock]),
-          gifBusy ? t("detailConvertingGif") : t("detailConvertGif"),
+          `kit-btn sance-detail-primary${isConverting ? " is-spinning" : ""}`,
+          svgIcon(isConverting ? [...ICONS.refresh] : [...ICONS.clock]),
+          isConverting ? t("detailConvertingGif") : t("detailConvertGif"),
         );
         gifBtn.type = "button";
-        gifBtn.disabled = gifBusy;
-        gifBtn.title = t("detailConvertGifTip");
-        gifBtn.setAttribute("aria-label", t("detailConvertGifTip"));
+        gifBtn.disabled = isConverting;
+        gifBtn.title = gifTip;
+        gifBtn.setAttribute("aria-label", gifTip);
         gifBtn.onclick = () => {
-          if (gifBusy || !current) return;
+          if (!current) return;
           const srcId = current.id;
+          if (convertingIds.has(srcId)) return;
           const token = viewToken;
-          gifBusy = true;
+          convertingIds.add(srcId);
           redraw();
           void api.convertEntryToGif(srcId).then(
             (created) => {
+              convertingIds.delete(srcId);
               entries = [created, ...entries.filter((e) => e.id !== created.id)];
-              if (!dialog.open || current?.id !== srcId || token !== viewToken) {
-                if (dialog.open) showToast(t("detailConvertedGif"));
-                return;
+              if (!dialog.open) return;
+              if (current?.id === srcId && token === viewToken) {
+                current = created;
+                redraw();
+              } else {
+                syncPager();
+                if (current?.id === srcId) redraw();
               }
-              gifBusy = false;
-              current = created;
-              redraw();
               showToast(t("detailConvertedGif"));
             },
             (err) => {
-              if (!dialog.open || current?.id !== srcId || token !== viewToken) return;
-              gifBusy = false;
-              redraw();
+              convertingIds.delete(srcId);
+              if (!dialog.open) return;
+              if (current?.id === srcId) redraw();
               showToast(t("actionFailed", { msg: String(err) }));
             },
           );
@@ -798,7 +834,7 @@ export function createDetailDialog(
     },
     syncList: (list) => {
       entries = list;
-      if (dialog.open && current) redraw();
+      if (dialog.open && current) syncPager();
     },
     update: (entry) => {
       if (!current || current.id !== entry.id) return;
@@ -820,6 +856,8 @@ export function createDetailDialog(
       stopBackdrop();
       if (toastTimer !== null) window.clearTimeout(toastTimer);
       if (confirmTimer !== null) window.clearTimeout(confirmTimer);
+      for (const timerId of activeFlashTimers) window.clearTimeout(timerId);
+      activeFlashTimers.clear();
     },
   };
 }

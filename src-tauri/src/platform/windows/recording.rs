@@ -58,7 +58,15 @@ impl RecordingBackend for WindowsPlatform {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&req, &sink, rx)))
                         .unwrap_or_else(|_| Err("recording_failed".into()));
                 ACTIVE.lock().unwrap().take();
-                sink(result.unwrap_or_else(RecordingEvent::Failed));
+                let event = result.unwrap_or_else(RecordingEvent::Failed);
+                match &event {
+                    RecordingEvent::Failed(_) => WindowsPlatform.show_record_notice("录制失败"),
+                    RecordingEvent::Completed(_) => {
+                        WindowsPlatform.show_record_notice("录制已完成")
+                    }
+                    _ => {}
+                }
+                sink(event);
             })
             .map_err(|e| e.to_string())?;
         *state = Some((id, tx));
@@ -90,6 +98,10 @@ fn dimensions(w: u32, h: u32, format: RecordingFormat, limit: u32) -> (u32, u32)
         }
     };
     (scale(w), scale(h))
+}
+
+fn adaptive_bitrate(width: u32, height: u32, fps: u64) -> u32 {
+    (u64::from(width) * u64::from(height) * fps / 8).clamp(256_000, 12_000_000) as u32
 }
 
 // BT.601 limited range. Each interleaved UV pair covers a 2x2 luma block.
@@ -253,7 +265,7 @@ impl Mp4 {
                 Ok(t)
             };
             let output = media(&MFVideoFormat_H264)?;
-            output.SetUINT32(&MF_MT_AVG_BITRATE, 6_000_000)?;
+            output.SetUINT32(&MF_MT_AVG_BITRATE, adaptive_bitrate(w, h, fps))?;
             let stream = writer.AddStream(&output)?;
             let input = media(&MFVideoFormat_NV12)?;
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, w)?;
@@ -331,7 +343,7 @@ impl Encoder {
                 u64::from(req.prefs.fps),
             )
             .map(Self::Mp4)
-            .map_err(|_| UNAVAILABLE.into()),
+            .map_err(message),
             RecordingFormat::Gif => {
                 // Stable 6x6x6 colour cube plus 40 greys avoids per-frame palette training.
                 let mut palette = Vec::with_capacity(768);
@@ -637,18 +649,19 @@ fn run(
             return Err("recording_display".into());
         }
     }
-    let b = info.rcMonitor;
+    let monitor = info.rcMonitor;
+    let work = info.rcWork;
     let (sw, sh) = (r.right - r.left, r.bottom - r.top);
     if sw < 16
         || sh < 16
-        || r.left < b.left
-        || r.top < b.top
-        || r.right > b.right
-        || r.bottom > b.bottom
+        || r.left < monitor.left
+        || r.top < monitor.top
+        || r.right > monitor.right
+        || r.bottom > monitor.bottom
         || req
             .display_id
             .as_ref()
-            .is_some_and(|id| *id != format!("{}:{}", b.left, b.top))
+            .is_some_and(|id| *id != format!("{}:{}", monitor.left, monitor.top))
     {
         return Err("recording_region".into());
     }
@@ -660,7 +673,7 @@ fn run(
         None
     };
     let mut encoder = Encoder::open(req, w, h)?;
-    let controls = Controls::open(req.session, r, b)?;
+    let controls = Controls::open(req.session, r, work)?;
     let (seconds, bytes, _) = req.prefs.format.limits();
     let fps = req.prefs.fps as u64;
     let limit = Duration::from_secs(seconds);
@@ -814,6 +827,12 @@ mod tests {
         );
         assert_eq!(dimensions(101, 99, RecordingFormat::Mp4, 1920), (100, 98));
         assert_eq!(dimensions(101, 99, RecordingFormat::Gif, 960), (101, 99));
+    }
+    #[test]
+    fn bitrate_scales_with_resolution_and_fps() {
+        assert_eq!(adaptive_bitrate(640, 480, 30), 1_152_000);
+        assert_eq!(adaptive_bitrate(16, 16, 1), 256_000);
+        assert_eq!(adaptive_bitrate(3840, 2160, 120), 12_000_000);
     }
     #[test]
     fn bar_uses_free_space_on_negative_origin_monitor() {

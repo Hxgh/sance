@@ -1,6 +1,24 @@
 use super::*;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 thread_local! {static CURRENT:Cell<HWND>=const{Cell::new(null_mut())};}
+fn win_text(s: &str) -> Vec<u16> {
+    wide(&s.replace("\r\n", "\n").replace('\n', "\r\n"))
+}
+fn provider_name(s: &str, zh: bool) -> String {
+    match s {
+        "google" => "Google".into(),
+        "mymemory" => "MyMemory".into(),
+        "openai_compatible" => {
+            if zh {
+                "OpenAI 兼容".into()
+            } else {
+                "OpenAI compatible".into()
+            }
+        }
+        "deepl" => "DeepL".into(),
+        other => other.to_owned(),
+    }
+}
 pub(super) fn close() {
     let h = CURRENT.replace(null_mut());
     if !h.is_null() {
@@ -77,11 +95,19 @@ fn command(h: HWND, id: usize, data: &InspectorPayload, sink: &EventSink) {
     }
 }
 fn child(h: HWND, class: &str, s: &str, id: usize, r: RECT, style: u32) -> Result<HWND, String> {
+    let dpi = unsafe { GetDpiForWindow(h) }.max(96);
+    let scale = |v: i32| v.saturating_mul(dpi as i32) / 96;
+    let r = rect(
+        scale(r.left),
+        scale(r.top),
+        scale(r.right - r.left),
+        scale(r.bottom - r.top),
+    );
     unsafe {
         let ctrl = CreateWindowExW(
             0,
             wide(class).as_ptr(),
-            wide(s).as_ptr(),
+            win_text(s).as_ptr(),
             WS_VISIBLE | WS_CHILD | style,
             r.left,
             r.top,
@@ -95,10 +121,30 @@ fn child(h: HWND, class: &str, s: &str, id: usize, r: RECT, style: u32) -> Resul
         if ctrl.is_null() {
             return Err(error());
         }
+        let font = CreateFontW(
+            -scale(14),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.into(),
+            OUT_DEFAULT_PRECIS.into(),
+            CLIP_DEFAULT_PRECIS.into(),
+            DEFAULT_QUALITY.into(),
+            (DEFAULT_PITCH | FF_DONTCARE).into(),
+            wide("Segoe UI").as_ptr(),
+        );
         SendMessageW(
             ctrl,
             WM_SETFONT,
-            GetStockObject(DEFAULT_GUI_FONT) as usize,
+            if font.is_null() {
+                GetStockObject(DEFAULT_GUI_FONT) as usize
+            } else {
+                font as usize
+            },
             1,
         );
         Ok(ctrl)
@@ -148,22 +194,28 @@ fn layout(h: HWND, d: &InspectorPayload, sink: &EventSink) -> Result<(), String>
         h,
         "STATIC",
         if d.loading_ocr { "OCR …" } else { "OCR" },
-        0,
+        if y < 200 { 20 } else { 21 },
         rect(10, y + 6, 200, 22),
         0,
     )?;
     button(3, 326, y, 64, copy)?;
     edit(y + 32, d.ocr_text.as_deref().unwrap_or_default())?;
     y += 160;
-    let provider =
+    let provider = provider_name(
         d.translate_provider
             .as_deref()
-            .unwrap_or(if zh { "翻译" } else { "Translation" });
+            .unwrap_or(if zh { "翻译" } else { "Translation" }),
+        zh,
+    );
     child(
         h,
         "STATIC",
-        if d.loading_translate { "…" } else { provider },
-        0,
+        if d.loading_translate {
+            "…"
+        } else {
+            &provider
+        },
+        30,
         rect(10, y + 6, 180, 22),
         0,
     )?;
@@ -193,6 +245,45 @@ fn layout(h: HWND, d: &InspectorPayload, sink: &EventSink) -> Result<(), String>
     Ok(())
 }
 pub(super) fn show(payload: InspectorPayload, sink: EventSink) -> Result<(), String> {
+    if let Some(h) = (!CURRENT.get().is_null()).then_some(CURRENT.get()) {
+        let zh = payload.language.starts_with("zh");
+        unsafe {
+            SetWindowTextW(
+                GetDlgItem(h, 20),
+                win_text(payload.ocr_text.as_deref().unwrap_or_default()).as_ptr(),
+            );
+            SetWindowTextW(
+                GetDlgItem(h, 21),
+                win_text(
+                    payload
+                        .translate_error
+                        .as_deref()
+                        .or(payload.translated_text.as_deref())
+                        .unwrap_or_default(),
+                )
+                .as_ptr(),
+            );
+            SetWindowTextW(
+                GetDlgItem(h, 30),
+                wide(&provider_name(
+                    payload.translate_provider.as_deref().unwrap_or(if zh {
+                        "翻译"
+                    } else {
+                        "Translation"
+                    }),
+                    zh,
+                ))
+                .as_ptr(),
+            );
+            EnableWindow(GetDlgItem(h, 3), i32::from(payload.ocr_text.is_some()));
+            EnableWindow(
+                GetDlgItem(h, 4),
+                i32::from(payload.translated_text.is_some() || payload.translate_error.is_some()),
+            );
+            InvalidateRect(h, null(), 1);
+        }
+        return Ok(());
+    }
     close();
     let d = Rc::new(payload);
     let a = d.anchor;
@@ -202,7 +293,8 @@ pub(super) fn show(payload: InspectorPayload, sink: EventSink) -> Result<(), Str
     let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
     let mut frame = rect(0, 0, 400, if d.qr_payloads.is_empty() { 332 } else { 370 });
     let monitor = unsafe { MonitorFromPoint(POINT { x: x - 9, y }, MONITOR_DEFAULTTONEAREST) };
-    let (mut dpi, mut dpi_y) = (96, 96);
+    let dpi = unsafe { GetDpiForWindow(CURRENT.get()) };
+    let (mut dpi, mut dpi_y) = (if dpi == 0 { 96 } else { dpi }, 96);
     unsafe {
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
         AdjustWindowRectExForDpi(&mut frame, style, 0, ex, dpi);

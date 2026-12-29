@@ -43,6 +43,8 @@ pub struct TranslateConfig {
     pub target_lang: String,
     #[serde(default)]
     pub priority: TranslatePriority,
+    #[serde(default)]
+    pub custom_model: String,
     pub has_custom_key: bool,
 }
 
@@ -427,8 +429,13 @@ impl TranslateEngine {
                 )
             }
             _ => {
+                let model = if cfg.custom_model.trim().is_empty() {
+                    "gpt-4o-mini"
+                } else {
+                    cfg.custom_model.trim()
+                };
                 let body = json!({
-                    "model": "gpt-4o-mini",
+                    "model": model,
                     "messages": [
                         {"role": "system", "content": format!("Translate into {target}. Return only the translation.")},
                         {"role": "user", "content": req.text}
@@ -779,7 +786,25 @@ mod tests {
             let requests = task.await.unwrap();
             assert!(requests[0].starts_with(&format!("POST {path} ")));
             assert!(requests[0].contains(&format!("{auth} fixture")));
+            if kind == CustomTranslateKind::OpenAiCompatible {
+                assert!(requests[0].contains("\"model\":\"gpt-4o-mini\""));
+            }
         }
+        let encoded = serde_json::to_value(TranslateConfig {
+            custom_model: "  my-model  ".into(),
+            ..TranslateConfig::default_keyless()
+        })
+        .unwrap();
+        assert_eq!(encoded["custom_model"], "  my-model  ");
+        let (url, task) = fixture(200, r#"{"choices":[{"message":{"content":"ok"}}]}"#, 1).await;
+        cfg.custom_kind = CustomTranslateKind::OpenAiCompatible;
+        cfg.custom_endpoint = url;
+        cfg.custom_model = "  my-model  ".into();
+        engine
+            .translate(&cfg, &request(), Some("fixture"), &[])
+            .await
+            .unwrap();
+        assert!(task.await.unwrap()[0].contains("\"model\":\"my-model\""));
         for _ in 0..3 {
             engine.record("mymemory", Some(&Failure::Network))
         }

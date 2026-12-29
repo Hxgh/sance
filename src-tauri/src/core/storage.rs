@@ -357,9 +357,9 @@ UPDATE entries SET media_kind=CASE source WHEN '"clipboard_text"' THEN 'text' WH
                 let filename = file.file_name();
                 let filename = filename.to_string_lossy();
                 let stale = match name {
-                    "staging" => filename
-                        .split_once(".part.")
-                        .is_some_and(|(id, ext)| valid_id(id) && matches!(ext, "mp4" | "gif")),
+                    "staging" => filename.split_once(".part.").is_some_and(|(id, ext)| {
+                        valid_id(id) && matches!(ext, "mp4" | "gif" | "gif.tmp.mp4")
+                    }),
                     "" => filename == "index.json.tmp",
                     _ if filename.ends_with(".tmp") => true,
                     _ => match filename.rsplit_once('.') {
@@ -745,6 +745,8 @@ PRAGMA user_version=1;",
         let root = dir.join("library");
         let foreign = root.join("staging/foreign.part.mp4");
         fs::write(&foreign, []).unwrap();
+        let gif_tmp = root.join(format!("staging/{}.part.gif.tmp.mp4", new_entry_id()));
+        fs::write(&gif_tmp, []).unwrap();
         let stale = db.staging_path(&new_entry_id(), "gif").unwrap();
         fs::write(&stale, []).unwrap();
         assert!(db.staging_path("../bad", "gif").is_err());
@@ -770,7 +772,7 @@ PRAGMA user_version=1;",
             fs::write(&staged, b"movie").unwrap();
             db.commit_recording(&e, &staged, b"thumb").unwrap();
             db.reconcile(2, &p).unwrap();
-            assert!(foreign.exists() && !stale.exists() && !staged.exists());
+            assert!(foreign.exists() && !gif_tmp.exists() && !stale.exists() && !staged.exists());
             assert_eq!(fs::read(&dest).unwrap(), b"movie");
             assert_eq!(db.toggle_saved(&id, 10, &p).unwrap(), Some(true));
             assert_eq!(db.toggle_saved(&id, 100, &p).unwrap(), Some(false));

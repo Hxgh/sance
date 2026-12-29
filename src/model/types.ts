@@ -54,6 +54,7 @@ export interface TranslateConfig {
   free_chain_enabled: boolean;
   custom_kind: CustomTranslateKind;
   custom_endpoint: string;
+  custom_model?: string;
   libre_endpoint: string;
   target_lang: string;
   priority: TranslatePriority;

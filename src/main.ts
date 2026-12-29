@@ -24,6 +24,7 @@ import {
   appWindow,
   onLibraryChanged,
   onOpenDetail,
+  onRecordingError,
   onScreenCaptureAccess,
   onCaptureTools,
   onShortcutTrigger,
@@ -80,6 +81,42 @@ let libraryQuerySeq = 0;
 let libraryRefreshTimer: number | null = null;
 let lastLibraryBackendKey = "";
 let mainToastTimer: number | null = null;
+let detailExternalContext = false;
+
+const formatRecordingError = (code: string): string => {
+  switch (code) {
+    case "recording_start_timeout":
+      return t("recErrStartTimeout");
+    case "recording_writer_failed":
+      return t("recErrWriterFailed");
+    case "gif_export_failed":
+      return t("recErrGifExportFailed");
+    case "recording_limit":
+      return t("recErrLimit");
+    case "recording_busy":
+      return t("recErrBusy");
+    case "media_foundation_unavailable":
+      return t("recErrMediaFoundation");
+    case "display_configuration_changed":
+      return t("recErrDisplayChanged");
+    default:
+      return t("recErrGeneric", { msg: code });
+  }
+};
+
+const showUpdateActionError = (err: unknown) => {
+  const raw = String(err);
+  const msg = raw.includes("recording_busy")
+    ? t("recordingBusyUpdate")
+    : t("actionFailed", { msg: raw });
+  if (updateDialog.dialog.open) {
+    updateDialog.showToast(msg);
+  } else if (settingsDialog.dialog.open) {
+    settingsDialog.showToast(msg);
+  } else {
+    showMainToast(msg);
+  }
+};
 
 const stopTooltips = initFlatTooltips();
 window.addEventListener("beforeunload", () => {
@@ -133,17 +170,24 @@ const syncDocumentMeta = (syncBackend: boolean) => {
 };
 
 const syncDetailFromSnapshot = (snap: LibrarySnapshot) => {
-  detailDialog.syncList(snap.entries);
   const openId = detailDialog.getCurrentId();
-  if (!openId) return;
+  if (!openId) {
+    detailExternalContext = false;
+    detailDialog.syncList(snap.entries);
+    return;
+  }
+  const hasFilter =
+    libraryView.getFilter() !== "all" ||
+    Boolean(libraryView.getSearch().trim()) ||
+    Boolean(libraryView.getSourceApp());
+  if (!detailExternalContext || !hasFilter) {
+    detailExternalContext = false;
+    detailDialog.syncList(snap.entries);
+  }
   const latest = snap.entries.find((entry) => entry.id === openId);
   if (latest) {
     detailDialog.update(latest);
-  } else if (
-    libraryView.getFilter() === "all" &&
-    !libraryView.getSearch().trim() &&
-    !libraryView.getSourceApp()
-  ) {
+  } else if (!hasFilter) {
     detailDialog.close();
   }
 };
@@ -238,10 +282,10 @@ const openSystemSettingsPane = (pane: "screen_capture" | "accessibility") => {
 };
 
 const updateDialog = createUpdateDialog(t, {
-  onDownload: () => void api.downloadUpdate().catch((e) => settingsDialog.showToast(String(e))),
+  onDownload: () => void api.downloadUpdate().catch(showUpdateActionError),
   onPause: () => void api.pauseUpdate().catch(() => {}),
   onCancel: () => void api.cancelUpdate().catch(() => {}),
-  onInstall: () => void api.installUpdate().catch((e) => settingsDialog.showToast(String(e))),
+  onInstall: () => void api.installUpdate().catch(showUpdateActionError),
   onRetryCheck: () => void api.checkUpdate(false).catch(() => {}),
   onOpenUrl: (url) => void api.openUrl(url).catch(() => {}),
 });
@@ -288,6 +332,7 @@ const detailDialog = createDetailDialog(t, {
   onTranslate: async (id, excludeProvider) => {
     const updated = await api.translateEntry(id, excludeProvider);
     refreshLibrary();
+    void api.getState().then(applyBackendSnapshot).catch(() => {});
     return updated;
   },
   onDelete: async (id) => {
@@ -301,6 +346,13 @@ const detailDialog = createDetailDialog(t, {
     }
   },
   onOpenUrl: (url) => void api.openUrl(url).catch(() => {}),
+  getGifFps: () => {
+    const rec = backend?.recording;
+    if (rec && rec.format === "gif" && (rec.fps === 10 || rec.fps === 15 || rec.fps === 20)) {
+      return rec.fps;
+    }
+    return 15;
+  },
 });
 
 const settingsDialog = createSettingsDialog(t, {
@@ -417,7 +469,15 @@ const settingsDialog = createSettingsDialog(t, {
   onRelaunch: () => {
     void api.relaunchApp().catch(() => {});
   },
-  onSaveTranslate: async (freeChain, kind, endpoint, libreEndpoint, targetLang, priority) => {
+  onSaveTranslate: async (
+    freeChain,
+    kind,
+    endpoint,
+    libreEndpoint,
+    targetLang,
+    priority,
+    customModel,
+  ) => {
     const next = await api.setTranslateConfig(
       freeChain,
       kind,
@@ -425,12 +485,23 @@ const settingsDialog = createSettingsDialog(t, {
       libreEndpoint,
       targetLang,
       priority,
+      customModel,
     );
     applyBackendSnapshot(next);
   },
   onSaveApiKey: async (apiKey) => {
     const next = await api.setTranslateApiKey(apiKey);
     applyBackendSnapshot(next);
+  },
+  onRefreshState: () => {
+    void api
+      .getState()
+      .then((next) => {
+        if (!next) return;
+        const prevUpdate = backend?.update;
+        applyBackendSnapshot(prevUpdate ? { ...next, update: prevUpdate } : next);
+      })
+      .catch(() => {});
   },
   onCheckUpdate: async () => {
     try {
@@ -452,7 +523,10 @@ const settingsDialog = createSettingsDialog(t, {
 
 const libraryView = createLibraryView(t, {
   onQueryChange: () => refreshLibrary(),
-  onOpenDetail: (entry) => detailDialog.open(entry, library?.entries ?? [entry]),
+  onOpenDetail: (entry) => {
+    detailExternalContext = false;
+    detailDialog.open(entry, library?.entries ?? [entry]);
+  },
   onPin: (id) => {
     void api
       .pinEntry(id)
@@ -479,18 +553,23 @@ const libraryView = createLibraryView(t, {
       if (entry.media_kind === "mp4" || entry.media_kind === "gif") {
         await api.copyEntryFile(entry.id);
         showMainToast(t("detailFileCopied"));
+        return true;
       } else if (isImageSource(entry.source)) {
         await api.copyEntryImage(entry.id);
         showMainToast(t("detailImageCopied"));
+        return true;
       } else {
         const text = (entry.payload ?? entry.ocr_text ?? "").trim();
         if (text && navigator.clipboard?.writeText) {
           await navigator.clipboard.writeText(text);
           showMainToast(t("detailCopied"));
+          return true;
         }
+        return false;
       }
     } catch (err) {
       showMainToast(t("actionFailed", { msg: String(err) }));
+      return false;
     }
   },
   onDelete: (id) => {
@@ -634,12 +713,40 @@ const onWindowFocus = () => {
 window.addEventListener("focus", onWindowFocus);
 
 const unlistenDetail = onOpenDetail((id) => {
-  void api.listLibrary("all", "").then(({ entries }) => {
-    const entry = entries.find((item) => item.id === id);
-    if (entry) detailDialog.open(entry, entries);
+  void api.listLibrary("all", "").then((allSnap) => {
+    const entry = allSnap.entries.find((item) => item.id === id);
+    if (!entry) return;
+    const hasFilter =
+      libraryView.getFilter() !== "all" ||
+      Boolean(libraryView.getSearch().trim()) ||
+      Boolean(libraryView.getSourceApp());
+    if (!hasFilter) {
+      if (libraryRefreshTimer !== null) {
+        window.clearTimeout(libraryRefreshTimer);
+        libraryRefreshTimer = null;
+      }
+      ++libraryQuerySeq;
+      library = allSnap;
+      lastLibraryBackendKey = libraryBackendKey(backend);
+      libraryView.render(library, backend);
+      settingsDialog.render(backend, prefs, library);
+      detailExternalContext = false;
+      detailDialog.open(entry, allSnap.entries);
+      return;
+    }
+    if (library?.entries.some((item) => item.id === id)) {
+      detailExternalContext = false;
+      detailDialog.open(entry, library.entries);
+    } else {
+      detailExternalContext = true;
+      detailDialog.open(entry, allSnap.entries);
+    }
   });
 });
 const unlistenLibrary = onLibraryChanged(scheduleLibraryRefresh);
+const unlistenRecordingError = onRecordingError((code) => {
+  showMainToast(formatRecordingError(code));
+});
 const unlistenTools = onCaptureTools((tools) => {
   if (backend) applyBackendSnapshot({ ...backend, ...tools });
 });
@@ -698,6 +805,7 @@ window.addEventListener(
     void unlistenShortcut.then((fn) => fn());
     void unlistenDetail.then((fn) => fn());
     void unlistenLibrary.then((fn) => fn());
+    void unlistenRecordingError.then((fn) => fn());
     void unlistenTools.then((fn) => fn());
     void unlistenCaptureAccess.then((fn) => fn());
   },

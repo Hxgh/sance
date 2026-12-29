@@ -5,6 +5,7 @@ use super::{
 };
 use crate::core::{frame::*, snap::LogicalRect};
 use ::windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use std::os::windows::process::CommandExt;
 use std::{
     cell::{Cell, RefCell},
     ptr::{null, null_mut},
@@ -330,7 +331,65 @@ impl WindowsPlatform {
         let src = src_path.to_path_buf();
         ui(move |_| system::save_file(&name, &ext, &src))
     }
-    pub fn show_record_notice(&self, _text: &str) {}
+    pub fn show_record_notice(&self, text: &str) {
+        let text = text.to_owned();
+        let _ = ui(move |_| {
+            let monitor = unsafe { MonitorFromPoint(cursor(), MONITOR_DEFAULTTONEAREST) };
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            unsafe {
+                GetMonitorInfoW(monitor, &mut info);
+            }
+            let width = 360;
+            let height = 34;
+            let b = info.rcWork;
+            let r = rect(
+                (b.left + b.right - width) / 2,
+                b.bottom - height - 24,
+                width,
+                height,
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1800);
+            let h = window(
+                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_POPUP,
+                r,
+                null_mut(),
+                Rc::new(move |hwnd, msg, _, _| match msg {
+                    WM_PAINT => unsafe {
+                        let mut ps = PAINTSTRUCT::default();
+                        let dc = BeginPaint(hwnd, &mut ps);
+                        FillRect(dc, &ps.rcPaint, GetStockObject(BLACK_BRUSH));
+                        SetBkMode(dc, TRANSPARENT as i32);
+                        SetTextColor(dc, 0xffffff);
+                        let mut area = rect(8, 0, width - 16, height);
+                        DrawTextW(
+                            dc,
+                            wide(&text).as_ptr(),
+                            -1,
+                            &mut area,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                        EndPaint(hwnd, &ps);
+                        Some(0)
+                    },
+                    WM_TIMER if std::time::Instant::now() >= deadline => unsafe {
+                        DestroyWindow(hwnd);
+                        Some(0)
+                    },
+                    WM_ERASEBKGND => Some(1),
+                    _ => None,
+                }),
+            )?;
+            unsafe {
+                SetTimer(h, 1, 100, None);
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
+            Ok(())
+        });
+    }
     pub fn open_system_settings(&self, _pane: &str) -> Result<(), String> {
         Ok(())
     }
@@ -346,13 +405,11 @@ impl WindowsPlatform {
     pub fn reveal_in_file_manager(&self, path: &std::path::Path) -> Result<(), String> {
         let mut explorer = std::process::Command::new("explorer.exe");
         if path.is_file() {
-            explorer.arg("/select,");
+            explorer.raw_arg(format!("/select,\"{}\"", path.display()));
+        } else {
+            explorer.arg(path);
         }
-        explorer
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        explorer.spawn().map(|_| ()).map_err(|e| e.to_string())
     }
 }
 

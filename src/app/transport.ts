@@ -59,8 +59,6 @@ export const api = {
   triggerCapture: () => invoke<void>("trigger_capture"),
   listLibrary: (filter: LibraryFilter, search: string, sourceApp?: string | null) =>
     invoke<LibrarySnapshot>("list_library", { filter, search, sourceApp: sourceApp ?? null }),
-  setRetention: (days: number | null, maxMb: number) =>
-    invoke<AppSnapshot>("set_retention", { days, maxMb }),
   pinEntry: (id: string) => invoke<LibrarySnapshot>("pin_entry", { id }),
   copyEntryImage: (id: string) => invoke<void>("copy_entry_image", { id }),
   saveEntryAs: (id: string) => invoke<boolean>("save_entry_as", { id }),
@@ -93,6 +91,7 @@ export const api = {
     libreEndpoint: string,
     targetLang: string,
     priority?: TranslatePriority,
+    customModel?: string,
   ) =>
     invoke<AppSnapshot>("set_translate_config", {
       freeChainEnabled,
@@ -101,6 +100,7 @@ export const api = {
       libreEndpoint,
       targetLang,
       priority: priority ?? null,
+      customModel: customModel ?? null,
     }),
   setTranslateApiKey: (apiKey: string) =>
     invoke<AppSnapshot>("set_translate_api_key", { apiKey }),
@@ -156,6 +156,12 @@ export function onScreenCaptureAccess(cb: (granted: boolean) => void): Promise<U
 export function onLibraryChanged(cb: (revision: number) => void): Promise<UnlistenFn> {
   return listen<number>("sance-library-changed", ({ payload }) => {
     cb(typeof payload === "number" ? payload : 0);
+  });
+}
+
+export function onRecordingError(cb: (code: string) => void): Promise<UnlistenFn> {
+  return listen<string>("sance-recording-error", ({ payload }) => {
+    if (typeof payload === "string" && payload) cb(payload);
   });
 }
 

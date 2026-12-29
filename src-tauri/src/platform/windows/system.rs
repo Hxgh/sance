@@ -342,8 +342,27 @@ pub(super) fn save_file(name: &str, ext: &str, src: &std::path::Path) -> Result<
         };
     }
     let end = buf.iter().position(|&v| v == 0).unwrap_or(buf.len());
-    std::fs::copy(src, OsString::from_wide(&buf[..end])).map_err(|e| e.to_string())?;
+    let dst = std::path::PathBuf::from(OsString::from_wide(&buf[..end]));
+    if same_file_path(src, &dst) {
+        return Ok(true);
+    }
+    std::fs::copy(src, dst).map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+fn same_file_path(src: &std::path::Path, dst: &std::path::Path) -> bool {
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(src), std::fs::canonicalize(dst)) {
+        return a == b;
+    }
+    let absolute = |p: &std::path::Path| {
+        let p = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(p)
+        };
+        p.to_string_lossy().replace('/', "\\").to_ascii_lowercase()
+    };
+    absolute(src) == absolute(dst)
 }
 
 pub(super) fn copy_file(path: &std::path::Path) -> Result<(), String> {
@@ -370,6 +389,11 @@ pub(super) fn copy_file(path: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detects_same_path_without_copying() {
+        let p = std::env::temp_dir().join("sance-save-file-test.tmp");
+        assert!(same_file_path(&p, &p));
+    }
     #[test]
     fn padded_bgr_rows() {
         let mut data = vec![0; 40];

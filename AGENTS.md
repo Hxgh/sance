@@ -24,7 +24,7 @@
 ## 现状与诚实验收
 
 当前已完成 **V1 全功能代码实现**：
-- 已完成：`tauri-kit` 动态托盘扩展同步与零漂移校验、A4 异或交叠品牌图标与 7 帧 Windows `icon.ico` / macOS `icon.icns`、SQLite WAL 持久化与 320px 缩略图管线、`sance-media://` 受限媒体协议、纯 Rust Sobel 边缘磁吸、免 Key 降级翻译链与源级熔断及系统钥匙串凭据、macOS 15+ Objective-C（ScreenCaptureKit / NSPanel / Vision OCR & QR / Keychain / AX 可选控件吸附）原生桥接、Windows 10/11（GDI / DWM / Win32 Layered 贴图 / `SHDoDragDrop` 拖出 / `Windows.Media.Ocr` / Credential Manager / UIA 可选控件吸附）原生层、冷路径图库/纯平大图详情弹窗/六分区设置面板与双端自动单测。
+- 已完成：`tauri-kit` 动态托盘扩展同步与零漂移校验、A4 异或交叠品牌图标与 7 帧 Windows `icon.ico` / macOS `icon.icns`、SQLite WAL 持久化与 320px 缩略图管线、`sance-media://` 受限媒体协议、纯 Rust Sobel 边缘磁吸、免 Key 降级翻译链与源级熔断及系统钥匙串凭据、macOS 15+ Objective-C（ScreenCaptureKit / NSPanel / Vision OCR & QR / Keychain / AX 可选控件吸附）原生桥接、Windows 10/11（GDI / DWM / Win32 Layered 贴图 / `SHDoDragDrop` 拖出 / `Windows.Media.Ocr` / Credential Manager / UIA 可选控件吸附）原生层、冷路径图库/纯平大图详情弹窗/八分区设置面板（Windows 七分区）与双端自动单测。
 - 实机验证边界：macOS 已在 Apple Silicon 本机完成编译、全量单测、打包与启动烟雾验证（需本机授予录屏/辅助功能权限后方可体验完整交互）；Windows 已完成 `x86_64-pc-windows-msvc` 交叉 `clippy -D warnings` 与测试二进制编译链接，仍需在 Windows 10/11 实机验收混合 DPI 多屏、WinRT OCR 与拖放交互。
 
 ## 常用验证命令

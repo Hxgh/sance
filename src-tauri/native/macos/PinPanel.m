@@ -1,5 +1,6 @@
 #import "SanceNative.h"
 #import <QuartzCore/QuartzCore.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static void drawSymbolTintedPin(NSString *name, CGRect box, CGFloat pt, NSColor *tint) {
     NSImage *base = SNSymbol(name, pt, NSFontWeightMedium);
@@ -101,7 +102,7 @@ static NSScreen *screenForRect(CGRect r) {
 @property(strong) NSColor *frameColor;
 - (void)toggleReader;
 - (void)toggleTranslation;
-@property BOOL saved, english, hoverPin, hoverBar, exporting, copiedFlash, overlayActive, overlayLoading;
+@property BOOL saved, english, hoverPin, hoverBar, through, exporting, copiedFlash, overlayActive, overlayLoading;
 @property BOOL dirtyMove, dirtyResize;
 @property(strong) NSTimer *hudTimer, *hideBarTimer, *flashTimer, *syncTimer, *opacityTimer;
 @property(strong) SNKeyPanel *toolbarPanel;
@@ -129,6 +130,7 @@ static NSScreen *screenForRect(CGRect r) {
 - (void)cleanupAuxPanels;
 - (void)flushGeometrySync;
 - (void)syncLayers;
+- (void)saveCurrentPng;
 @end
 
 static const CGFloat kPinBarCell = 30.0;
@@ -350,9 +352,10 @@ static const CGFloat kPinBarH = 34.0;
 }
 - (void)syncLayers {
     BOOL useGpuLayer = (_image != nil) && !_exporting && !_reader && !(_overlayActive && _overlayBlocks.count);
-    BOOL active = _hoverPin || _hoverBar;
-    NSColor *border = active ? [_frameColor colorWithAlphaComponent:0.85]
-                             : [NSColor.separatorColor colorWithAlphaComponent:0.95];
+    BOOL active = !_through && (_hoverPin || _hoverBar);
+    NSColor *border = _through ? [NSColor.separatorColor colorWithAlphaComponent:0.45]
+                               : (active ? [_frameColor colorWithAlphaComponent:0.85]
+                                         : [NSColor.separatorColor colorWithAlphaComponent:0.95]);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _imageLayer.hidden = !useGpuLayer;
@@ -772,7 +775,8 @@ static const CGFloat kPinBarH = 34.0;
         else
             [self emit:@"copy" value:nil];
     } else if (cmd && [k isEqual:@"s"]) {
-        [self emit:@"save" value:nil];
+        if (_overlayActive && _overlayBlocks.count) [self saveCurrentPng];
+        else [self emit:@"save" value:nil];
     } else if ([k isEqual:@"r"]) {
         [self rotateClockwise];
     } else if (e.keyCode >= 123 && e.keyCode <= 126) {
@@ -841,12 +845,16 @@ static const CGFloat kPinBarH = 34.0;
         _transform[@"flip_y"] = @(![_transform[@"flip_y"] boolValue]);
         break;
     case 3:
+        _through = YES;
+        _hoverPin = NO;
+        _hoverBar = NO;
         self.window.ignoresMouseEvents = YES;
         [self hideToolbarNow];
         [self emit:@"through" value:@YES];
         return;
     case 4:
-        [self emit:@"save" value:nil];
+        if (_overlayActive && _overlayBlocks.count) [self saveCurrentPng];
+        else [self emit:@"save" value:nil];
         return;
     case 5:
         [self resetSize];
@@ -946,6 +954,15 @@ static const CGFloat kPinBarH = 34.0;
     }
     return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
 }
+- (void)saveCurrentPng {
+    NSData *png = [self snapshotPng];
+    if (!png.length) return;
+    NSSavePanel *panel = NSSavePanel.savePanel;
+    panel.allowedContentTypes = @[ UTTypePNG ];
+    panel.nameFieldStringValue = @"Sance";
+    if ([panel runModal] == NSModalResponseOK)
+        [png writeToURL:panel.URL options:NSDataWritingAtomic error:nil];
+}
 - (void)copyCurrentToPasteboard {
     NSData *png = [self snapshotPng];
     if (!png.length)
@@ -1021,13 +1038,27 @@ static const CGFloat kPinBarH = 34.0;
     if (SNValue(a[@"saved"]))
         _saved = [a[@"saved"] boolValue];
     if (SNValue(a[@"through"])) {
-        panel.ignoresMouseEvents = [a[@"through"] boolValue];
+        _through = [a[@"through"] boolValue];
+        panel.ignoresMouseEvents = _through;
+        _hoverPin = NO;
+        _hoverBar = NO;
         if (panel.ignoresMouseEvents)
             [self hideToolbarNow];
     }
     if (SNValue(a[@"transform"]))
         _transform = [a[@"transform"] mutableCopy];
+    BOOL visible = NO;
+    for (NSScreen *screen in NSScreen.screens) {
+        CGRect inter = NSIntersectionRect(r, screen.visibleFrame);
+        if (inter.size.width >= 32.0 && inter.size.height >= 32.0) { visible = YES; break; }
+    }
+    if (!visible) {
+        CGRect work = (NSScreen.mainScreen ?: NSScreen.screens.firstObject).visibleFrame;
+        r.origin.x = MAX(NSMinX(work), MIN(r.origin.x, NSMaxX(work) - r.size.width));
+        r.origin.y = MAX(NSMinY(work), MIN(r.origin.y, NSMaxY(work) - r.size.height));
+    }
     [panel setFrame:SNFlip(r) display:YES];
+    if (!visible) [self moved];
     if (_toolbarPanel.isVisible) {
         [self repositionToolbar];
         _toolbarView.needsDisplay = YES;
