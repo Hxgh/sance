@@ -31,6 +31,7 @@ fn main() {
             "ApplicationServices",
             "Vision",
             "ImageIO",
+            "QuartzCore",
             "Security",
             "UniformTypeIdentifiers",
         ] {

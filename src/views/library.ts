@@ -10,6 +10,8 @@ import type {
 import {
   buildTransformCss,
   el,
+  formatRelativeTime,
+  ICONS,
   isExpiringSoon,
   isImageSource,
   renderKeycaps,
@@ -22,6 +24,8 @@ export interface LibraryView {
   root: HTMLElement;
   getFilter: () => LibraryFilter;
   getSearch: () => string;
+  focusSearch: () => void;
+  clearSearch: () => void;
   setTranslator: (t: Translator) => void;
   render: (snapshot: LibrarySnapshot | null, backend: AppSnapshot | null) => void;
 }
@@ -33,6 +37,7 @@ export function createLibraryView(
     onOpenDetail: (entry: LibraryEntryView) => void;
     onPin: (id: string) => void;
     onToggleSaved: (id: string) => void;
+    onCopy: (entry: LibraryEntryView) => Promise<void>;
     onDelete: (id: string) => void;
     onRestoreInteractive: () => void;
     onOpenPermissions: () => void;
@@ -43,14 +48,50 @@ export function createLibraryView(
   let search = "";
   let lastSnapshot: LibrarySnapshot | null = null;
   let lastBackend: AppSnapshot | null = null;
+  let searchTimer: number | null = null;
+  let pendingDeleteId: string | null = null;
+  let pendingDeleteTimer: number | null = null;
 
   const searchInput = el("input", "lib-search");
   searchInput.type = "search";
   searchInput.setAttribute("autocomplete", "off");
+
+  const searchClearBtn = el("button", "lib-search-clear", svgIcon([...ICONS.close]));
+  searchClearBtn.type = "button";
+  searchClearBtn.hidden = true;
+
+  const syncClearBtn = () => {
+    searchClearBtn.hidden = !searchInput.value.length;
+  };
+
+  const emitSearchDebounced = () => {
+    if (searchTimer !== null) window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(() => {
+      searchTimer = null;
+      handlers.onQueryChange(filter, search);
+    }, 120);
+  };
+
   searchInput.oninput = () => {
     search = searchInput.value;
-    handlers.onQueryChange(filter, search);
+    syncClearBtn();
+    emitSearchDebounced();
   };
+
+  searchClearBtn.onclick = () => {
+    if (!searchInput.value) return;
+    searchInput.value = "";
+    search = "";
+    syncClearBtn();
+    if (searchTimer !== null) {
+      window.clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    handlers.onQueryChange(filter, search);
+    searchInput.focus();
+  };
+
+  const searchWrap = el("div", "lib-search-wrap", svgIcon([...ICONS.search]), searchInput, searchClearBtn);
 
   const makeTab = (key: LibraryFilter) => {
     const btn = el("button", "lib-tab");
@@ -70,14 +111,15 @@ export function createLibraryView(
   const tabSaved = makeTab("saved");
   const tabs = el("div", "lib-tabs", tabAll, tabPinned, tabSaved);
 
-  const restoreBtn = el("button", "kit-btn ghost lib-restore-btn");
+  const restoreCountEl = el("span", "mono kit-value");
+  const restoreBtn = el("button", "kit-btn ghost lib-restore-btn", svgIcon([...ICONS.pointer]), restoreCountEl);
   restoreBtn.type = "button";
   restoreBtn.hidden = true;
   restoreBtn.onclick = handlers.onRestoreInteractive;
 
   const quotaEl = el("span", "lib-quota mono kit-value");
   const controls = el("div", "lib-controls", tabs, el("div", "lib-spacer"), restoreBtn, quotaEl);
-  const toolbar = el("div", "lib-toolbar", searchInput, controls);
+  const toolbar = el("div", "lib-toolbar", searchWrap, controls);
 
   const body = el("div", "lib-body");
   const root = el("main", "lib-workspace", toolbar, body);
@@ -97,11 +139,31 @@ export function createLibraryView(
   const applyStaticLabels = () => {
     searchInput.placeholder = t("searchPlaceholder");
     searchInput.setAttribute("aria-label", t("searchPlaceholder"));
+    searchClearBtn.setAttribute("aria-label", t("clearSearch"));
+    searchClearBtn.title = t("clearSearch");
     tabAll.textContent = t("filterAll");
     tabPinned.textContent = t("filterPinned");
     tabSaved.textContent = t("filterSaved");
-    restoreBtn.textContent = t("restoreInteractive");
+    restoreBtn.setAttribute("aria-label", t("restoreInteractive"));
+    restoreBtn.title = t("restoreInteractive");
     syncTabs();
+  };
+
+  const makeIconAction = (
+    paths: readonly string[],
+    label: string,
+    extraClass = "",
+    filled = false,
+  ) => {
+    const btn = el(
+      "button",
+      `sance-icon-action${extraClass ? ` ${extraClass}` : ""}`,
+      svgIcon([...paths], "0 0 24 24", filled),
+    );
+    btn.type = "button";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    return btn;
   };
 
   const renderPermissionBanner = (): HTMLElement | null => {
@@ -131,12 +193,24 @@ export function createLibraryView(
     );
   };
 
+  const makeBadgeIcon = (paths: readonly string[], label: string, filled = false, tone?: string) => {
+    const pill = el("span", "kit-badge lib-pill lib-pill-icon", svgIcon([...paths], "0 0 24 24", filled));
+    pill.title = label;
+    pill.setAttribute("aria-label", label);
+    if (tone) pill.dataset.tone = tone;
+    return pill;
+  };
+
   const renderPreview = (entry: LibraryEntryView): HTMLElement => {
     const badges = el("div", "lib-card-badges");
-    if (entry.is_pinned) badges.append(el("span", "kit-badge lib-pill", t("badgePinned")));
-    if (entry.is_saved) badges.append(el("span", "kit-badge lib-pill", t("badgeSaved")));
+    if (entry.is_pinned) {
+      badges.append(makeBadgeIcon(ICONS.pin, t("badgePinned"), true));
+    }
+    if (entry.is_saved) {
+      badges.append(makeBadgeIcon(ICONS.bookmark, t("badgeSaved"), true));
+    }
     if (entry.click_through) {
-      badges.append(el("span", "kit-badge lib-pill", t("badgeClickThrough")));
+      badges.append(makeBadgeIcon(ICONS.pointer, t("badgeClickThrough"), false, "warn"));
     }
     if (isExpiringSoon(entry)) {
       const warn = el("span", "kit-badge lib-pill", t("badgeExpiringSoon"));
@@ -160,6 +234,12 @@ export function createLibraryView(
       }
       const fallback = el("span", "lib-card-fallback", t("previewUnavailable"));
       fallback.hidden = true;
+      const markLoaded = () => img.classList.add("is-loaded");
+      if (img.complete && img.naturalWidth > 0) {
+        markLoaded();
+      } else {
+        img.onload = markLoaded;
+      }
       img.onerror = () => {
         img.hidden = true;
         fallback.hidden = false;
@@ -204,50 +284,91 @@ export function createLibraryView(
   const renderCard = (entry: LibraryEntryView) => {
     const preview = renderPreview(entry);
     const titleText = entry.source_app || sourceLabel(t, entry.source);
-    const sizeText = isImageSource(entry.source)
-      ? formatBytes(entry.file_size) || "0 B"
-      : sourceLabel(t, entry.source);
+    const timeText = formatRelativeTime(t, entry.created_at);
 
     const meta = el(
       "div",
       "lib-card-meta",
       el("span", "lib-card-app", titleText),
-      el("span", "lib-muted mono kit-value", sizeText),
+      el("span", "lib-muted mono kit-value", timeText || formatBytes(entry.file_size) || ""),
     );
 
     const snippetText = isImageSource(entry.source) ? entry.ocr_text : entry.translated_text;
     const snippet = snippetText ? el("p", "lib-card-ocr", snippetText) : null;
 
-    const pinBtn = el(
-      "button",
-      "kit-btn ghost",
+    const pinBtn = makeIconAction(
+      ICONS.pin,
       entry.is_pinned ? t("locatePin") : t("pinEntry"),
+      entry.is_pinned ? "is-active" : "",
+      entry.is_pinned,
     );
-    pinBtn.type = "button";
     pinBtn.onclick = (e) => {
       e.stopPropagation();
       handlers.onPin(entry.id);
     };
 
-    const saveBtn = el(
-      "button",
-      "kit-btn ghost",
+    const saveBtn = makeIconAction(
+      ICONS.bookmark,
       entry.is_saved ? t("unsaveEntry") : t("saveEntry"),
+      entry.is_saved ? "is-active" : "",
+      entry.is_saved,
     );
-    saveBtn.type = "button";
     saveBtn.onclick = (e) => {
       e.stopPropagation();
       handlers.onToggleSaved(entry.id);
     };
 
-    const delBtn = el("button", "kit-btn ghost sance-btn-del", t("deleteEntry"));
-    delBtn.type = "button";
+    const copyBtn = makeIconAction(ICONS.copy, t("copyEntry"));
+    copyBtn.onclick = (e) => {
+      e.stopPropagation();
+      void handlers.onCopy(entry).then(() => {
+        copyBtn.replaceChildren(svgIcon([...ICONS.check]));
+        copyBtn.classList.add("is-active");
+        window.setTimeout(() => {
+          copyBtn.replaceChildren(svgIcon([...ICONS.copy]));
+          copyBtn.classList.remove("is-active");
+        }, 900);
+      });
+    };
+
+    const isConfirming = pendingDeleteId === entry.id;
+    const delBtn = makeIconAction(
+      isConfirming ? ICONS.check : ICONS.trash,
+      isConfirming ? t("confirmDeleteSaved") : t("deleteEntry"),
+      isConfirming ? "sance-btn-del is-confirming" : "sance-btn-del",
+    );
     delBtn.onclick = (e) => {
       e.stopPropagation();
+      if (entry.is_saved && pendingDeleteId !== entry.id) {
+        pendingDeleteId = entry.id;
+        if (pendingDeleteTimer !== null) window.clearTimeout(pendingDeleteTimer);
+        pendingDeleteTimer = window.setTimeout(() => {
+          pendingDeleteId = null;
+          pendingDeleteTimer = null;
+          redraw();
+        }, 2500);
+        redraw();
+        return;
+      }
+      pendingDeleteId = null;
+      if (pendingDeleteTimer !== null) {
+        window.clearTimeout(pendingDeleteTimer);
+        pendingDeleteTimer = null;
+      }
       handlers.onDelete(entry.id);
     };
 
-    const actions = el("div", "lib-card-actions", pinBtn, saveBtn, delBtn);
+    const sizeBadge = isImageSource(entry.source)
+      ? el("span", "lib-card-size mono kit-value", formatBytes(entry.file_size) || "")
+      : null;
+
+    const actions = el(
+      "div",
+      "lib-card-foot",
+      sizeBadge,
+      el("div", "lib-card-actions", pinBtn, saveBtn, copyBtn, delBtn),
+    );
+
     const card = el("article", "lib-card", preview, meta, snippet, actions);
     card.tabIndex = 0;
     card.setAttribute("role", "button");
@@ -266,15 +387,21 @@ export function createLibraryView(
   const renderEmpty = (): HTMLElement => {
     const hasQuery = search.trim().length > 0 || filter !== "all";
     const box = el("section", "lib-empty");
-    const mark = svgIcon([
-      "M4 8V5a1 1 0 0 1 1-1h3",
-      "M16 4h3a1 1 0 0 1 1 1v3",
-      "M20 16v3a1 1 0 0 1-1 1h-3",
-      "M8 20H5a1 1 0 0 1-1-1v-3",
-    ]);
+    const mark = svgIcon([...ICONS.capture]);
     box.append(mark, el("h2", "", hasQuery ? t("emptyNoMatch") : t("emptyTitle")));
-    if (!hasQuery) {
-      box.append(el("p", "lib-muted", t("emptySub")));
+    if (hasQuery) {
+      const resetBtn = el("button", "kit-btn", t("resetFilter"));
+      resetBtn.type = "button";
+      resetBtn.onclick = () => {
+        filter = "all";
+        search = "";
+        searchInput.value = "";
+        syncClearBtn();
+        syncTabs();
+        handlers.onQueryChange(filter, search);
+      };
+      box.append(resetBtn);
+    } else {
       const sc = lastBackend?.shortcuts;
       if (sc) {
         const row = el("div", "lib-shortcut-row");
@@ -300,6 +427,7 @@ export function createLibraryView(
   };
 
   const redraw = () => {
+    const scrollTop = body.scrollTop;
     const banner = renderPermissionBanner();
 
     if (!lastSnapshot) {
@@ -320,7 +448,10 @@ export function createLibraryView(
     const clickThroughCount = lastSnapshot.click_through_count ?? 0;
     restoreBtn.hidden = clickThroughCount <= 0;
     if (clickThroughCount > 0) {
-      restoreBtn.textContent = t("restoreInteractiveCount", { count: clickThroughCount });
+      restoreCountEl.textContent = String(clickThroughCount);
+      const label = t("restoreInteractiveCount", { count: clickThroughCount });
+      restoreBtn.title = label;
+      restoreBtn.setAttribute("aria-label", label);
     }
 
     tabAll.textContent = lastSnapshot.total_count
@@ -346,6 +477,7 @@ export function createLibraryView(
       nodes.push(grid);
     }
     body.replaceChildren(...nodes);
+    body.scrollTop = scrollTop;
   };
 
   applyStaticLabels();
@@ -354,6 +486,21 @@ export function createLibraryView(
     root,
     getFilter: () => filter,
     getSearch: () => search,
+    focusSearch: () => {
+      searchInput.focus();
+      searchInput.select();
+    },
+    clearSearch: () => {
+      if (!searchInput.value) return;
+      searchInput.value = "";
+      search = "";
+      syncClearBtn();
+      if (searchTimer !== null) {
+        window.clearTimeout(searchTimer);
+        searchTimer = null;
+      }
+      handlers.onQueryChange(filter, search);
+    },
     setTranslator: (nextT) => {
       t = nextT;
       applyStaticLabels();

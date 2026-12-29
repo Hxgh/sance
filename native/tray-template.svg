@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36">
   <g fill="#000000">
-    <path d="M3 4H25V12H11V24H3Z" fill-opacity="0.72"/>
-    <path d="M33 32H11V24H25V12H33Z"/>
+    <path d="M1 2H26V11H10V25H1Z" fill-opacity="0.78"/>
+    <path d="M35 34H10V25H26V11H35Z"/>
   </g>
 </svg>

@@ -62,7 +62,7 @@ fn image_call(mut args: Value, r: &Raster) -> Result<Value, String> {
 }
 
 enum Target {
-    Capture(Arc<FrozenDesktop>),
+    Capture(Arc<FrozenDesktop>, Option<Raster>),
     Pin(String, u64),
 }
 struct Context {
@@ -147,7 +147,7 @@ unsafe extern "C" fn sn_frame(
         let bgra = Arc::from(unsafe { std::slice::from_raw_parts(data, stride * height as usize) });
         let mut registry = CALLBACKS.lock().unwrap();
         let Some(Context {
-            target: Target::Capture(d),
+            target: Target::Capture(d, _),
             ..
         }) = registry.get_mut(&ctx)
         else {
@@ -174,11 +174,44 @@ unsafe extern "C" fn sn_frame(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn sn_annotated(ctx: u64, data: *const u8, width: u32, height: u32) -> bool {
+    catch_unwind(|| {
+        if data.is_null()
+            || width == 0
+            || height == 0
+            || u64::from(width) * u64::from(height) > 134_217_728
+        {
+            return None;
+        }
+        let stride = width as usize * 4;
+        let bgra = Arc::from(unsafe { std::slice::from_raw_parts(data, stride * height as usize) });
+        let mut registry = CALLBACKS.lock().ok()?;
+        let Context {
+            target: Target::Capture(_, annotated),
+            ..
+        } = registry.get_mut(&ctx)?
+        else {
+            return None;
+        };
+        *annotated = Some(Raster {
+            width,
+            height,
+            stride,
+            bgra,
+        });
+        Some(true)
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn sn_edge(ctx: u64, p: Point, b: Rect) -> Rect {
     catch_unwind(|| {
         let desktop = {
             let registry = CALLBACKS.lock().ok()?;
-            let Target::Capture(d) = &registry.get(&ctx)?.target else {
+            let Target::Capture(d, _) = &registry.get(&ctx)?.target else {
                 return None;
             };
             d.clone()
@@ -258,7 +291,7 @@ unsafe extern "C" fn sn_event(ctx: u64, json: *const c_char) {
         let context = registry.get_mut(&ctx)?;
         let sink = context.sink.clone();
         let event = match &mut context.target {
-            Target::Capture(d) => {
+            Target::Capture(d, annotated) => {
                 let session = d.session;
                 if kind == "frozen" {
                     let desktop = Arc::get_mut(d)?;
@@ -269,6 +302,7 @@ unsafe extern "C" fn sn_event(ctx: u64, json: *const c_char) {
                     NativeEvent::Frozen(d.clone())
                 } else {
                     let d = d.clone();
+                    let baked = annotated.take();
                     registry.remove(&ctx);
                     drop(registry);
                     let event = match kind {
@@ -288,7 +322,7 @@ unsafe extern "C" fn sn_event(ctx: u64, json: *const c_char) {
                                 _ => CaptureAction::Copy,
                             };
                             std::thread::spawn(move || {
-                                sink(match d.crop_logical_rect(rect) {
+                                sink(match baked.or_else(|| d.crop_logical_rect(rect)) {
                                     Some(raster) => NativeEvent::CaptureCommitted {
                                         session,
                                         rect,
@@ -341,17 +375,26 @@ impl CaptureBackend for MacosPlatform {
     fn start_capture(
         &self,
         session: u64,
-        control_snap: bool,
+        options: CaptureOptions,
         sink: EventSink,
     ) -> Result<(), String> {
         register(
             sink,
-            Target::Capture(Arc::new(FrozenDesktop {
-                session,
-                frames: vec![],
-                candidates: vec![],
-            })),
-            json!({"op":"capture","session":session,"ax":control_snap}),
+            Target::Capture(
+                Arc::new(FrozenDesktop {
+                    session,
+                    frames: vec![],
+                    candidates: vec![],
+                }),
+                None,
+            ),
+            json!({
+                "op": "capture",
+                "session": session,
+                "ax": options.control_snap,
+                "language": options.language,
+                "pin_shortcut": options.pin_shortcut,
+            }),
             None,
         )
     }
@@ -665,11 +708,14 @@ mod tests {
             ctx,
             Context {
                 sink: Arc::new(move |event| tx.send(event).unwrap()),
-                target: Target::Capture(Arc::new(FrozenDesktop {
-                    session: 42,
-                    frames: vec![],
-                    candidates: vec![],
-                })),
+                target: Target::Capture(
+                    Arc::new(FrozenDesktop {
+                        session: 42,
+                        frames: vec![],
+                        candidates: vec![],
+                    }),
+                    None,
+                ),
             },
         );
         let bounds = Rect {

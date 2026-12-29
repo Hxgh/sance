@@ -44,11 +44,18 @@ pub struct PermissionState {
     pub accessibility: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CaptureOptions {
+    pub control_snap: bool,
+    pub language: String,
+    pub pin_shortcut: String,
+}
+
 pub trait CaptureBackend: Send + Sync {
     fn start_capture(
         &self,
         session: u64,
-        control_snap: bool,
+        options: CaptureOptions,
         sink: EventSink,
     ) -> Result<(), String>;
     fn cancel_capture(&self, session: u64) -> Result<(), String>;

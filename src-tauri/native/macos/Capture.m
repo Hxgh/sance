@@ -107,11 +107,13 @@ static NSData *pixels(CGImageRef image) {
     current = nil;
     for (NSPanel *p in closing)
         [p orderOut:nil];
+    [NSCursor.arrowCursor set];
     SNEmit(ctx, event);
 }
 - (BOOL)commit:(NSString *)action {
     if (!self.active || CGRectIsEmpty(self.selection))
         return NO;
+    SNPrepareCommit(self);
     [self
         finish:@{@"kind" : action, @"rect" : SNRect(self.selection), @"source" : self.source ?: NSNull.null}];
     return YES;
@@ -119,6 +121,10 @@ static NSData *pixels(CGImageRef image) {
 - (void)start {
     self.windows = windows();
     self.panels = [NSMutableArray array];
+    self.annotations = [NSMutableArray array];
+    self.activeTool = 0;
+    self.activeSize = 1;
+    self.activeColor = 0;
     uint64_t ctx = self.ctx;
     [SCShareableContent
         getShareableContentExcludingDesktopWindows:NO
@@ -198,6 +204,9 @@ id SNCapture(NSDictionary *a) {
         current.session = session;
         current.ctx = [a[@"ctx"] unsignedLongLongValue];
         current.ax = [a[@"ax"] boolValue] && sn_accessibility_access();
+        current.english = [SNValue(a[@"language"]) hasPrefix:@"en"];
+        NSString *pinShortcut = SNValue(a[@"pin_shortcut"]);
+        current.pinShortcut = pinShortcut.length ? pinShortcut : @"F3";
         [current start];
         return @YES;
     }

@@ -33,6 +33,7 @@ import { createDetailDialog } from "./dialogs/detail";
 import { createSettingsDialog } from "./dialogs/settings";
 import { createUpdateDialog } from "./dialogs/update";
 import type { AppSnapshot, LibrarySnapshot, PermissionState, UpdateState } from "./model/types";
+import { el, isImageSource } from "./ui/dom";
 import { createLibraryView } from "./views/library";
 import { createTopbar } from "./views/topbar";
 
@@ -75,6 +76,18 @@ let library: LibrarySnapshot | null = null;
 let pendingUpdate: UpdateState | null = null;
 let refreshInFlight = false;
 let refreshQueued = false;
+let mainToastTimer: number | null = null;
+
+const mainToast = el("div", "kit-toast sance-main-toast");
+mainToast.hidden = true;
+const showMainToast = (text: string) => {
+  mainToast.textContent = text;
+  mainToast.hidden = false;
+  if (mainToastTimer !== null) window.clearTimeout(mainToastTimer);
+  mainToastTimer = window.setTimeout(() => {
+    mainToast.hidden = true;
+  }, 2000);
+};
 
 const syncDocumentMeta = (syncBackend: boolean) => {
   const next = createTranslator(prefs.language);
@@ -89,6 +102,7 @@ const syncDocumentMeta = (syncBackend: boolean) => {
   settingsDialog.setTranslator(t);
   updateDialog.setTranslator(t);
   if (backend) {
+    topbar.setCaptureShortcut(backend.shortcuts.capture.active);
     topbar.renderUpdate(backend.update);
     libraryView.render(library, backend);
     settingsDialog.render(backend, prefs);
@@ -100,6 +114,7 @@ const syncDocumentMeta = (syncBackend: boolean) => {
 };
 
 const syncDetailFromSnapshot = (snap: LibrarySnapshot) => {
+  detailDialog.syncList(snap.entries);
   const openId = detailDialog.getCurrentId();
   if (!openId) return;
   const latest = snap.entries.find((entry) => entry.id === openId);
@@ -141,6 +156,7 @@ const renderBackend = () => {
     savePrefs(prefs);
   }
   applyHeaderStyle(prefs.header);
+  topbar.setCaptureShortcut(backend.shortcuts.capture.active);
   topbar.renderUpdate(backend.update);
   libraryView.render(library, backend);
   settingsDialog.render(backend, prefs);
@@ -202,16 +218,17 @@ const detailDialog = createDetailDialog(t, {
       const latest = snap.entries.find((e) => e.id === id);
       if (latest) detailDialog.update(latest);
       refreshLibrary();
-    } catch {
-      // handled silently if window cannot focus
+    } catch (err) {
+      showMainToast(t("actionFailed", { msg: String(err) }));
     }
   },
   onRestoreInteractive: async () => {
     try {
       await api.restoreAllInteractive();
+      showMainToast(t("restoredInteractive"));
       refreshLibrary();
-    } catch {
-      // ignore
+    } catch (err) {
+      showMainToast(t("actionFailed", { msg: String(err) }));
     }
   },
   onToggleSaved: async (id) => {
@@ -221,8 +238,8 @@ const detailDialog = createDetailDialog(t, {
       const latest = snap.entries.find((e) => e.id === id);
       if (latest) detailDialog.update(latest);
       refreshLibrary();
-    } catch {
-      // ignore
+    } catch (err) {
+      showMainToast(t("actionFailed", { msg: String(err) }));
     }
   },
   onCopyImage: (id) => api.copyEntryImage(id),
@@ -241,9 +258,10 @@ const detailDialog = createDetailDialog(t, {
     try {
       await api.deleteEntry(id);
       if (detailDialog.getCurrentId() === id) detailDialog.close();
+      showMainToast(t("deletedEntry"));
       refreshLibrary();
-    } catch {
-      // ignore
+    } catch (err) {
+      showMainToast(t("actionFailed", { msg: String(err) }));
     }
   },
   onOpenUrl: (url) => void api.openUrl(url).catch(() => {}),
@@ -375,24 +393,43 @@ const settingsDialog = createSettingsDialog(t, {
 
 const libraryView = createLibraryView(t, {
   onQueryChange: () => refreshLibrary(),
-  onOpenDetail: (entry) => detailDialog.open(entry),
+  onOpenDetail: (entry) => detailDialog.open(entry, library?.entries ?? [entry]),
   onPin: (id) => {
     void api
       .pinEntry(id)
       .then((snap) => {
         library = snap;
+        showMainToast(t("pinnedEntry"));
         refreshLibrary();
       })
-      .catch(() => {});
+      .catch((err) => showMainToast(t("actionFailed", { msg: String(err) })));
   },
   onToggleSaved: (id) => {
+    const prev = library?.entries.find((e) => e.id === id)?.is_saved ?? false;
     void api
       .toggleSaved(id)
       .then((snap) => {
         library = snap;
+        showMainToast(prev ? t("unsavedEntry") : t("savedEntry"));
         refreshLibrary();
       })
-      .catch(() => {});
+      .catch((err) => showMainToast(t("actionFailed", { msg: String(err) })));
+  },
+  onCopy: async (entry) => {
+    try {
+      if (isImageSource(entry.source)) {
+        await api.copyEntryImage(entry.id);
+        showMainToast(t("detailImageCopied"));
+      } else {
+        const text = (entry.payload ?? entry.ocr_text ?? "").trim();
+        if (text && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          showMainToast(t("detailCopied"));
+        }
+      }
+    } catch (err) {
+      showMainToast(t("actionFailed", { msg: String(err) }));
+    }
   },
   onDelete: (id) => {
     void api
@@ -400,15 +437,19 @@ const libraryView = createLibraryView(t, {
       .then((snap) => {
         library = snap;
         if (detailDialog.getCurrentId() === id) detailDialog.close();
+        showMainToast(t("deletedEntry"));
         refreshLibrary();
       })
-      .catch(() => {});
+      .catch((err) => showMainToast(t("actionFailed", { msg: String(err) })));
   },
   onRestoreInteractive: () => {
     void api
       .restoreAllInteractive()
-      .then(() => refreshLibrary())
-      .catch(() => {});
+      .then(() => {
+        showMainToast(t("restoredInteractive"));
+        refreshLibrary();
+      })
+      .catch((err) => showMainToast(t("actionFailed", { msg: String(err) })));
   },
   onOpenPermissions: () => {
     settingsDialog.render(backend, prefs);
@@ -417,6 +458,17 @@ const libraryView = createLibraryView(t, {
 });
 
 const topbar = createTopbar(t, {
+  onCapture: () => {
+    void api.triggerCapture().catch((err) => {
+      const msg = String(err);
+      if (msg.includes("permission_denied")) {
+        settingsDialog.render(backend, prefs);
+        settingsDialog.open("sec-permissions");
+      } else {
+        showMainToast(t("actionFailed", { msg }));
+      }
+    });
+  },
   onOpenSettings: () => {
     settingsDialog.render(backend, prefs);
     settingsDialog.open();
@@ -436,6 +488,7 @@ if (!appRoot) throw new Error("Missing #app root element");
 appRoot.replaceChildren(
   topbar.root,
   libraryView.root,
+  mainToast,
   detailDialog.dialog,
   settingsDialog.dialog,
   updateDialog.dialog,
@@ -478,6 +531,38 @@ const unlistenSize = onWindowSizeChanged((size) => {
 const unlistenShortcut = onShortcutTrigger(() => {
   refreshLibrary();
 });
+
+const onWindowKeyDown = (e: KeyboardEvent) => {
+  const anyDialogOpen =
+    settingsDialog.dialog.open || detailDialog.dialog.open || updateDialog.dialog.open;
+  if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+    e.preventDefault();
+    if (!settingsDialog.dialog.open) {
+      if (detailDialog.dialog.open) detailDialog.close();
+      settingsDialog.render(backend, prefs);
+      settingsDialog.open();
+    }
+    return;
+  }
+  if (anyDialogOpen) return;
+  const tag = (e.target as HTMLElement | null)?.tagName;
+  const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+    e.preventDefault();
+    libraryView.focusSearch();
+    return;
+  }
+  if (e.key === "/" && !inField && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    e.preventDefault();
+    libraryView.focusSearch();
+    return;
+  }
+  if (e.key === "Escape" && libraryView.getSearch().length > 0) {
+    e.preventDefault();
+    libraryView.clearSearch();
+  }
+};
+window.addEventListener("keydown", onWindowKeyDown);
 
 const onWindowFocus = () => {
   if (!settingsDialog.dialog.open && backend?.platform === "macos") {
@@ -524,8 +609,10 @@ const stopUpdateLifecycle = startUpdateLifecycle<UpdateState>({
 window.addEventListener(
   "pagehide",
   () => {
+    window.removeEventListener("keydown", onWindowKeyDown);
     window.removeEventListener("focus", onWindowFocus);
     window.removeEventListener("languagechange", onLangChange);
+    if (mainToastTimer !== null) window.clearTimeout(mainToastTimer);
     stopChrome();
     stopHarden();
     stopSystemTheme();

@@ -1,6 +1,7 @@
 use super::{
-    CaptureBackend, ClipboardPayload, ClipboardProvider, EventSink, InspectorPayload, OcrProvider,
-    OcrResult, PermissionService, PermissionState, PinWindowBackend, SecretStore,
+    CaptureBackend, CaptureOptions, ClipboardPayload, ClipboardProvider, EventSink,
+    InspectorPayload, OcrProvider, OcrResult, PermissionService, PermissionState, PinWindowBackend,
+    SecretStore,
 };
 use crate::core::{frame::*, snap::LogicalRect};
 use ::windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -232,10 +233,10 @@ impl CaptureBackend for WindowsPlatform {
     fn start_capture(
         &self,
         session: u64,
-        control_snap: bool,
+        options: CaptureOptions,
         sink: EventSink,
     ) -> Result<(), String> {
-        ui(move |_| overlay::start(session, control_snap, sink))
+        ui(move |_| overlay::start(session, options, sink))
     }
     fn cancel_capture(&self, session: u64) -> Result<(), String> {
         ui(move |_| {

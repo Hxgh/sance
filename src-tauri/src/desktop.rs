@@ -24,9 +24,9 @@ use crate::kit::shell::{DesktopConfig, ShellState, WindowSizeSnapshot};
 use crate::kit::update::{self, ManagerState, UpdateConfig, UpdateState};
 use crate::kit::{lifecycle, shortcuts, windows};
 use crate::platform::{
-    CaptureBackend, ClipboardPayload, ClipboardProvider, EventSink, InspectorPayload,
-    NativePlatform, OcrProvider, PermissionService, PermissionState, PinWindowBackend, SecretStore,
-    platform_name,
+    CaptureBackend, CaptureOptions, ClipboardPayload, ClipboardProvider, EventSink,
+    InspectorPayload, NativePlatform, OcrProvider, PermissionService, PermissionState,
+    PinWindowBackend, SecretStore, platform_name,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -1229,6 +1229,41 @@ fn capture_access_changed(app: &AppHandle, c: &DesktopCtx, granted: bool) {
         let _ = window.emit("sance-screen-capture-access", granted);
     }
 }
+fn format_overlay_shortcut(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = trimmed
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cfg!(target_os = "macos") {
+        let mut out = String::new();
+        for part in parts {
+            match part {
+                "CommandOrControl" | "Super" | "Cmd" | "Command" | "Meta" => out.push('⌘'),
+                "Control" | "Ctrl" => out.push('⌃'),
+                "Alt" | "Option" => out.push('⌥'),
+                "Shift" => out.push('⇧'),
+                other => out.push_str(other),
+            }
+        }
+        out
+    } else {
+        parts
+            .into_iter()
+            .map(|p| match p {
+                "CommandOrControl" | "Control" => "Ctrl",
+                "Super" | "Meta" => "Win",
+                other => other,
+            })
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+}
+
 fn shortcut(app: &AppHandle, c: &DesktopCtx, action: ShortcutAction) -> Result<(), String> {
     match action {
         ShortcutAction::Capture => {
@@ -1240,8 +1275,16 @@ fn shortcut(app: &AppHandle, c: &DesktopCtx, action: ShortcutAction) -> Result<(
                 }
                 *active = Some(session);
             }
-            let snap = c.prefs.lock().unwrap().control_snap;
-            if let Err(code) = c.platform.start_capture(session, snap, sink(app)) {
+            let options = {
+                let prefs = c.prefs.lock().unwrap();
+                let pin_active = c.pin_hotkey.status().active;
+                CaptureOptions {
+                    control_snap: prefs.control_snap,
+                    language: prefs.language.clone(),
+                    pin_shortcut: format_overlay_shortcut(&pin_active),
+                }
+            };
+            if let Err(code) = c.platform.start_capture(session, options, sink(app)) {
                 finish_capture(c, session);
                 if code == "permission_denied:screen_capture" {
                     capture_access_changed(app, c, false);
@@ -1983,10 +2026,10 @@ mod tests {
                 bounds.3 = bounds.3.max(y);
             }
         }
-        assert_eq!(bounds, (3, 4, 32, 31));
-        assert!(icon.get_pixel(6, 8)[3] >= 180);
+        assert_eq!(bounds, (1, 2, 34, 33));
+        assert!(icon.get_pixel(5, 6)[3] >= 195);
         assert_eq!(icon.get_pixel(18, 18)[3], 0);
-        assert_eq!(icon.get_pixel(29, 28)[3], 255);
+        assert_eq!(icon.get_pixel(30, 29)[3], 255);
     }
 
     #[test]

@@ -37,38 +37,332 @@ static NSArray *controls(pid_t pid, CGPoint p, CGRect limit) {
     return rects;
 }
 
-static void label(NSString *s, CGRect r) {
+typedef NS_ENUM(NSInteger, SNTool) {
+    SNToolNone = 0,
+    SNToolRect = 1,
+    SNToolArrow = 2,
+    SNToolPen = 3,
+    SNToolMosaic = 4,
+    SNToolText = 5,
+};
+
+@interface SNAnnotation : NSObject
+@property SNTool kind;
+@property NSInteger sizeIndex, colorIndex;
+@property CGPoint start, end;
+@property BOOL mosaicRect;
+@property(strong) NSMutableArray<NSValue *> *points;
+@property(copy) NSString *text;
+@end
+@implementation SNAnnotation
+@end
+
+static NSColor *paletteColor(NSInteger index) {
+    static NSArray<NSColor *> *colors;
+    if (!colors) {
+        colors = @[
+            [NSColor colorWithSRGBRed:0.94 green:0.27 blue:0.27 alpha:1.0],
+            [NSColor colorWithSRGBRed:0.96 green:0.62 blue:0.04 alpha:1.0],
+            [NSColor colorWithSRGBRed:0.13 green:0.77 blue:0.37 alpha:1.0],
+            [NSColor colorWithSRGBRed:0.23 green:0.51 blue:0.96 alpha:1.0],
+            [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:1.0],
+            [NSColor colorWithSRGBRed:0.09 green:0.09 blue:0.10 alpha:1.0],
+        ];
+    }
+    NSInteger clamped = MAX(0, MIN(index, (NSInteger)colors.count - 1));
+    return colors[clamped];
+}
+
+static CGFloat strokeWidthFor(NSInteger sizeIndex) {
+    const CGFloat widths[3] = {2.0, 3.5, 6.0};
+    return widths[MAX(0, MIN(sizeIndex, 2))];
+}
+static CGFloat fontSizeFor(NSInteger sizeIndex) {
+    const CGFloat sizes[3] = {15.0, 20.0, 28.0};
+    return sizes[MAX(0, MIN(sizeIndex, 2))];
+}
+static CGFloat mosaicBlockFor(NSInteger sizeIndex) {
+    const CGFloat blocks[3] = {8.0, 12.0, 18.0};
+    return blocks[MAX(0, MIN(sizeIndex, 2))];
+}
+static CGFloat mosaicBrushRadiusFor(NSInteger sizeIndex) {
+    const CGFloat radii[3] = {10.0, 18.0, 28.0};
+    return radii[MAX(0, MIN(sizeIndex, 2))];
+}
+
+static NSDictionary *pillAttrs(BOOL mono, CGFloat size, NSColor *color) {
     NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
     style.alignment = NSTextAlignmentCenter;
     style.lineBreakMode = NSLineBreakByTruncatingTail;
-    [s drawInRect:NSOffsetRect(r, 0, (r.size.height - 16) / 2)
-        withAttributes:@{
-            NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightMedium],
-            NSForegroundColorAttributeName : NSColor.whiteColor,
-            NSParagraphStyleAttributeName : style
-        }];
+    NSFont *font = mono ? [NSFont monospacedSystemFontOfSize:size weight:NSFontWeightMedium]
+                        : [NSFont systemFontOfSize:size weight:NSFontWeightMedium];
+    return @{
+        NSFontAttributeName : font,
+        NSForegroundColorAttributeName : color ?: NSColor.whiteColor,
+        NSParagraphStyleAttributeName : style
+    };
 }
-static void plate(CGRect r) {
-    [[NSColor colorWithWhite:0.12 alpha:1] setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:r xRadius:6 yRadius:6] fill];
+
+static void drawText(NSString *s, CGRect r, NSDictionary *attrs) {
+    CGSize sz = [s sizeWithAttributes:attrs];
+    CGRect box = NSMakeRect(r.origin.x + 6, r.origin.y + (r.size.height - sz.height) / 2,
+                            MAX(0, r.size.width - 12), sz.height + 2);
+    [s drawInRect:box withAttributes:attrs];
 }
+
+static void plate(CGRect r, CGFloat radius) {
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:r xRadius:radius yRadius:radius];
+    [[NSColor colorWithWhite:0.09 alpha:0.95] setFill];
+    [path fill];
+    [[NSColor colorWithWhite:1.0 alpha:0.16] setStroke];
+    path.lineWidth = 1;
+    [path stroke];
+}
+
+static void drawSymbolTinted(NSString *name, CGRect box, CGFloat pt, NSColor *tint) {
+    NSImage *base = SNSymbol(name, pt, NSFontWeightMedium);
+    if (!base && [name isEqual:@"checkerboard.rectangle"])
+        base = SNSymbol(@"squareshape.split.2x2", pt, NSFontWeightMedium);
+    if (!base)
+        return;
+    NSImage *tinted = [base copy];
+    tinted.template = NO;
+    [tinted lockFocus];
+    [tint set];
+    NSRectFillUsingOperation(NSMakeRect(0, 0, tinted.size.width, tinted.size.height),
+                             NSCompositingOperationSourceAtop);
+    [tinted unlockFocus];
+    CGSize sz = tinted.size;
+    CGRect dst = NSMakeRect(round(NSMidX(box) - sz.width / 2), round(NSMidY(box) - sz.height / 2),
+                            sz.width, sz.height);
+    [tinted drawInRect:dst
+              fromRect:NSZeroRect
+             operation:NSCompositingOperationSourceOver
+              fraction:1
+        respectFlipped:YES
+                 hints:nil];
+}
+
 static CGPoint handle(CGRect r, int i) {
     return CGPointMake(NSMinX(r) + i % 3 * r.size.width / 2, NSMinY(r) + i / 3 * r.size.height / 2);
 }
-@interface SNOverlay : NSView
+
+static const CGFloat kBarCell = 32.0;
+static const CGFloat kBarPad = 4.0;
+static const CGFloat kBarGap = 7.0;
+static const CGFloat kBarH = 34.0;
+static const NSInteger kBarCount = 11;
+static const CGFloat kBarW = kBarPad * 2 + kBarCell * kBarCount + kBarGap * 2;
+static const CGFloat kSubH = 28.0;
+
+@interface SNOverlay : NSView <NSTextFieldDelegate>
 @property(weak) SNCaptureSession *capture;
 @property(strong) NSImage *image;
 @property(strong) NSData *data;
 @property CGSize pixels;
-@property CGRect screen, work, initial, bar;
+@property CGRect screen, work, initial, bar, subBar;
 @property CGPoint start;
 @property int drag;
+@property NSInteger hoveredAction;
 @property BOOL down;
+@property(strong) SNAnnotation *draft;
+@property(strong) NSTextField *textEditor;
+@property CGPoint textAnchor;
 @property(copy) NSArray<NSValue *> *parents;
 @property NSInteger depth;
 @property double latchX, latchY;
+- (void)commitTextEditor;
+- (void)cancelTextEditor;
 @end
+
+static NSColor *sampleCellColor(SNCaptureSession *session, CGRect cellRect) {
+    CGPoint mid = CGPointMake(CGRectGetMidX(cellRect), CGRectGetMidY(cellRect));
+    SNOverlay *owner = nil;
+    for (NSPanel *panel in session.panels) {
+        SNOverlay *v = (SNOverlay *)panel.contentView;
+        if (contains(v.screen, mid)) {
+            owner = v;
+            break;
+        }
+    }
+    if (!owner || !owner.data.length || owner.pixels.width <= 0 || owner.pixels.height <= 0)
+        return [NSColor colorWithWhite:0.5 alpha:1.0];
+    CGFloat sx = owner.pixels.width / owner.screen.size.width;
+    CGFloat sy = owner.pixels.height / owner.screen.size.height;
+    const uint8_t *bytes = (const uint8_t *)owner.data.bytes;
+    NSInteger pw = (NSInteger)owner.pixels.width;
+    NSInteger ph = (NSInteger)owner.pixels.height;
+    double rSum = 0, gSum = 0, bSum = 0;
+    int count = 0;
+    const CGFloat offsets[3] = {0.2, 0.5, 0.8};
+    for (int iy = 0; iy < 3; iy++) {
+        for (int ix = 0; ix < 3; ix++) {
+            CGFloat gx = cellRect.origin.x + cellRect.size.width * offsets[ix];
+            CGFloat gy = cellRect.origin.y + cellRect.size.height * offsets[iy];
+            NSInteger px = clamp(floor((gx - owner.screen.origin.x) * sx), 0, pw - 1);
+            NSInteger py = clamp(floor((gy - owner.screen.origin.y) * sy), 0, ph - 1);
+            const uint8_t *p = bytes + 4 * (py * pw + px);
+            bSum += p[0];
+            gSum += p[1];
+            rSum += p[2];
+            count++;
+        }
+    }
+    return [NSColor colorWithSRGBRed:(rSum / count) / 255.0
+                               green:(gSum / count) / 255.0
+                                blue:(bSum / count) / 255.0
+                               alpha:1.0];
+}
+
+static void drawMosaic(SNAnnotation *ann, SNCaptureSession *session, CGPoint origin) {
+    CGFloat block = mosaicBlockFor(ann.sizeIndex);
+    NSMutableSet<NSString *> *cells = [NSMutableSet set];
+    if (ann.mosaicRect) {
+        CGRect rect = CGRectStandardize(
+            CGRectMake(ann.start.x, ann.start.y, ann.end.x - ann.start.x, ann.end.y - ann.start.y));
+        NSInteger x0 = (NSInteger)floor(CGRectGetMinX(rect) / block);
+        NSInteger x1 = (NSInteger)floor(CGRectGetMaxX(rect) / block);
+        NSInteger y0 = (NSInteger)floor(CGRectGetMinY(rect) / block);
+        NSInteger y1 = (NSInteger)floor(CGRectGetMaxY(rect) / block);
+        for (NSInteger cy = y0; cy <= y1; cy++) {
+            for (NSInteger cx = x0; cx <= x1; cx++) {
+                [cells addObject:[NSString stringWithFormat:@"%ld,%ld", (long)cx, (long)cy]];
+            }
+        }
+    } else {
+        CGFloat rad = mosaicBrushRadiusFor(ann.sizeIndex);
+        NSArray<NSValue *> *pts = ann.points;
+        for (NSUInteger i = 0; i < pts.count; i++) {
+            CGPoint p0 = pts[i].pointValue;
+            CGPoint p1 = i + 1 < pts.count ? pts[i + 1].pointValue : p0;
+            CGFloat dist = hypot(p1.x - p0.x, p1.y - p0.y);
+            NSInteger steps = MAX(1, (NSInteger)ceil(dist / (block * 0.45)));
+            for (NSInteger s = 0; s <= steps; s++) {
+                CGFloat t = steps > 0 ? (CGFloat)s / steps : 0;
+                CGFloat px = p0.x + (p1.x - p0.x) * t;
+                CGFloat py = p0.y + (p1.y - p0.y) * t;
+                NSInteger x0 = (NSInteger)floor((px - rad) / block);
+                NSInteger x1 = (NSInteger)floor((px + rad) / block);
+                NSInteger y0 = (NSInteger)floor((py - rad) / block);
+                NSInteger y1 = (NSInteger)floor((py + rad) / block);
+                for (NSInteger cy = y0; cy <= y1; cy++) {
+                    for (NSInteger cx = x0; cx <= x1; cx++) {
+                        CGFloat mx = (cx + 0.5) * block;
+                        CGFloat my = (cy + 0.5) * block;
+                        if (hypot(mx - px, my - py) <= rad + block * 0.35) {
+                            [cells addObject:[NSString stringWithFormat:@"%ld,%ld", (long)cx, (long)cy]];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (NSString *key in cells) {
+        NSArray<NSString *> *parts = [key componentsSeparatedByString:@","];
+        NSInteger cx = parts[0].integerValue;
+        NSInteger cy = parts[1].integerValue;
+        CGRect globalCell = CGRectMake(cx * block, cy * block, block, block);
+        [sampleCellColor(session, globalCell) setFill];
+        NSRectFill(CGRectOffset(globalCell, -origin.x, -origin.y));
+    }
+}
+
+static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint origin) {
+    NSColor *color = paletteColor(ann.colorIndex);
+    CGFloat width = strokeWidthFor(ann.sizeIndex);
+    switch (ann.kind) {
+    case SNToolRect: {
+        CGRect r = CGRectStandardize(CGRectMake(ann.start.x - origin.x, ann.start.y - origin.y,
+                                                ann.end.x - ann.start.x, ann.end.y - ann.start.y));
+        if (CGRectIsEmpty(r))
+            return;
+        [color setStroke];
+        NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:r xRadius:2 yRadius:2];
+        path.lineWidth = width;
+        [path stroke];
+        break;
+    }
+    case SNToolArrow: {
+        CGPoint a = CGPointMake(ann.start.x - origin.x, ann.start.y - origin.y);
+        CGPoint b = CGPointMake(ann.end.x - origin.x, ann.end.y - origin.y);
+        CGFloat len = hypot(b.x - a.x, b.y - a.y);
+        if (len < 2)
+            return;
+        CGFloat headLen = MIN(len * 0.65, 11.0 + width * 2.4);
+        CGFloat headHalf = headLen * 0.42;
+        CGFloat angle = atan2(b.y - a.y, b.x - a.x);
+        CGPoint shaftEnd = CGPointMake(b.x - cos(angle) * (headLen * 0.72),
+                                       b.y - sin(angle) * (headLen * 0.72));
+        [color setStroke];
+        [color setFill];
+        NSBezierPath *shaft = [NSBezierPath bezierPath];
+        shaft.lineWidth = width;
+        shaft.lineCapStyle = NSLineCapStyleRound;
+        [shaft moveToPoint:a];
+        [shaft lineToPoint:shaftEnd];
+        [shaft stroke];
+
+        NSBezierPath *head = [NSBezierPath bezierPath];
+        [head moveToPoint:b];
+        [head lineToPoint:CGPointMake(b.x - headLen * cos(angle) - headHalf * sin(angle),
+                                      b.y - headLen * sin(angle) + headHalf * cos(angle))];
+        [head lineToPoint:CGPointMake(b.x - headLen * cos(angle) + headHalf * sin(angle),
+                                      b.y - headLen * sin(angle) - headHalf * cos(angle))];
+        [head closePath];
+        [head fill];
+        break;
+    }
+    case SNToolPen: {
+        if (ann.points.count == 0)
+            return;
+        [color setStroke];
+        [color setFill];
+        if (ann.points.count == 1) {
+            CGPoint p = ann.points.firstObject.pointValue;
+            CGRect dot = NSMakeRect(p.x - origin.x - width / 2, p.y - origin.y - width / 2, width, width);
+            [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
+            return;
+        }
+        NSBezierPath *path = [NSBezierPath bezierPath];
+        path.lineWidth = width;
+        path.lineCapStyle = NSLineCapStyleRound;
+        path.lineJoinStyle = NSLineJoinStyleRound;
+        CGPoint first = ann.points.firstObject.pointValue;
+        [path moveToPoint:CGPointMake(first.x - origin.x, first.y - origin.y)];
+        for (NSUInteger i = 1; i < ann.points.count; i++) {
+            CGPoint pt = ann.points[i].pointValue;
+            [path lineToPoint:CGPointMake(pt.x - origin.x, pt.y - origin.y)];
+        }
+        [path stroke];
+        break;
+    }
+    case SNToolMosaic:
+        drawMosaic(ann, session, origin);
+        break;
+    case SNToolText: {
+        if (!ann.text.length)
+            return;
+        NSDictionary *attrs = @{
+            NSFontAttributeName : [NSFont systemFontOfSize:fontSizeFor(ann.sizeIndex)
+                                                    weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName : color
+        };
+        [ann.text drawAtPoint:CGPointMake(ann.start.x - origin.x, ann.start.y - origin.y)
+               withAttributes:attrs];
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 @implementation SNOverlay
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self)
+        _hoveredAction = -1;
+    return self;
+}
 - (BOOL)isFlipped {
     return YES;
 }
@@ -76,6 +370,7 @@ static CGPoint handle(CGRect r, int i) {
     return YES;
 }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
     return YES;
 }
 - (void)refresh {
@@ -86,16 +381,195 @@ static CGPoint handle(CGRect r, int i) {
     CGPoint p = [self.window convertPointToScreen:e.locationInWindow];
     return SNFlip((CGRect){p, CGSizeZero}).origin;
 }
+- (CGRect)barButtonRect:(NSInteger)index {
+    CGFloat gap = 0;
+    if (index >= 6)
+        gap += kBarGap;
+    if (index >= 10)
+        gap += kBarGap;
+    CGFloat x = self.bar.origin.x + kBarPad + index * kBarCell + gap;
+    return CGRectMake(x, self.bar.origin.y + 3, kBarCell, kBarH - 6);
+}
+- (NSInteger)hitAction:(CGPoint)local {
+    if (!self.capture.locked || self.down || !contains(self.bar, local))
+        return -1;
+    for (NSInteger i = 0; i < kBarCount; i++) {
+        if (contains([self barButtonRect:i], local))
+            return i;
+    }
+    return -1;
+}
+- (BOOL)hitSubBar:(CGPoint)local sizeOut:(NSInteger *)sizeOut colorOut:(NSInteger *)colorOut {
+    if (CGRectIsEmpty(self.subBar) || !contains(self.subBar, local))
+        return NO;
+    CGFloat x = self.subBar.origin.x + 8;
+    for (NSInteger i = 0; i < 3; i++) {
+        CGRect cell = CGRectMake(x + i * 22, self.subBar.origin.y, 22, kSubH);
+        if (contains(cell, local)) {
+            if (sizeOut)
+                *sizeOut = i;
+            if (colorOut)
+                *colorOut = -1;
+            return YES;
+        }
+    }
+    if (self.capture.activeTool != SNToolMosaic) {
+        CGFloat cx = x + 3 * 22 + 9;
+        for (NSInteger i = 0; i < 6; i++) {
+            CGRect cell = CGRectMake(cx + i * 22, self.subBar.origin.y, 22, kSubH);
+            if (contains(cell, local)) {
+                if (sizeOut)
+                    *sizeOut = -1;
+                if (colorOut)
+                    *colorOut = i;
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+- (int)hitHandle:(CGPoint)p rect:(CGRect)r {
+    for (int i = 0; i < 9; i++) {
+        if (i == 4)
+            continue;
+        CGPoint h = handle(r, i);
+        if (fabs(p.x - h.x) <= 8 && fabs(p.y - h.y) <= 8)
+            return i;
+    }
+    return -1;
+}
+- (void)updateCursorForLocal:(CGPoint)local global:(CGPoint)p {
+    SNCaptureSession *s = self.capture;
+    if (self.down) {
+        if (self.drag == 4)
+            [NSCursor.closedHandCursor set];
+        else
+            [NSCursor.crosshairCursor set];
+        return;
+    }
+    if (s.locked) {
+        if ([self hitAction:local] >= 0 || [self hitSubBar:local sizeOut:NULL colorOut:NULL]) {
+            [NSCursor.pointingHandCursor set];
+            return;
+        }
+        int h = [self hitHandle:p rect:s.selection];
+        if (h == 1 || h == 7) {
+            [NSCursor.resizeUpDownCursor set];
+            return;
+        }
+        if (h == 3 || h == 5) {
+            [NSCursor.resizeLeftRightCursor set];
+            return;
+        }
+        if (h >= 0) {
+            [NSCursor.crosshairCursor set];
+            return;
+        }
+        if (contains(s.selection, p)) {
+            if (s.activeTool == SNToolText)
+                [NSCursor.IBeamCursor set];
+            else if (s.activeTool != SNToolNone)
+                [NSCursor.crosshairCursor set];
+            else
+                [NSCursor.openHandCursor set];
+            return;
+        }
+    }
+    [NSCursor.crosshairCursor set];
+}
+- (void)commitTextEditor {
+    if (!_textEditor)
+        return;
+    NSString *trimmed =
+        [_textEditor.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    [_textEditor removeFromSuperview];
+    _textEditor = nil;
+    if (trimmed.length) {
+        SNAnnotation *ann = [SNAnnotation new];
+        ann.kind = SNToolText;
+        ann.sizeIndex = self.capture.activeSize;
+        ann.colorIndex = self.capture.activeColor;
+        ann.start = _textAnchor;
+        ann.text = trimmed;
+        [self.capture.annotations addObject:ann];
+    }
+    [self.window makeFirstResponder:self];
+    [self refresh];
+}
+- (void)cancelTextEditor {
+    if (!_textEditor)
+        return;
+    [_textEditor removeFromSuperview];
+    _textEditor = nil;
+    [self.window makeFirstResponder:self];
+    [self refresh];
+}
+- (void)startTextAtGlobal:(CGPoint)p {
+    [self commitTextEditor];
+    CGPoint local = CGPointMake(p.x - _screen.origin.x, p.y - _screen.origin.y);
+    CGRect selLocal = CGRectOffset(self.capture.selection, -_screen.origin.x, -_screen.origin.y);
+    CGFloat fontSize = fontSizeFor(self.capture.activeSize);
+    CGFloat fieldH = ceil(fontSize * 1.45) + 6;
+    CGFloat maxW = MAX(100, CGRectGetMaxX(selLocal) - local.x - 4);
+    CGFloat x = clamp(local.x, CGRectGetMinX(selLocal) + 4, MAX(CGRectGetMinX(selLocal) + 4, CGRectGetMaxX(selLocal) - 100));
+    CGFloat y = clamp(local.y - fieldH / 2, CGRectGetMinY(selLocal) + 4,
+                      MAX(CGRectGetMinY(selLocal) + 4, CGRectGetMaxY(selLocal) - fieldH));
+    _textAnchor = CGPointMake(x + _screen.origin.x, y + _screen.origin.y);
+    NSTextField *tf = [[NSTextField alloc] initWithFrame:NSMakeRect(x, y, MIN(280, maxW), fieldH)];
+    tf.font = [NSFont systemFontOfSize:fontSize weight:NSFontWeightSemibold];
+    tf.textColor = paletteColor(self.capture.activeColor);
+    tf.drawsBackground = YES;
+    tf.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.65];
+    tf.bordered = YES;
+    tf.focusRingType = NSFocusRingTypeNone;
+    tf.delegate = self;
+    [self addSubview:tf];
+    _textEditor = tf;
+    [self.window makeFirstResponder:tf];
+}
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)cmd {
+    (void)control;
+    (void)textView;
+    if (cmd == @selector(insertNewline:)) {
+        [self commitTextEditor];
+        return YES;
+    }
+    if (cmd == @selector(cancelOperation:)) {
+        [self cancelTextEditor];
+        return YES;
+    }
+    return NO;
+}
+- (void)selectTool:(SNTool)tool {
+    [self commitTextEditor];
+    self.capture.activeTool = (self.capture.activeTool == tool) ? SNToolNone : tool;
+    [self refresh];
+}
+- (void)undoAnnotation {
+    if (_textEditor) {
+        [self cancelTextEditor];
+        return;
+    }
+    if (self.capture.annotations.count) {
+        [self.capture.annotations removeLastObject];
+        [self refresh];
+    }
+}
 - (void)hover:(NSEvent *)e {
     SNCaptureSession *s = self.capture;
     if (!s.active || self.down)
         return;
     CGPoint p = [self point:e];
+    CGPoint local = [self convertPoint:e.locationInWindow fromView:nil];
     s.cursor = p;
     if (!contains(self.screen, p))
         return;
     if (!self.window.keyWindow)
         [self.window makeKeyWindow];
+    NSInteger nextAction = [self hitAction:local];
+    if (nextAction != _hoveredAction)
+        _hoveredAction = nextAction;
+    [self updateCursorForLocal:local global:p];
     NSUInteger revision = ++s.revision;
     if (s.locked) {
         [self refresh];
@@ -146,18 +620,34 @@ static CGPoint handle(CGRect r, int i) {
 - (void)flagsChanged:(NSEvent *)e {
     [self hover:e];
 }
-- (void)scrollWheel:(NSEvent *)e {
-    if (self.capture.locked || !self.parents.count || !e.scrollingDeltaY)
+- (void)cycleDepth:(NSInteger)delta {
+    if (self.capture.locked || !self.parents.count)
         return;
-    self.depth = (self.depth + (e.scrollingDeltaY < 0 ? 1 : -1) + (NSInteger)self.parents.count) %
-                 (NSInteger)self.parents.count;
+    NSInteger count = (NSInteger)self.parents.count;
+    self.depth = (self.depth + delta + count) % count;
     self.capture.selection = self.parents[self.depth].rectValue;
     [self refresh];
 }
+- (void)scrollWheel:(NSEvent *)e {
+    if (self.capture.locked || !self.parents.count || !e.scrollingDeltaY)
+        return;
+    [self cycleDepth:e.scrollingDeltaY < 0 ? 1 : -1];
+}
 - (void)cancel {
+    [self cancelTextEditor];
     [self.capture finish:@{@"kind" : @"cancel"}];
 }
 - (void)rightMouseDown:(NSEvent *)e {
+    (void)e;
+    if (_textEditor) {
+        [self cancelTextEditor];
+        return;
+    }
+    if (self.capture.activeTool != SNToolNone) {
+        self.capture.activeTool = SNToolNone;
+        [self refresh];
+        return;
+    }
     [self cancel];
 }
 
@@ -168,39 +658,106 @@ static CGPoint handle(CGRect r, int i) {
     s.cursor = p;
     self.initial = s.selection;
     CGPoint local = [self convertPoint:e.locationInWindow fromView:nil];
-    if (s.locked && contains(self.bar, local)) {
-        NSInteger index = (local.x - self.bar.origin.x) / 72;
-        if (index == 4)
-            [self cancel];
-        else
-            [s commit:@[ @"copy", @"pin", @"save", @"ocr" ][index]];
+
+    NSInteger subSize = -1, subColor = -1;
+    if ([self hitSubBar:local sizeOut:&subSize colorOut:&subColor]) {
+        if (subSize >= 0)
+            s.activeSize = subSize;
+        if (subColor >= 0)
+            s.activeColor = subColor;
+        if (_textEditor) {
+            _textEditor.font = [NSFont systemFontOfSize:fontSizeFor(s.activeSize)
+                                                 weight:NSFontWeightSemibold];
+            _textEditor.textColor = paletteColor(s.activeColor);
+        }
+        [self refresh];
         return;
     }
-    if (e.clickCount == 2 && contains(s.selection, p)) {
+
+    NSInteger action = [self hitAction:local];
+    if (action >= 0) {
+        if (action <= 4) {
+            [self selectTool:(SNTool)(action + 1)];
+        } else if (action == 5) {
+            [self undoAnnotation];
+        } else if (action == 10) {
+            [self cancel];
+        } else {
+            [s commit:@[ @"copy", @"pin", @"save", @"ocr" ][action - 6]];
+        }
+        return;
+    }
+
+    if (_textEditor) {
+        [self commitTextEditor];
+        if (s.activeTool == SNToolText && contains(s.selection, p)) {
+            [self startTextAtGlobal:p];
+            return;
+        }
+    }
+
+    if (s.locked && s.activeTool != SNToolNone && contains(s.selection, p) &&
+        [self hitHandle:p rect:s.selection] < 0) {
+        if (s.activeTool == SNToolText) {
+            [self startTextAtGlobal:p];
+            return;
+        }
+        SNAnnotation *ann = [SNAnnotation new];
+        ann.kind = (SNTool)s.activeTool;
+        ann.sizeIndex = s.activeSize;
+        ann.colorIndex = s.activeColor;
+        ann.start = p;
+        ann.end = p;
+        ann.mosaicRect = (ann.kind == SNToolMosaic && (e.modifierFlags & NSEventModifierFlagShift) != 0);
+        if (ann.kind == SNToolPen || (ann.kind == SNToolMosaic && !ann.mosaicRect)) {
+            ann.points = [NSMutableArray arrayWithObject:[NSValue valueWithPoint:p]];
+        }
+        _draft = ann;
+        self.down = YES;
+        self.drag = -2;
+        [self refresh];
+        return;
+    }
+
+    if (e.clickCount == 2 && s.activeTool == SNToolNone && contains(s.selection, p)) {
         [s commit:@"copy"];
         return;
     }
     if (e.modifierFlags & NSEventModifierFlagControl) {
         s.locked = NO;
+        s.activeTool = SNToolNone;
+        [s.annotations removeAllObjects];
         s.selection = CGRectZero;
         s.source = nil;
     }
     self.start = p;
     self.down = YES;
     self.drag = -1;
+    _hoveredAction = -1;
     _latchX = _latchY = NAN;
     if (s.locked) {
-        for (int i = 0; i < 9; i++)
-            if (i != 4) {
-                CGPoint h = handle(self.initial, i);
-                if (fabs(p.x - h.x) <= 5 && fabs(p.y - h.y) <= 5) {
-                    self.drag = i;
-                    return;
-                }
-            }
-        if (contains(self.initial, p))
+        int h = [self hitHandle:p rect:self.initial];
+        if (h >= 0) {
+            self.drag = h;
+            [self updateCursorForLocal:local global:p];
+            return;
+        }
+        if (contains(self.initial, p)) {
             self.drag = 4;
+            [self updateCursorForLocal:local global:p];
+            return;
+        }
     }
+    [self updateCursorForLocal:local global:p];
+}
+- (CGRect)clampedRect:(CGRect)r {
+    if (r.size.width <= _screen.size.width) {
+        r.origin.x = clamp(r.origin.x, NSMinX(_screen), NSMaxX(_screen) - r.size.width);
+    }
+    if (r.size.height <= _screen.size.height) {
+        r.origin.y = clamp(r.origin.y, NSMinY(_screen), NSMaxY(_screen) - r.size.height);
+    }
+    return r;
 }
 - (void)mouseDragged:(NSEvent *)e {
     if (!self.down)
@@ -208,9 +765,21 @@ static CGPoint handle(CGRect r, int i) {
     SNCaptureSession *s = self.capture;
     CGPoint p = [self point:e];
     s.cursor = p;
+    if (self.drag == -2 && _draft) {
+        CGPoint clamped = CGPointMake(clamp(p.x, CGRectGetMinX(s.selection), CGRectGetMaxX(s.selection)),
+                                      clamp(p.y, CGRectGetMinY(s.selection), CGRectGetMaxY(s.selection)));
+        _draft.end = clamped;
+        if (_draft.points) {
+            CGPoint prev = _draft.points.lastObject.pointValue;
+            if (hypot(clamped.x - prev.x, clamped.y - prev.y) >= 2.0)
+                [_draft.points addObject:[NSValue valueWithPoint:clamped]];
+        }
+        [self refresh];
+        return;
+    }
     CGRect r = self.initial;
     if (self.drag == 4) {
-        s.selection = CGRectOffset(r, p.x - self.start.x, p.y - self.start.y);
+        s.selection = [self clampedRect:CGRectOffset(r, p.x - self.start.x, p.y - self.start.y)];
     } else {
         CGPoint a = self.drag < 0 ? self.start : handle(r, 8 - self.drag);
         if (!(e.modifierFlags & NSEventModifierFlagControl)) {
@@ -243,7 +812,20 @@ static CGPoint handle(CGRect r, int i) {
     if (!self.down)
         return;
     self.down = NO;
+    if (self.drag == -2 && _draft) {
+        BOOL valid = _draft.points ? _draft.points.count > 0
+                                   : hypot(_draft.end.x - _draft.start.x, _draft.end.y - _draft.start.y) >= 3.0;
+        if (valid)
+            [self.capture.annotations addObject:_draft];
+        _draft = nil;
+        self.drag = -1;
+        [self refresh];
+        return;
+    }
     self.capture.locked = !CGRectIsEmpty(self.capture.selection);
+    CGPoint local = [self convertPoint:e.locationInWindow fromView:nil];
+    _hoveredAction = [self hitAction:local];
+    [self updateCursorForLocal:local global:[self point:e]];
     [self refresh];
 }
 - (NSArray *)colors {
@@ -255,22 +837,45 @@ static CGPoint handle(CGRect r, int i) {
     const uint8_t *b = (const uint8_t *)_data.bytes + 4 * (y * (NSInteger)_pixels.width + x);
     return @[
         [NSString stringWithFormat:@"#%02X%02X%02X", b[2], b[1], b[0]],
-        [NSString stringWithFormat:@"rgb(%u, %u, %u)", b[2], b[1], b[0]]
+        [NSString stringWithFormat:@"rgb(%u, %u, %u)", b[2], b[1], b[0]],
+        [NSColor colorWithSRGBRed:b[2] / 255.0 green:b[1] / 255.0 blue:b[0] / 255.0 alpha:1.0]
     ];
 }
 - (void)keyDown:(NSEvent *)e {
     SNCaptureSession *s = self.capture;
     NSString *k = e.charactersIgnoringModifiers.lowercaseString;
-    BOOL shift = e.modifierFlags & NSEventModifierFlagShift;
-    if (e.keyCode == 53)
-        [self cancel];
-    else if (e.keyCode == 36 || e.keyCode == 76)
-        [s commit:@"copy"];
-    else if (e.keyCode == 99)
-        [s commit:@"pin"];
-    else if ([k isEqual:@"s"] && (e.modifierFlags & NSEventModifierFlagCommand))
+    BOOL cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0;
+    BOOL shift = (e.modifierFlags & NSEventModifierFlagShift) != 0;
+    if (e.keyCode == 53) {
+        if (_textEditor) {
+            [self cancelTextEditor];
+        } else if (s.activeTool != SNToolNone) {
+            s.activeTool = SNToolNone;
+            [self refresh];
+        } else {
+            [self cancel];
+        }
+    } else if (cmd && [k isEqual:@"z"]) {
+        [self undoAnnotation];
+    } else if (cmd && [k isEqual:@"s"]) {
         [s commit:@"save"];
-    else if ([k isEqual:@"c"]) {
+    } else if (e.keyCode == 36 || e.keyCode == 76) {
+        [s commit:@"copy"];
+    } else if (e.keyCode == 99) {
+        [s commit:@"pin"];
+    } else if (e.keyCode == 48) {
+        [self cycleDepth:shift ? -1 : 1];
+    } else if (s.locked && !cmd && [k isEqual:@"1"]) {
+        [self selectTool:SNToolRect];
+    } else if (s.locked && !cmd && [k isEqual:@"2"]) {
+        [self selectTool:SNToolArrow];
+    } else if (s.locked && !cmd && [k isEqual:@"3"]) {
+        [self selectTool:SNToolPen];
+    } else if (s.locked && !cmd && [k isEqual:@"4"]) {
+        [self selectTool:SNToolMosaic];
+    } else if (s.locked && !cmd && [k isEqual:@"5"]) {
+        [self selectTool:SNToolText];
+    } else if ([k isEqual:@"c"]) {
         for (NSPanel *panel in s.panels.copy) {
             SNOverlay *v = (SNOverlay *)panel.contentView;
             if (!contains(v.screen, s.cursor))
@@ -289,25 +894,45 @@ static CGPoint handle(CGRect r, int i) {
         double dy = ((e.keyCode == 125) - (e.keyCode == 126)) * _screen.size.height / _pixels.height;
         CGRect r = s.selection;
         if (shift) {
-            r.size.width += dx;
-            r.size.height += dy;
-        } else
-            r = CGRectOffset(r, dx, dy);
+            r.size.width = MAX(_screen.size.width / _pixels.width, r.size.width + dx);
+            r.size.height = MAX(_screen.size.height / _pixels.height, r.size.height + dy);
+        } else {
+            r = [self clampedRect:CGRectOffset(r, dx, dy)];
+        }
         if (!CGRectIsEmpty(r))
             s.selection = r;
         [self refresh];
     }
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)e {
-    if ((e.modifierFlags & NSEventModifierFlagCommand) &&
-        [e.charactersIgnoringModifiers.lowercaseString isEqual:@"s"]) {
-        [self keyDown:e];
-        return YES;
+    if (e.modifierFlags & NSEventModifierFlagCommand) {
+        NSString *k = e.charactersIgnoringModifiers.lowercaseString;
+        if ([k isEqual:@"s"] || ([k isEqual:@"z"] && !_textEditor)) {
+            [self keyDown:e];
+            return YES;
+        }
     }
     return [super performKeyEquivalent:e];
 }
+- (NSString *)tooltipForAction:(NSInteger)index {
+    SNCaptureSession *s = self.capture;
+    NSString *pinKey = s.pinShortcut.length ? s.pinShortcut : @"F3";
+    if (s.english) {
+        NSArray *tips = @[
+            @"Rect 1", @"Arrow 2", @"Pen 3", @"Mosaic 4 (⇧ Rect)", @"Text 5", @"Undo ⌘Z",
+            @"Copy ↵", [NSString stringWithFormat:@"Pin %@", pinKey], @"Save ⌘S", @"OCR", @"Cancel Esc"
+        ];
+        return index >= 0 && index < kBarCount ? tips[index] : nil;
+    }
+    NSArray *tips = @[
+        @"矩形 1", @"箭头 2", @"画笔 3", @"打码 4 (⇧ 框选)", @"文字 5", @"撤销 ⌘Z",
+        @"复制 ↵", [NSString stringWithFormat:@"贴图 %@", pinKey], @"保存 ⌘S", @"识字", @"取消 Esc"
+    ];
+    return index >= 0 && index < kBarCount ? tips[index] : nil;
+}
 
 - (void)drawRect:(NSRect)dirty {
+    (void)dirty;
     SNCaptureSession *s = self.capture;
     CGRect r = CGRectOffset(s.selection, -_screen.origin.x, -_screen.origin.y);
     [_image drawInRect:self.bounds
@@ -316,52 +941,181 @@ static CGPoint handle(CGRect r, int i) {
               fraction:1
         respectFlipped:YES
                  hints:nil];
+
+    // Draw committed and in-progress annotations clipped cleanly to the selection.
+    if (!CGRectIsEmpty(r) && (s.annotations.count || _draft)) {
+        [NSGraphicsContext saveGraphicsState];
+        NSRectClip(r);
+        for (SNAnnotation *ann in s.annotations)
+            drawAnnotation(ann, s, _screen.origin);
+        if (_draft)
+            drawAnnotation(_draft, s, _screen.origin);
+        [NSGraphicsContext restoreGraphicsState];
+    }
+
     NSBezierPath *mask = [NSBezierPath bezierPathWithRect:self.bounds];
     [mask appendBezierPathWithRect:r];
     mask.windingRule = NSWindingRuleEvenOdd;
-    [[NSColor colorWithWhite:0 alpha:.42] setFill];
+    [[NSColor colorWithWhite:0 alpha:.40] setFill];
     [mask fill];
     self.bar = CGRectZero;
+    self.subBar = CGRectZero;
+
     if (!CGRectIsEmpty(r) && CGRectIntersectsRect(self.bounds, r)) {
-        CGFloat line = 1 / self.window.backingScaleFactor;
+        CGFloat line = MAX(1.0, 1.5 / self.window.backingScaleFactor);
         [NSColor.controlAccentColor setFill];
         NSFrameRectWithWidth(r, line);
-        [NSColor.whiteColor setFill];
-        for (int i = 0; i < 9; i++)
-            if (i != 4) {
-                CGPoint p = handle(r, i);
-                NSRectFill(NSMakeRect(p.x - 3, p.y - 3, 6, 6));
-            }
+        for (int i = 0; i < 9; i++) {
+            if (i == 4)
+                continue;
+            CGPoint p = handle(r, i);
+            CGRect hRect = NSMakeRect(round(p.x - 3.5), round(p.y - 3.5), 7, 7);
+            NSBezierPath *dot = [NSBezierPath bezierPathWithRoundedRect:hRect xRadius:1.5 yRadius:1.5];
+            [NSColor.whiteColor setFill];
+            [dot fill];
+            [NSColor.controlAccentColor setStroke];
+            dot.lineWidth = 1;
+            [dot stroke];
+        }
         NSRect work = CGRectOffset(_work, -_screen.origin.x, -_screen.origin.y);
         NSString *title =
             [NSString stringWithFormat:@"%.0f × %.0f%@", r.size.width * _pixels.width / _screen.size.width,
                                        r.size.height * _pixels.height / _screen.size.height,
                                        s.source ? [@" · " stringByAppendingString:s.source] : @""];
-        CGRect pill = CGRectMake(clamp(NSMinX(r), NSMinX(work), NSMaxX(work) - 196),
-                                 clamp(NSMinY(r) - 32, NSMinY(work), NSMaxY(work) - 24), 196, 24);
-        plate(pill);
-        label(title, pill);
+        NSDictionary *dimAttrs = pillAttrs(YES, 11.5, NSColor.whiteColor);
+        CGFloat pillW = clamp(ceil([title sizeWithAttributes:dimAttrs].width) + 20, 88, 280);
+        CGRect pill = CGRectMake(clamp(NSMinX(r), NSMinX(work), NSMaxX(work) - pillW),
+                                 clamp(NSMinY(r) - 30, NSMinY(work), NSMaxY(work) - 24), pillW, 24);
+        plate(pill, 6);
+        drawText(title, pill, dimAttrs);
+
         if (s.locked && !self.down) {
+            CGFloat extraH = s.activeTool != SNToolNone ? (kSubH + 6) : 0;
             CGFloat y = NSMaxY(r) + 10;
-            if (y + 34 > NSMaxY(work))
-                y = NSMinY(r) - 44;
-            self.bar = CGRectMake(clamp(NSMaxX(r) - 360, NSMinX(work), NSMaxX(work) - 360),
-                                  clamp(y, NSMinY(work), NSMaxY(work) - 34), 360, 34);
-            plate(self.bar);
-            NSArray *actions = @[ @"复制 ↵", @"贴图 F3", @"保存 ⌘S", @"OCR", @"取消 Esc" ];
-            for (int i = 0; i < 5; i++)
-                label(actions[i], CGRectMake(_bar.origin.x + 72 * i, _bar.origin.y, 72, 34));
+            BOOL placedBelow = YES;
+            if (y + kBarH + extraH > NSMaxY(work)) {
+                y = NSMinY(r) - kBarH - 10;
+                placedBelow = NO;
+            }
+            self.bar = CGRectMake(clamp(NSMaxX(r) - kBarW, NSMinX(work), NSMaxX(work) - kBarW),
+                                  clamp(y, NSMinY(work), NSMaxY(work) - kBarH), kBarW, kBarH);
+            plate(self.bar, 8);
+
+            // Hairline dividers between annotations, actions, and cancel.
+            [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
+            CGFloat sep1 = self.bar.origin.x + kBarPad + kBarCell * 6 + kBarGap / 2;
+            CGFloat sep2 = self.bar.origin.x + kBarPad + kBarCell * 10 + kBarGap + kBarGap / 2;
+            NSRectFill(NSMakeRect(round(sep1), self.bar.origin.y + 8, 1, kBarH - 16));
+            NSRectFill(NSMakeRect(round(sep2), self.bar.origin.y + 8, 1, kBarH - 16));
+
+            NSArray<NSString *> *symbols = @[
+                @"rectangle",
+                @"arrow.up.right",
+                @"pencil.tip",
+                @"checkerboard.rectangle",
+                @"textformat",
+                @"arrow.uturn.backward",
+                @"doc.on.doc",
+                @"pin",
+                @"square.and.arrow.down",
+                @"text.viewfinder",
+                @"xmark",
+            ];
+            for (NSInteger i = 0; i < kBarCount; i++) {
+                CGRect btn = [self barButtonRect:i];
+                BOOL activeTool = (i <= 4 && s.activeTool == i + 1);
+                BOOL disabled = (i == 5 && s.annotations.count == 0 && !_textEditor);
+                if (activeTool) {
+                    [NSColor.controlAccentColor setFill];
+                    [[NSBezierPath bezierPathWithRoundedRect:btn xRadius:5 yRadius:5] fill];
+                } else if (_hoveredAction == i && !disabled) {
+                    NSColor *hi = i == 10 ? [NSColor colorWithSRGBRed:0.86 green:0.26 blue:0.26 alpha:0.32]
+                                          : [NSColor colorWithWhite:1.0 alpha:0.15];
+                    [hi setFill];
+                    [[NSBezierPath bezierPathWithRoundedRect:btn xRadius:5 yRadius:5] fill];
+                }
+                NSColor *tint = disabled ? [NSColor colorWithWhite:1.0 alpha:0.32]
+                                         : (i == 10 && _hoveredAction == i
+                                                ? [NSColor colorWithSRGBRed:1.0 green:0.60 blue:0.60 alpha:1.0]
+                                                : NSColor.whiteColor);
+                drawSymbolTinted(symbols[i], btn, 13.0, tint);
+            }
+
+            if (s.activeTool != SNToolNone) {
+                BOOL showColors = (s.activeTool != SNToolMosaic);
+                CGFloat subW = 16 + 3 * 22 + (showColors ? (9 + 6 * 22) : 0);
+                CGFloat subY = placedBelow ? NSMaxY(self.bar) + 6 : NSMinY(self.bar) - kSubH - 6;
+                subY = clamp(subY, NSMinY(work), NSMaxY(work) - kSubH);
+                CGFloat subX = clamp(NSMinX(self.bar), NSMinX(work), NSMaxX(work) - subW);
+                self.subBar = CGRectMake(subX, subY, subW, kSubH);
+                plate(self.subBar, 7);
+
+                CGFloat x = subX + 8;
+                const CGFloat radii[3] = {3.0, 4.5, 6.2};
+                for (NSInteger i = 0; i < 3; i++) {
+                    CGFloat cx = x + i * 22 + 11;
+                    CGFloat cy = subY + kSubH / 2;
+                    if (s.activeSize == i) {
+                        [[NSColor colorWithWhite:1.0 alpha:0.20] setFill];
+                        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 9, cy - 9, 18, 18)] fill];
+                    }
+                    CGFloat rad = radii[i];
+                    [NSColor.whiteColor setFill];
+                    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - rad, cy - rad, rad * 2, rad * 2)] fill];
+                }
+                if (showColors) {
+                    [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
+                    NSRectFill(NSMakeRect(round(x + 3 * 22 + 4), subY + 6, 1, kSubH - 12));
+                    CGFloat cx0 = x + 3 * 22 + 9;
+                    for (NSInteger i = 0; i < 6; i++) {
+                        CGFloat cx = cx0 + i * 22 + 11;
+                        CGFloat cy = subY + kSubH / 2;
+                        if (s.activeColor == i) {
+                            [NSColor.whiteColor setStroke];
+                            NSBezierPath *ring =
+                                [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 8, cy - 8, 16, 16)];
+                            ring.lineWidth = 1.5;
+                            [ring stroke];
+                        }
+                        [paletteColor(i) setFill];
+                        NSBezierPath *dot =
+                            [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 5.5, cy - 5.5, 11, 11)];
+                        [dot fill];
+                        if (i == 5) {
+                            [[NSColor colorWithWhite:1.0 alpha:0.35] setStroke];
+                            dot.lineWidth = 1;
+                            [dot stroke];
+                        }
+                    }
+                }
+            }
+
+            NSString *tip = [self tooltipForAction:_hoveredAction];
+            if (tip.length) {
+                NSDictionary *tipAttrs = pillAttrs(NO, 11, NSColor.whiteColor);
+                CGFloat tipW = ceil([tip sizeWithAttributes:tipAttrs].width) + 18;
+                CGRect btn = [self barButtonRect:_hoveredAction];
+                CGFloat tipX = clamp(NSMidX(btn) - tipW / 2, NSMinX(work), NSMaxX(work) - tipW);
+                CGFloat tipY = placedBelow ? (NSMinY(self.bar) - 28) : (NSMaxY(self.bar) + 6);
+                if (tipY < NSMinY(work) || CGRectIntersectsRect(CGRectMake(tipX, tipY, tipW, 22), self.subBar))
+                    tipY = placedBelow ? (NSMaxY(CGRectIsEmpty(self.subBar) ? self.bar : self.subBar) + 6)
+                                       : (NSMinY(CGRectIsEmpty(self.subBar) ? self.bar : self.subBar) - 28);
+                CGRect tipRect = CGRectMake(tipX, clamp(tipY, NSMinY(work), NSMaxY(work) - 22), tipW, 22);
+                plate(tipRect, 5);
+                drawText(tip, tipRect, tipAttrs);
+            }
         }
     }
-    if (contains(_screen, s.cursor) && (!s.locked || self.down)) {
+    if (contains(_screen, s.cursor) && (!s.locked || (self.down && self.drag != -2))) {
         CGFloat x = s.cursor.x - _screen.origin.x, y = s.cursor.y - _screen.origin.y;
-        CGRect loupe = CGRectMake(x + 166 > NSWidth(self.bounds) ? x - 166 : x + 18,
-                                  y + 158 > NSHeight(self.bounds) ? y - 158 : y + 18, 148, 140);
-        plate(loupe);
+        CGRect loupe = CGRectMake(x + 158 > NSWidth(self.bounds) ? x - 158 : x + 18,
+                                  y + 144 > NSHeight(self.bounds) ? y - 144 : y + 18, 140, 126);
+        plate(loupe, 8);
         [NSGraphicsContext saveGraphicsState];
-        NSRectClip(NSInsetRect(CGRectMake(loupe.origin.x, loupe.origin.y, 148, 98), 5, 5));
+        CGRect zoomBox = NSInsetRect(CGRectMake(loupe.origin.x, loupe.origin.y, 140, 96), 5, 5);
+        [[NSBezierPath bezierPathWithRoundedRect:zoomBox xRadius:4 yRadius:4] addClip];
         CGFloat sx = _pixels.width / _screen.size.width, sy = _pixels.height / _screen.size.height;
-        CGFloat cx = NSMidX(loupe), cy = NSMinY(loupe) + 49;
+        CGFloat cx = NSMidX(zoomBox), cy = NSMidY(zoomBox);
         NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationNone;
         [_image drawInRect:CGRectMake(cx - (floor(x * sx) + .5) * 8, cy - (floor(y * sy) + .5) * 8,
                                       _pixels.width * 8, _pixels.height * 8)
@@ -370,19 +1124,100 @@ static CGPoint handle(CGRect r, int i) {
                   fraction:1
             respectFlipped:YES
                      hints:@{NSImageHintInterpolation : @(NSImageInterpolationNone)}];
+        [[NSColor colorWithWhite:0 alpha:0.55] setFill];
+        NSRectFill(NSMakeRect(cx - 1, NSMinY(zoomBox), 3, NSMidY(zoomBox) - NSMinY(zoomBox) - 4));
+        NSRectFill(NSMakeRect(cx - 1, cy + 4, 3, NSMaxY(zoomBox) - cy - 4));
+        NSRectFill(NSMakeRect(NSMinX(zoomBox), cy - 1, cx - NSMinX(zoomBox) - 4, 3));
+        NSRectFill(NSMakeRect(cx + 4, cy - 1, NSMaxX(zoomBox) - cx - 4, 3));
         [NSColor.whiteColor setFill];
-        NSFrameRectWithWidth(NSMakeRect(cx - 4, cy - 4, 8, 8), 1);
-        NSRectFill(NSMakeRect(cx, cy - 44, 1, 40));
-        NSRectFill(NSMakeRect(cx, cy + 4, 1, 40));
-        NSRectFill(NSMakeRect(cx - 69, cy, 65, 1));
-        NSRectFill(NSMakeRect(cx + 4, cy, 65, 1));
+        NSRectFill(NSMakeRect(cx, NSMinY(zoomBox), 1, NSMidY(zoomBox) - NSMinY(zoomBox) - 4));
+        NSRectFill(NSMakeRect(cx, cy + 4, 1, NSMaxY(zoomBox) - cy - 4));
+        NSRectFill(NSMakeRect(NSMinX(zoomBox), cy, cx - NSMinX(zoomBox) - 4, 1));
+        NSRectFill(NSMakeRect(cx + 4, cy, NSMaxX(zoomBox) - cx - 4, 1));
+        [[NSColor colorWithWhite:0 alpha:0.75] setStroke];
+        NSBezierPath *outerCell = [NSBezierPath bezierPathWithRect:NSMakeRect(cx - 5, cy - 5, 10, 10)];
+        outerCell.lineWidth = 1;
+        [outerCell stroke];
+        [NSColor.whiteColor setStroke];
+        NSBezierPath *innerCell = [NSBezierPath bezierPathWithRect:NSMakeRect(cx - 4, cy - 4, 8, 8)];
+        innerCell.lineWidth = 1;
+        [innerCell stroke];
         [NSGraphicsContext restoreGraphicsState];
+
         NSArray *colors = self.colors;
-        for (int i = 0; i < 2; i++)
-            label(colors[i], CGRectMake(loupe.origin.x, loupe.origin.y + 98 + 18 * i, 148, 18));
+        CGRect swatch = NSMakeRect(loupe.origin.x + 10, loupe.origin.y + 103, 14, 14);
+        NSBezierPath *swPath = [NSBezierPath bezierPathWithRoundedRect:swatch xRadius:3 yRadius:3];
+        [(NSColor *)colors[2] setFill];
+        [swPath fill];
+        [[NSColor colorWithWhite:1 alpha:0.35] setStroke];
+        swPath.lineWidth = 1;
+        [swPath stroke];
+        NSDictionary *hexAttrs = pillAttrs(YES, 11.5, NSColor.whiteColor);
+        drawText(colors[0], NSMakeRect(loupe.origin.x + 26, loupe.origin.y + 98, 80, 24), hexAttrs);
+        NSDictionary *keyAttrs = pillAttrs(YES, 10, [NSColor colorWithWhite:1 alpha:0.55]);
+        drawText(@"C", NSMakeRect(loupe.origin.x + 108, loupe.origin.y + 98, 26, 24), keyAttrs);
     }
 }
 @end
+
+void SNPrepareCommit(SNCaptureSession *self) {
+    for (NSPanel *p in self.panels) {
+        SNOverlay *v = (SNOverlay *)p.contentView;
+        [v commitTextEditor];
+    }
+    if (!self.annotations.count || CGRectIsEmpty(self.selection))
+        return;
+    CGRect sel = self.selection;
+    CGFloat maxScaleX = 1.0, maxScaleY = 1.0;
+    for (NSPanel *p in self.panels) {
+        SNOverlay *v = (SNOverlay *)p.contentView;
+        if (CGRectIntersectsRect(v.screen, sel) && v.screen.size.width > 0 && v.screen.size.height > 0) {
+            maxScaleX = MAX(maxScaleX, v.pixels.width / v.screen.size.width);
+            maxScaleY = MAX(maxScaleY, v.pixels.height / v.screen.size.height);
+        }
+    }
+    uint32_t outW = (uint32_t)MAX(1, lround(sel.size.width * maxScaleX));
+    uint32_t outH = (uint32_t)MAX(1, lround(sel.size.height * maxScaleY));
+    if ((uint64_t)outW * (uint64_t)outH > 134217728ULL)
+        return;
+    NSMutableData *buf = [NSMutableData dataWithLength:(size_t)outW * (size_t)outH * 4];
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef cg = CGBitmapContextCreate(buf.mutableBytes, outW, outH, 8, (size_t)outW * 4, space,
+                                            kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
+    CGColorSpaceRelease(space);
+    if (!cg)
+        return;
+
+    // Set up flipped logical coordinates scaled to physical output pixels.
+    CGContextTranslateCTM(cg, 0, outH);
+    CGContextScaleCTM(cg, (CGFloat)outW / sel.size.width, -(CGFloat)outH / sel.size.height);
+
+    NSGraphicsContext *prev = NSGraphicsContext.currentContext;
+    NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:YES];
+    NSGraphicsContext.currentContext = ctx;
+    for (NSPanel *p in self.panels) {
+        SNOverlay *v = (SNOverlay *)p.contentView;
+        if (!CGRectIntersectsRect(v.screen, sel))
+            continue;
+        CGRect dst = CGRectOffset(v.screen, -sel.origin.x, -sel.origin.y);
+        [v.image drawInRect:dst
+                   fromRect:NSZeroRect
+                  operation:NSCompositingOperationCopy
+                   fraction:1
+             respectFlipped:YES
+                      hints:nil];
+    }
+    for (SNAnnotation *ann in self.annotations)
+        drawAnnotation(ann, self, sel.origin);
+    [ctx flushGraphics];
+    NSGraphicsContext.currentContext = prev;
+    CGContextRelease(cg);
+
+    uint8_t *bytes = (uint8_t *)buf.mutableBytes;
+    for (size_t i = 3; i < buf.length; i += 4)
+        bytes[i] = 255;
+    sn_annotated(self.ctx, bytes, outW, outH);
+}
 
 void SNPresent(SNCaptureSession *self, NSDictionary<NSNumber *, NSData *> *frames,
                NSDictionary<NSNumber *, NSValue *> *sizes) {
@@ -405,6 +1240,7 @@ void SNPresent(SNCaptureSession *self, NSDictionary<NSNumber *, NSData *> *frame
         panel.acceptsMouseMovedEvents = YES;
         panel.hidesOnDeactivate = NO;
         panel.hasShadow = NO;
+        panel.animationBehavior = NSWindowAnimationBehaviorNone;
         SNOverlay *view = [[SNOverlay alloc] initWithFrame:panel.contentView.bounds];
         [view addTrackingArea:[[NSTrackingArea alloc]
                                   initWithRect:NSZeroRect

@@ -7,6 +7,7 @@ void sn_free(char *response);
 void sn_event(uint64_t ctx, const char *json);
 bool sn_frame(uint64_t ctx, uint32_t display, CGRect bounds, const uint8_t *bytes, uint32_t width,
               uint32_t height);
+bool sn_annotated(uint64_t ctx, const uint8_t *bytes, uint32_t width, uint32_t height);
 CGRect sn_edge(uint64_t ctx, CGPoint cursor, CGRect bounds);
 double sn_snap(double value, const double *edges, size_t count, double *latch);
 double sn_flip(double height, double y, double h);
@@ -31,6 +32,18 @@ static inline CGRect SNBounds(NSDictionary *r) {
 }
 static inline NSDictionary *SNError(NSString *reason) { return @{@"error" : reason ?: @"native_error"}; }
 static inline id SNValue(id obj) { return obj == NSNull.null ? nil : obj; }
+static inline BOOL SNReduceMotion(void) {
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+}
+static inline NSImage *SNSymbol(NSString *name, CGFloat pt, NSFontWeight weight) {
+    NSImage *img = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+    if (!img)
+        return nil;
+    NSImageSymbolConfiguration *cfg =
+        [NSImageSymbolConfiguration configurationWithPointSize:pt weight:weight];
+    NSImage *styled = [img imageWithSymbolConfiguration:cfg];
+    return styled ?: img;
+}
 void SNEmit(uint64_t ctx, NSDictionary *event);
 CGImageRef SNImage(NSDictionary *args, NSData *bytes) CF_RETURNS_RETAINED;
 id SNRecognize(NSDictionary *args, NSData *bytes);
@@ -47,9 +60,12 @@ void SNCloseInspector(uint64_t ctx);
 
 @interface SNCaptureSession : NSObject
 @property uint64_t ctx, session;
-@property BOOL ax;
+@property BOOL ax, english;
+@property(copy) NSString *pinShortcut;
 @property(copy) NSArray<NSDictionary *> *windows;
 @property(strong) NSMutableArray<NSPanel *> *panels;
+@property(strong) NSMutableArray *annotations;
+@property NSInteger activeTool, activeSize, activeColor;
 @property CGRect selection;
 @property(copy) NSString *source;
 @property BOOL locked;
@@ -59,5 +75,6 @@ void SNCloseInspector(uint64_t ctx);
 - (void)finish:(NSDictionary *)event;
 - (BOOL)commit:(NSString *)action;
 @end
+void SNPrepareCommit(SNCaptureSession *capture);
 void SNPresent(SNCaptureSession *capture, NSDictionary<NSNumber *, NSData *> *frames,
                NSDictionary<NSNumber *, NSValue *> *sizes);

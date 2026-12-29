@@ -7,6 +7,7 @@ import {
   el,
   formatExpiryLabel,
   formatTimestamp,
+  ICONS,
   isExpiringSoon,
   isImageSource,
   safeCssColor,
@@ -16,7 +17,8 @@ import {
 
 export interface DetailDialogView {
   dialog: HTMLDialogElement;
-  open: (entry: LibraryEntryView) => void;
+  open: (entry: LibraryEntryView, list?: LibraryEntryView[]) => void;
+  syncList: (list: LibraryEntryView[]) => void;
   update: (entry: LibraryEntryView) => void;
   close: () => void;
   getCurrentId: () => string | null;
@@ -31,6 +33,15 @@ function copyText(text: string): Promise<void> {
     return navigator.clipboard.writeText(text);
   }
   return Promise.reject(new Error("Clipboard unavailable"));
+}
+
+function flashIconBtn(btn: HTMLButtonElement, restorePaths: readonly string[], restoreFilled = false) {
+  btn.replaceChildren(svgIcon([...ICONS.check]));
+  btn.classList.add("is-active");
+  window.setTimeout(() => {
+    btn.replaceChildren(svgIcon([...restorePaths], "0 0 24 24", restoreFilled));
+    btn.classList.remove("is-active");
+  }, 900);
 }
 
 export function createDetailDialog(
@@ -49,23 +60,34 @@ export function createDetailDialog(
 ): DetailDialogView {
   let t = initialT;
   let current: LibraryEntryView | null = null;
+  let entries: LibraryEntryView[] = [];
   let ocrBusy = false;
   let ocrError: string | null = null;
   let ocrRanEmpty = false;
   let transBusy = false;
   let transError: string | null = null;
   let toastTimer: number | null = null;
+  let confirmDelete = false;
+  let confirmTimer: number | null = null;
 
   const titleEl = el("strong", "sance-detail-title");
   titleEl.id = "detailModalTitle";
   const badgesEl = el("div", "sance-detail-badges");
   const headInfo = el("div", "sance-detail-head", titleEl, badgesEl);
 
-  const closeX = el("button", "kit-btn ghost sance-detail-close", svgIcon(["M18 6 6 18", "m6 6 12 12"]));
+  const prevBtn = el("button", "sance-icon-action", svgIcon([...ICONS.chevronLeft]));
+  prevBtn.type = "button";
+  const pagerCount = el("span", "sance-detail-pager-count mono kit-value");
+  const nextBtn = el("button", "sance-icon-action", svgIcon([...ICONS.chevronRight]));
+  nextBtn.type = "button";
+  const pager = el("div", "sance-detail-pager", prevBtn, pagerCount, nextBtn);
+
+  const closeX = el("button", "sance-icon-action", svgIcon([...ICONS.close]));
   closeX.type = "button";
   closeX.onclick = () => dialog.close();
 
-  const header = el("header", "", headInfo, closeX);
+  const headRight = el("div", "sance-detail-head-right", pager, closeX);
+  const header = el("header", "", headInfo, headRight);
   const bodyEl = el("div", "sance-detail-body");
 
   const leftActions = el("div", "sance-detail-foot-left");
@@ -81,12 +103,21 @@ export function createDetailDialog(
 
   const stopBackdrop = bindDialogBackdropClose(dialog, () => true);
 
-  dialog.addEventListener("close", () => {
+  const resetPerItemState = () => {
     ocrBusy = false;
     transBusy = false;
     ocrError = null;
     ocrRanEmpty = false;
     transError = null;
+    confirmDelete = false;
+    if (confirmTimer !== null) {
+      window.clearTimeout(confirmTimer);
+      confirmTimer = null;
+    }
+  };
+
+  dialog.addEventListener("close", () => {
+    resetPerItemState();
     current = null;
   });
 
@@ -96,7 +127,94 @@ export function createDetailDialog(
     if (toastTimer !== null) window.clearTimeout(toastTimer);
     toastTimer = window.setTimeout(() => {
       toastEl.hidden = true;
-    }, 2200);
+    }, 2000);
+  };
+
+  const currentIndex = () => (current ? entries.findIndex((e) => e.id === current?.id) : -1);
+
+  const stepEntry = (delta: number) => {
+    if (entries.length < 2) return;
+    const idx = currentIndex();
+    if (idx < 0) return;
+    const nextIdx = (idx + delta + entries.length) % entries.length;
+    resetPerItemState();
+    current = entries[nextIdx];
+    redraw();
+  };
+
+  prevBtn.onclick = () => stepEntry(-1);
+  nextBtn.onclick = () => stepEntry(1);
+
+  const copyCurrentPrimary = (btn?: HTMLButtonElement) => {
+    if (!current) return;
+    if (isImageSource(current.source)) {
+      void handlers.onCopyImage(current.id).then(
+        () => {
+          if (btn) flashIconBtn(btn, ICONS.copy);
+          showToast(t("detailImageCopied"));
+        },
+        (err) => showToast(t("actionFailed", { msg: String(err) })),
+      );
+      return;
+    }
+    const text = (current.payload ?? current.ocr_text ?? "").trim();
+    if (!text) return;
+    void copyText(text).then(
+      () => {
+        if (btn) flashIconBtn(btn, ICONS.copy);
+        showToast(t("detailCopied"));
+      },
+      (err) => showToast(t("actionFailed", { msg: String(err) })),
+    );
+  };
+
+  const onDialogKeyDown = (e: KeyboardEvent) => {
+    if (!dialog.open || !current) return;
+    if (e.key === "ArrowLeft" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      stepEntry(-1);
+      return;
+    }
+    if (e.key === "ArrowRight" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      stepEntry(1);
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "c") {
+      const sel = window.getSelection()?.toString();
+      if (!sel) {
+        e.preventDefault();
+        copyCurrentPrimary();
+      }
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s" && isImageSource(current.source)) {
+      e.preventDefault();
+      void handlers.onSaveAs(current.id).then(
+        (saved) => {
+          if (saved) showToast(t("detailSavedPng"));
+        },
+        (err) => showToast(t("actionFailed", { msg: String(err) })),
+      );
+    }
+  };
+  dialog.addEventListener("keydown", onDialogKeyDown);
+
+  const makePanelIconBtn = (
+    paths: readonly string[],
+    label: string,
+    extra = "",
+    filled = false,
+  ) => {
+    const btn = el(
+      "button",
+      `sance-icon-action${extra ? ` ${extra}` : ""}`,
+      svgIcon([...paths], "0 0 24 24", filled),
+    );
+    btn.type = "button";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    return btn;
   };
 
   const renderPreviewCol = (entry: LibraryEntryView): HTMLElement => {
@@ -113,6 +231,9 @@ export function createDetailDialog(
       }
       const fallback = el("span", "lib-card-fallback", t("previewUnavailable"));
       fallback.hidden = true;
+      const markLoaded = () => img.classList.add("is-loaded");
+      if (img.complete && img.naturalWidth > 0) markLoaded();
+      else img.onload = markLoaded;
       img.onerror = () => {
         img.hidden = true;
         fallback.hidden = false;
@@ -153,18 +274,19 @@ export function createDetailDialog(
     const list = el("div", "sance-qr-list");
     for (const payload of payloads) {
       const textEl = el("code", "sance-qr-text mono", payload);
-      const copyBtn = el("button", "kit-btn ghost sance-btn-xs", t("detailCopyText"));
-      copyBtn.type = "button";
+      const copyBtn = makePanelIconBtn(ICONS.copy, t("detailCopyText"));
       copyBtn.onclick = () => {
         void copyText(payload).then(
-          () => showToast(t("detailCopied")),
+          () => {
+            flashIconBtn(copyBtn, ICONS.copy);
+            showToast(t("detailCopied"));
+          },
           (err) => showToast(t("actionFailed", { msg: String(err) })),
         );
       };
       const rowActions = el("div", "sance-qr-actions", copyBtn);
       if (HTTP_URL_RE.test(payload.trim())) {
-        const openBtn = el("button", "kit-btn sance-btn-xs", t("detailOpenUrl"));
-        openBtn.type = "button";
+        const openBtn = makePanelIconBtn(ICONS.external, t("detailOpenUrl"));
         openBtn.onclick = () => handlers.onOpenUrl(payload.trim());
         rowActions.append(openBtn);
       }
@@ -185,16 +307,11 @@ export function createDetailDialog(
 
     const btnGroup = el("div", "sance-panel-actions");
     if (isImg) {
-      const runBtn = el(
-        "button",
-        "kit-btn sance-btn-xs",
-        ocrBusy
-          ? t("detailOcrRunning")
-          : ocrText
-            ? t("detailOcrRerun")
-            : t("detailOcrRun"),
+      const runBtn = makePanelIconBtn(
+        ocrBusy ? ICONS.refresh : ICONS.ocr,
+        ocrBusy ? t("detailOcrRunning") : ocrText ? t("detailOcrRerun") : t("detailOcrRun"),
+        ocrBusy ? "is-spinning" : "",
       );
-      runBtn.type = "button";
       runBtn.disabled = ocrBusy;
       runBtn.onclick = () => {
         if (!current || ocrBusy) return;
@@ -222,12 +339,14 @@ export function createDetailDialog(
       btnGroup.append(runBtn);
     }
 
-    const copyBtn = el("button", "kit-btn ghost sance-btn-xs", t("detailOcrCopy"));
-    copyBtn.type = "button";
+    const copyBtn = makePanelIconBtn(ICONS.copy, t("detailOcrCopy"));
     copyBtn.disabled = !ocrText;
     copyBtn.onclick = () => {
       void copyText(ocrText).then(
-        () => showToast(t("detailCopied")),
+        () => {
+          flashIconBtn(copyBtn, ICONS.copy);
+          showToast(t("detailCopied"));
+        },
         (err) => showToast(t("actionFailed", { msg: String(err) })),
       );
     };
@@ -287,30 +406,30 @@ export function createDetailDialog(
     };
 
     const btnGroup = el("div", "sance-panel-actions");
-    const runBtn = el(
-      "button",
-      "kit-btn sance-btn-xs",
+    const runBtn = makePanelIconBtn(
+      transBusy ? ICONS.refresh : ICONS.translate,
       transBusy ? t("detailTransRunning") : t("detailTransRun"),
+      transBusy ? "is-spinning" : "",
     );
-    runBtn.type = "button";
     runBtn.disabled = transBusy || !hasSourceText;
     runBtn.onclick = () => triggerTranslate(null);
     btnGroup.append(runBtn);
 
     if (transText) {
-      const switchBtn = el("button", "kit-btn ghost sance-btn-xs", t("detailTransSwitch"));
-      switchBtn.type = "button";
+      const switchBtn = makePanelIconBtn(ICONS.refresh, t("detailTransSwitch"));
       switchBtn.disabled = transBusy || !hasSourceText;
       switchBtn.onclick = () => triggerTranslate(entry.translate_provider);
       btnGroup.append(switchBtn);
     }
 
-    const copyBtn = el("button", "kit-btn ghost sance-btn-xs", t("detailTransCopy"));
-    copyBtn.type = "button";
+    const copyBtn = makePanelIconBtn(ICONS.copy, t("detailTransCopy"));
     copyBtn.disabled = !transText;
     copyBtn.onclick = () => {
       void copyText(transText).then(
-        () => showToast(t("detailCopied")),
+        () => {
+          flashIconBtn(copyBtn, ICONS.copy);
+          showToast(t("detailCopied"));
+        },
         (err) => showToast(t("actionFailed", { msg: String(err) })),
       );
     };
@@ -343,9 +462,20 @@ export function createDetailDialog(
 
   const redraw = () => {
     closeX.setAttribute("aria-label", t("close"));
+    closeX.title = t("close");
+    prevBtn.setAttribute("aria-label", t("prevEntry"));
+    prevBtn.title = t("prevEntry");
+    nextBtn.setAttribute("aria-label", t("nextEntry"));
+    nextBtn.title = t("nextEntry");
     if (!current) return;
     const entry = current;
     const isImg = isImageSource(entry.source);
+
+    const idx = currentIndex();
+    pager.hidden = entries.length < 2 || idx < 0;
+    if (!pager.hidden) {
+      pagerCount.textContent = `${idx + 1} / ${entries.length}`;
+    }
 
     titleEl.textContent = entry.source_app || sourceLabel(t, entry.source);
     badgesEl.replaceChildren();
@@ -371,7 +501,11 @@ export function createDetailDialog(
         : entry.is_pinned
           ? t("detailLocatePin")
           : t("detailRepin");
-    const primaryBtn = el("button", "kit-btn primary", primaryLabel);
+    const primaryIcon =
+      entry.is_pinned && entry.click_through
+        ? svgIcon([...ICONS.pointer])
+        : svgIcon([...ICONS.pin], "0 0 24 24", entry.is_pinned);
+    const primaryBtn = el("button", "kit-btn primary sance-detail-primary", primaryIcon, primaryLabel);
     primaryBtn.type = "button";
     primaryBtn.onclick = () => {
       if (entry.is_pinned && entry.click_through) {
@@ -381,24 +515,25 @@ export function createDetailDialog(
       }
     };
 
-    const saveBtn = el("button", "kit-btn", entry.is_saved ? t("unsaveEntry") : t("saveEntry"));
-    saveBtn.type = "button";
+    const saveBtn = makePanelIconBtn(
+      ICONS.bookmark,
+      entry.is_saved ? t("unsaveEntry") : t("saveEntry"),
+      entry.is_saved ? "is-active sance-foot-icon" : "sance-foot-icon",
+      entry.is_saved,
+    );
     saveBtn.onclick = () => void handlers.onToggleSaved(entry.id);
 
-    leftActions.append(primaryBtn, saveBtn);
+    const copyBtn = makePanelIconBtn(
+      ICONS.copy,
+      isImg ? t("detailCopyImage") : t("detailCopyText"),
+      "sance-foot-icon",
+    );
+    copyBtn.onclick = () => copyCurrentPrimary(copyBtn);
+
+    leftActions.append(primaryBtn, saveBtn, copyBtn);
 
     if (isImg) {
-      const copyImgBtn = el("button", "kit-btn", t("detailCopyImage"));
-      copyImgBtn.type = "button";
-      copyImgBtn.onclick = () => {
-        void handlers.onCopyImage(entry.id).then(
-          () => showToast(t("detailImageCopied")),
-          (err) => showToast(t("actionFailed", { msg: String(err) })),
-        );
-      };
-
-      const savePngBtn = el("button", "kit-btn", t("detailSavePng"));
-      savePngBtn.type = "button";
+      const savePngBtn = makePanelIconBtn(ICONS.download, t("detailSavePng"), "sance-foot-icon");
       savePngBtn.onclick = () => {
         void handlers.onSaveAs(entry.id).then(
           (saved) => {
@@ -407,26 +542,48 @@ export function createDetailDialog(
           (err) => showToast(t("actionFailed", { msg: String(err) })),
         );
       };
-      leftActions.append(copyImgBtn, savePngBtn);
+      leftActions.append(savePngBtn);
     }
 
-    const delBtn = el("button", "kit-btn ghost sance-btn-del", t("deleteEntry"));
-    delBtn.type = "button";
-    delBtn.onclick = () => void handlers.onDelete(entry.id);
+    const delBtn = makePanelIconBtn(
+      confirmDelete ? ICONS.check : ICONS.trash,
+      confirmDelete ? t("confirmDeleteSaved") : t("deleteEntry"),
+      confirmDelete ? "sance-foot-icon sance-btn-del is-confirming" : "sance-foot-icon sance-btn-del",
+    );
+    delBtn.onclick = () => {
+      if (entry.is_saved && !confirmDelete) {
+        confirmDelete = true;
+        if (confirmTimer !== null) window.clearTimeout(confirmTimer);
+        confirmTimer = window.setTimeout(() => {
+          confirmDelete = false;
+          confirmTimer = null;
+          redraw();
+        }, 2500);
+        redraw();
+        return;
+      }
+      confirmDelete = false;
+      if (confirmTimer !== null) {
+        window.clearTimeout(confirmTimer);
+        confirmTimer = null;
+      }
+      void handlers.onDelete(entry.id);
+    };
     rightActions.replaceChildren(delBtn);
   };
 
   return {
     dialog,
-    open: (entry) => {
+    open: (entry, list) => {
+      resetPerItemState();
       current = entry;
-      ocrBusy = false;
-      transBusy = false;
-      ocrError = null;
-      ocrRanEmpty = false;
-      transError = null;
+      if (list) entries = list;
       redraw();
       if (!dialog.open) dialog.showModal();
+    },
+    syncList: (list) => {
+      entries = list;
+      if (dialog.open && current) redraw();
     },
     update: (entry) => {
       if (!current || current.id !== entry.id) return;
@@ -442,8 +599,10 @@ export function createDetailDialog(
       if (dialog.open && current) redraw();
     },
     dispose: () => {
+      dialog.removeEventListener("keydown", onDialogKeyDown);
       stopBackdrop();
       if (toastTimer !== null) window.clearTimeout(toastTimer);
+      if (confirmTimer !== null) window.clearTimeout(confirmTimer);
     },
   };
 }

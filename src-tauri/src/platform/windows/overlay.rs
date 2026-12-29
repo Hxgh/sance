@@ -13,6 +13,8 @@ struct Overlay {
     sink: EventSink,
     displays: Vec<Display>,
     controls: bool,
+    english: bool,
+    pin_shortcut: String,
     point: POINT,
     selection: LogicalRect,
     locked: bool,
@@ -297,8 +299,36 @@ impl Overlay {
             if let Some((j, t)) = self.toolbar()
                 && i == j
             {
+                let pin_label = if self.pin_shortcut.is_empty() {
+                    if self.english {
+                        "Pin".to_string()
+                    } else {
+                        "贴图".to_string()
+                    }
+                } else if self.english {
+                    format!("Pin {}", self.pin_shortcut)
+                } else {
+                    format!("贴图 {}", self.pin_shortcut)
+                };
+                let labels: [String; 5] = if self.english {
+                    [
+                        "Copy Enter".into(),
+                        pin_label,
+                        "Save Ctrl+S".into(),
+                        "OCR".into(),
+                        "Cancel Esc".into(),
+                    ]
+                } else {
+                    [
+                        "复制 ↵".into(),
+                        pin_label,
+                        "保存 Ctrl+S".into(),
+                        "OCR".into(),
+                        "取消 Esc".into(),
+                    ]
+                };
                 let width = (t.right - t.left) / 5;
-                for (k, s) in TOOLS.iter().map(|v| v.0).chain(["Cancel Esc"]).enumerate() {
+                for (k, s) in labels.iter().enumerate() {
                     label(
                         dc,
                         rect(t.left - b.left + k as i32 * width, t.top - b.top, width, 32),
@@ -478,7 +508,7 @@ impl Drop for Display {
         }
     }
 }
-pub(super) fn start(session: u64, controls: bool, sink: EventSink) -> Result<(), String> {
+pub(super) fn start(session: u64, options: CaptureOptions, sink: EventSink) -> Result<(), String> {
     if ACTIVE.with_borrow(Option::is_some) {
         return Err("capture_busy".into());
     }
@@ -505,7 +535,9 @@ pub(super) fn start(session: u64, controls: bool, sink: EventSink) -> Result<(),
         desktop,
         sink,
         displays,
-        controls,
+        controls: options.control_snap,
+        english: options.language.starts_with("en"),
+        pin_shortcut: options.pin_shortcut,
         point: p,
         selection: point(p),
         locked: false,

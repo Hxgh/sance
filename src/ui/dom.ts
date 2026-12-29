@@ -59,6 +59,50 @@ export function formatTimestamp(epochSec: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+export function formatRelativeTime(
+  t: Translator,
+  epochSec: number,
+  nowSec = Math.floor(Date.now() / 1000),
+): string {
+  if (!Number.isFinite(epochSec) || epochSec <= 0) return "";
+  const diff = Math.max(0, nowSec - epochSec);
+  if (diff < 60) return t("timeJustNow");
+  if (diff < 3600) return t("timeMinutesAgo", { n: Math.floor(diff / 60) });
+  if (diff < 86400) return t("timeHoursAgo", { n: Math.floor(diff / 3600) });
+  if (diff < 172800) return t("timeYesterday");
+  const d = new Date(epochSec * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+export const ICONS = {
+  capture: [
+    "M4 8V5a1 1 0 0 1 1-1h3",
+    "M16 4h3a1 1 0 0 1 1 1v3",
+    "M20 16v3a1 1 0 0 1-1 1h-3",
+    "M8 20H5a1 1 0 0 1-1-1v-3",
+    "M9 12h6",
+    "M12 9v6",
+  ],
+  search: ["m21 21-4.35-4.35", "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z"],
+  close: ["M18 6 6 18", "m6 6 12 12"],
+  pin: ["M12 17v5", "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"],
+  bookmark: ["m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"],
+  copy: ["M8 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2Z", "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"],
+  check: ["M20 6 9 17l-5-5"],
+  trash: ["M3 6h18", "M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6", "M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"],
+  download: ["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "m7 10 5 5 5-5", "M12 15V3"],
+  ocr: ["M3 7V5a2 2 0 0 1 2-2h2", "M17 3h2a2 2 0 0 1 2 2v2", "M21 17v2a2 2 0 0 1-2 2h-2", "M7 21H5a2 2 0 0 1-2-2v-2", "M7 9h10", "M7 13h10", "M7 17h6"],
+  translate: ["m5 8 6 6", "m4 14 6-6 2-3", "M2 5h12", "M7 2h1", "m22 22-5-10-5 10", "M14 18h6"],
+  refresh: ["M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8", "M3 3v5h5", "M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16", "M16 16h5v5"],
+  external: ["M15 3h6v6", "M10 14 21 3", "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"],
+  chevronLeft: ["m15 18-6-6 6-6"],
+  chevronRight: ["m9 18 6-6-6-6"],
+  pointer: ["m4 4 7.07 17 2.51-7.39L21 11.07z"],
+  clock: ["M12 6v6l4 2", "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z"],
+} as const;
+
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   className = "",
