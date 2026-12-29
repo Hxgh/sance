@@ -57,8 +57,6 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
-        with:
-          toolchain: 1.90.0
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -116,7 +114,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
         with:
-          toolchain: 1.90.0
           targets: aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -159,14 +156,14 @@ jobs:
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain"
             security list-keychains -d user -s "$keychain" login.keychain-db
             APPLE_SIGNING_IDENTITY="$APPLE_SIGN_ID" bash scripts/build-macos.sh \
-              --dmg --out-dir dist-release --repo "$REPO" --version "$VERSION"
+              --skip-install --dmg --out-dir dist-release --repo "$REPO" --version "$VERSION"
           elif [[ "$has_sign" -eq 0 ]]; then
             if [[ "$has_notary" -ne 0 ]]; then
               echo "::error::Apple notarization secrets are set without signing secrets"
               exit 1
             fi
             bash scripts/build-macos.sh --unsigned \
-              --dmg --out-dir dist-release --repo "$REPO" --version "$VERSION"
+              --skip-install --dmg --out-dir dist-release --repo "$REPO" --version "$VERSION"
           else
             echo "::error::Incomplete Apple signing secrets configured"
             exit 1

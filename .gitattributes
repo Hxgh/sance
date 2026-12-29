@@ -1,0 +1,23 @@
+* text=auto eol=lf
+src/kit/** text eol=lf
+src-tauri/src/kit/** text eol=lf
+*.sh text eol=lf
+*.ps1 text eol=lf
+*.nsh text eol=lf
+*.rs text eol=lf
+*.m text eol=lf
+*.h text eol=lf
+*.ts text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.svg text eol=lf
+*.png binary
+*.ico binary
+*.icns binary

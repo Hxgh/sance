@@ -56,6 +56,9 @@ fi
 app="src-tauri/target/$profile/bundle/macos/Sance.app"
 [[ -d "$app" ]] || { echo "未找到构建产物: $app" >&2; exit 1; }
 
+mkdir -p "$app/Contents/Resources"
+cp LICENSE THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
+
 sign=(--timestamp=none --sign -)
 if ! $unsigned; then
   if [[ "$APPLE_SIGNING_IDENTITY" == "Developer ID Application:"* ]]; then
@@ -68,6 +71,13 @@ if ! $unsigned; then
 fi
 codesign --force "${sign[@]}" "$app"
 codesign --verify --deep --strict "$app"
+signature="$(codesign --display --verbose=2 "$app" 2>&1)"
+[[ "$signature" == *$'\nIdentifier=io.hxgh.sance\n'* ]] || { echo "签名标识与应用标识不一致" >&2; exit 1; }
+minos="$(otool -l "$app/Contents/MacOS/sance" | awk '$1 == "minos" { print $2; exit }')"
+if [[ ! "$minos" =~ ^[0-9]+(\.[0-9]+)*$ ]] || [[ "${minos%%.*}" -lt 15 ]]; then
+  echo "macOS 最低系统版本不匹配 ($minos < 15.0)" >&2
+  exit 1
+fi
 
 stage="$(mktemp -d)"
 trap 'rm -rf "${stage:?}"' EXIT

@@ -99,7 +99,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
         with:
-          toolchain: 1.90.0
           components: rustfmt,clippy
           targets: aarch64-apple-darwin
 
@@ -153,7 +152,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
         with:
-          toolchain: 1.90.0
           components: rustfmt,clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
