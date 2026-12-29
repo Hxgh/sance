@@ -9,7 +9,7 @@ bool sn_frame(uint64_t ctx, uint32_t display, CGRect bounds, const uint8_t *byte
               uint32_t height);
 bool sn_annotated(uint64_t ctx, const uint8_t *bytes, uint32_t width, uint32_t height);
 CGRect sn_edge(uint64_t ctx, CGPoint cursor, CGRect bounds);
-double sn_snap(double value, const double *edges, size_t count, double *latch);
+CGPoint sn_snap(uint64_t ctx, CGRect moving, CGPoint *latch);
 double sn_flip(double height, double y, double h);
 char *sn_drag_path(const uint8_t *png, size_t length);
 void sn_drop_path(char *path);
@@ -34,6 +34,19 @@ static inline NSDictionary *SNError(NSString *reason) { return @{@"error" : reas
 static inline id SNValue(id obj) { return obj == NSNull.null ? nil : obj; }
 static inline BOOL SNReduceMotion(void) {
     return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+}
+static inline NSColor *SNColorFromHex(NSString *hex) {
+    NSString *s = [hex stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([s hasPrefix:@"#"])
+        s = [s substringFromIndex:1];
+    unsigned int val = 0;
+    if (s.length == 6 && [[NSScanner scannerWithString:s] scanHexInt:&val]) {
+        return [NSColor colorWithSRGBRed:((val >> 16) & 0xFF) / 255.0
+                                   green:((val >> 8) & 0xFF) / 255.0
+                                    blue:(val & 0xFF) / 255.0
+                                   alpha:1.0];
+    }
+    return [NSColor colorWithSRGBRed:199.0 / 255.0 green:169.0 / 255.0 blue:107.0 / 255.0 alpha:1.0];
 }
 static inline NSImage *SNSymbol(NSString *name, CGFloat pt, NSFontWeight weight) {
     NSImage *img = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
@@ -62,6 +75,7 @@ void SNCloseInspector(uint64_t ctx);
 @property uint64_t ctx, session;
 @property BOOL ax, english;
 @property(copy) NSString *pinShortcut;
+@property(strong) NSColor *frameColor;
 @property(copy) NSArray<NSDictionary *> *windows;
 @property(strong) NSMutableArray<NSPanel *> *panels;
 @property(strong) NSMutableArray *annotations;
@@ -77,6 +91,6 @@ void SNCloseInspector(uint64_t ctx);
 - (void)finish:(NSDictionary *)event;
 - (BOOL)commit:(NSString *)action;
 @end
-void SNPrepareCommit(SNCaptureSession *capture);
+BOOL SNPrepareCommit(SNCaptureSession *capture);
 void SNPresent(SNCaptureSession *capture, NSDictionary<NSNumber *, NSData *> *frames,
                NSDictionary<NSNumber *, NSValue *> *sizes);

@@ -284,6 +284,16 @@ impl WindowsPlatform {
     pub fn bring_pin_to_front(&self, id: &str, generation: u64) -> Result<(), String> {
         pin::with(id, generation, |p| p.front())
     }
+    pub fn set_pin_overlay(
+        &self,
+        _id: &str,
+        _generation: u64,
+        _active: bool,
+        _loading: bool,
+        _blocks: Option<&[crate::core::overlay_translate::OverlayBlock]>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     pub fn update_pin_image(
         &self,
         id: &str,

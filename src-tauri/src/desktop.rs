@@ -2,6 +2,9 @@ use crate::core::history::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, DEFAULT_RETENTION_DAYS, LibraryFilter, LibrarySnapshot,
     RetentionPolicy,
 };
+use crate::core::overlay_translate::{
+    OverlayBlock, merge_paragraphs, sample_block_colors, should_translate_block,
+};
 use crate::core::pin_state::PinRegistry;
 use crate::core::translate::{CustomTranslateKind, TranslateConfig};
 use crate::core::{
@@ -93,6 +96,8 @@ pub struct StoredPrefs {
     pub max_mb: u64,
     #[serde(default)]
     pub control_snap: bool,
+    #[serde(default = "default_capture_frame_color")]
+    pub capture_frame_color: String,
     #[serde(default = "TranslateConfig::default_keyless")]
     pub translate: TranslateConfig,
 }
@@ -111,6 +116,7 @@ impl Default for StoredPrefs {
             retention_days: default_retention_days(),
             max_mb: default_max_mb(),
             control_snap: false,
+            capture_frame_color: default_capture_frame_color(),
             translate: TranslateConfig::default_keyless(),
         }
     }
@@ -148,6 +154,46 @@ fn default_max_mb() -> u64 {
     DEFAULT_MAX_BYTES / (1024 * 1024)
 }
 
+const DEFAULT_CAPTURE_FRAME_COLOR: &str = "#C7A96B";
+
+fn default_capture_frame_color() -> String {
+    DEFAULT_CAPTURE_FRAME_COLOR.to_owned()
+}
+
+fn normalize_frame_color(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_CAPTURE_FRAME_COLOR.to_owned());
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if hex.len() == 3 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            let expanded: String = hex.chars().flat_map(|c| [c, c]).collect();
+            return Ok(format!("#{}", expanded.to_ascii_uppercase()));
+        }
+        if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(format!("#{}", hex.to_ascii_uppercase()));
+        }
+        return Err("invalid_color".into());
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("rgb(")
+        .or_else(|| trimmed.strip_prefix("RGB("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.len() == 3
+            && let (Ok(r), Ok(g), Ok(b)) = (
+                parts[0].parse::<u8>(),
+                parts[1].parse::<u8>(),
+                parts[2].parse::<u8>(),
+            )
+        {
+            return Ok(format!("#{r:02X}{g:02X}{b:02X}"));
+        }
+    }
+    Err("invalid_color".into())
+}
+
 #[derive(Serialize, Clone)]
 pub struct ShortcutSet {
     pub capture: ShortcutStatus,
@@ -174,9 +220,17 @@ pub struct AppSnapshot {
     pub shortcuts: ShortcutSet,
     pub retention: RetentionSnapshot,
     pub control_snap: bool,
+    pub capture_frame_color: String,
     pub translate: TranslateConfig,
     pub update: UpdateState,
     pub permissions: PermissionState,
+}
+
+struct PinOverlayState {
+    transform_key: String,
+    active: bool,
+    loading: bool,
+    blocks: Vec<OverlayBlock>,
 }
 
 pub struct DesktopCtx {
@@ -196,6 +250,7 @@ pub struct DesktopCtx {
     active_capture_session: Mutex<Option<u64>>,
     next_session: AtomicU64,
     pin_generations: Mutex<HashMap<String, u64>>,
+    pin_overlays: Mutex<HashMap<String, PinOverlayState>>,
     library_revision: AtomicU64,
     pending: Mutex<HashSet<String>>,
     inspector: Mutex<Option<(String, u64)>>,
@@ -453,6 +508,7 @@ pub fn setup(
         active_capture_session: Mutex::default(),
         next_session: AtomicU64::new(1),
         pin_generations: Mutex::default(),
+        pin_overlays: Mutex::default(),
         library_revision: AtomicU64::new(0),
         pending: Mutex::default(),
         inspector: Mutex::default(),
@@ -577,6 +633,8 @@ async fn make_snapshot(app: &AppHandle, ctx: &DesktopCtx) -> Result<AppSnapshot,
             max_mb: prefs.max_mb,
         },
         control_snap: prefs.control_snap,
+        capture_frame_color: normalize_frame_color(&prefs.capture_frame_color)
+            .unwrap_or_else(|_| default_capture_frame_color()),
         permissions,
         translate: prefs.translate,
         update,
@@ -1282,6 +1340,8 @@ fn shortcut(app: &AppHandle, c: &DesktopCtx, action: ShortcutAction) -> Result<(
                     control_snap: prefs.control_snap,
                     language: prefs.language.clone(),
                     pin_shortcut: format_overlay_shortcut(&pin_active),
+                    frame_color: normalize_frame_color(&prefs.capture_frame_color)
+                        .unwrap_or_else(|_| default_capture_frame_color()),
                 }
             };
             if let Err(code) = c.platform.start_capture(session, options, sink(app)) {
@@ -1488,6 +1548,19 @@ fn pin_event(
             through(c, id, g, enabled)?;
             changed(app, c);
         }
+        PinEvent::Translate
+            if g > 0 && matches!(e.source, ItemSource::Capture | ItemSource::ClipboardImage) =>
+        {
+            let p = pin.unwrap_or_else(|| record(&PinRegistry::default(), &e));
+            let (w, h) = base(&e);
+            let anchor = LogicalRect {
+                x: p.x,
+                y: p.y,
+                width: w * p.scale,
+                height: h * p.scale,
+            };
+            toggle_pin_overlay_translation(app, c, &e, g, anchor)?;
+        }
         PinEvent::Ocr | PinEvent::Translate | PinEvent::RetryTranslation => {
             let p = pin.unwrap_or_else(|| record(&PinRegistry::default(), &e));
             let (w, h) = base(&e);
@@ -1513,6 +1586,7 @@ fn pin_event(
         PinEvent::Transform(t) => {
             e.transform = t;
             let r = original(c, id)?.apply_transform(t);
+            c.pin_overlays.lock().unwrap().remove(id);
             c.platform.update_pin_image(id, g, &r, base(&e))?;
             c.pins.lock().unwrap().update_transform(id, t);
             c.history.lock().unwrap().update_transform(id, t)?;
@@ -1525,6 +1599,7 @@ fn pin_event(
             mark_closed(c, id)?;
             c.pins.lock().unwrap().close(id);
             c.pin_generations.lock().unwrap().remove(id);
+            c.pin_overlays.lock().unwrap().remove(id);
             let _ = c.platform.close_pin(id, g);
             dismiss(c, id);
             cleanup(c, false)?;
@@ -1534,6 +1609,213 @@ fn pin_event(
     }
     Ok(())
 }
+fn toggle_pin_overlay_translation(
+    app: &AppHandle,
+    c: &DesktopCtx,
+    e: &HistoryEntry,
+    g: u64,
+    anchor: LogicalRect,
+) -> Result<(), String> {
+    let id = e.id.clone();
+    let transform = e.transform;
+    let transform_key = serde_json::to_string(&transform).map_err(|err| err.to_string())?;
+    {
+        let mut overlays = c.pin_overlays.lock().unwrap();
+        if let Some(state) = overlays.get_mut(&id)
+            && state.transform_key == transform_key
+        {
+            if state.loading {
+                return Ok(());
+            }
+            if !state.blocks.is_empty() {
+                state.active = !state.active;
+                let active = state.active;
+                drop(overlays);
+                let _ = c.platform.set_pin_overlay(&id, g, active, false, None);
+                return Ok(());
+            }
+        }
+        overlays.insert(
+            id.clone(),
+            PinOverlayState {
+                transform_key: transform_key.clone(),
+                active: false,
+                loading: true,
+                blocks: Vec::new(),
+            },
+        );
+    }
+    let _ = c.platform.set_pin_overlay(&id, g, false, true, None);
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let outcome: Result<Option<Vec<OverlayBlock>>, String> = async {
+            let worker = app_handle.clone();
+            let id_for_ocr = id.clone();
+            let (image, ocr_res) = tauri::async_runtime::spawn_blocking(move || {
+                let c = worker.state::<DesktopCtx>();
+                let image = original(&c, &id_for_ocr)?.apply_transform(transform);
+                let res = c.platform.recognize(&image, &[])?;
+                Ok::<_, String>((image, res))
+            })
+            .await
+            .map_err(|_| "ocr_failed")??;
+
+            let c = app_handle.state::<DesktopCtx>();
+            {
+                let db = c.history.lock().unwrap();
+                if db
+                    .get_entry(&id)?
+                    .is_some_and(|cur| cur.transform == transform)
+                {
+                    let _ = db.update_ocr(&id, &ocr_res.text, &ocr_res.qr_payloads, &transform_key);
+                }
+            }
+            emit_library_changed(&app_handle, &c);
+
+            if ocr_res.blocks.is_empty() || ocr_res.text.trim().is_empty() {
+                return Ok(None);
+            }
+            let (cfg, lang) = {
+                let p = c.prefs.lock().unwrap();
+                (p.translate.clone(), p.language.clone())
+            };
+            let (source_lang, target_lang) =
+                detect_source_and_target(&ocr_res.text, &cfg.target_lang, &lang);
+            let merged = merge_paragraphs(&ocr_res.blocks);
+            let translatable: Vec<_> = merged
+                .into_iter()
+                .filter(|b| should_translate_block(&b.text, &target_lang))
+                .take(18)
+                .collect();
+            if translatable.is_empty() {
+                return Ok(None);
+            }
+            let key = if cfg.has_custom_key && cfg.custom_kind != CustomTranslateKind::None {
+                c.platform.read_secret(SECRET_KEY_ACCOUNT)?
+            } else {
+                None
+            };
+
+            let single_lines: Vec<String> = translatable
+                .iter()
+                .map(|b| b.text.replace(['\r', '\n'], " "))
+                .collect();
+            let batch_req = TranslateRequest {
+                text: single_lines.join("\n"),
+                source_lang: Some(source_lang.clone()),
+                target_lang: target_lang.clone(),
+            };
+            let batch_res = c
+                .translator
+                .translate(&cfg, &batch_req, key.as_deref(), &[])
+                .await?;
+            let provider = batch_res.provider.clone();
+            let split: Vec<String> = batch_res
+                .text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect();
+
+            let translated_lines = if split.len() == translatable.len() {
+                split
+            } else {
+                let mut per_block = Vec::with_capacity(translatable.len());
+                for line in &single_lines {
+                    let req = TranslateRequest {
+                        text: line.clone(),
+                        source_lang: Some(source_lang.clone()),
+                        target_lang: target_lang.clone(),
+                    };
+                    let res = c
+                        .translator
+                        .translate(&cfg, &req, key.as_deref(), &[])
+                        .await?;
+                    per_block.push(res.text.trim().to_owned());
+                }
+                per_block
+            };
+
+            let overlay_blocks: Vec<OverlayBlock> = translatable
+                .into_iter()
+                .zip(translated_lines)
+                .map(|(block, translated_text)| {
+                    let (bg, fg) = sample_block_colors(&image, &block);
+                    OverlayBlock {
+                        x: block.x,
+                        y: block.y,
+                        width: block.width,
+                        height: block.height,
+                        line_height: block.line_height,
+                        bg,
+                        fg,
+                        original_text: block.text,
+                        translated_text,
+                    }
+                })
+                .collect();
+
+            let combined_translated = overlay_blocks
+                .iter()
+                .map(|b| b.translated_text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let translation = Translation {
+                input_hash: translation_input_hash(&ocr_res.text),
+                target_lang,
+                profile: config_profile_hash(&cfg),
+                provider,
+                translated_text: combined_translated,
+                created_at: now_epoch_secs(),
+            };
+            {
+                let db = c.history.lock().unwrap();
+                if db
+                    .get_entry(&id)?
+                    .is_some_and(|cur| cur.transform == transform)
+                {
+                    let _ = db.save_translation(&id, &translation);
+                }
+            }
+            emit_library_changed(&app_handle, &c);
+            Ok(Some(overlay_blocks))
+        }
+        .await;
+
+        let c = app_handle.state::<DesktopCtx>();
+        if generation(&c, &id) != Some(g) {
+            c.pin_overlays.lock().unwrap().remove(&id);
+            return;
+        }
+        match outcome {
+            Ok(Some(blocks)) => {
+                c.pin_overlays.lock().unwrap().insert(
+                    id.clone(),
+                    PinOverlayState {
+                        transform_key,
+                        active: true,
+                        loading: false,
+                        blocks: blocks.clone(),
+                    },
+                );
+                let _ = c
+                    .platform
+                    .set_pin_overlay(&id, g, true, false, Some(&blocks));
+            }
+            Ok(None) | Err(_) => {
+                c.pin_overlays.lock().unwrap().remove(&id);
+                let _ = c.platform.set_pin_overlay(&id, g, false, false, None);
+                if let Ok(latest) = entry(&c, &id) {
+                    let _ = inspect(&app_handle, &c, &latest, anchor, PinEvent::Translate);
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 fn dismiss(c: &DesktopCtx, id: &str) {
     let closed = c.inspector.lock().unwrap().take_if(|(key, _)| key == id);
     if closed.is_some() {
@@ -1931,6 +2213,21 @@ pub async fn set_control_snap(
     {
         let mut guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
         guard.control_snap = enabled;
+        save_prefs(&ctx.prefs_path, &guard);
+    }
+    make_snapshot(&app, &ctx).await
+}
+
+#[tauri::command]
+pub async fn set_capture_frame_color(
+    app: AppHandle,
+    ctx: State<'_, DesktopCtx>,
+    color: String,
+) -> Result<AppSnapshot, String> {
+    let normalized = normalize_frame_color(&color)?;
+    {
+        let mut guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.capture_frame_color = normalized;
         save_prefs(&ctx.prefs_path, &guard);
     }
     make_snapshot(&app, &ctx).await

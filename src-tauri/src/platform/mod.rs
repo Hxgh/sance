@@ -27,10 +27,21 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 pub type EventSink = Arc<dyn Fn(NativeEvent) + Send + Sync>;
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct OcrBlock {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OcrResult {
     pub text: String,
     pub qr_payloads: Vec<String>,
+    #[serde(default)]
+    pub blocks: Vec<OcrBlock>,
 }
 #[derive(Clone, Debug)]
 pub enum ClipboardPayload {
@@ -49,6 +60,7 @@ pub struct CaptureOptions {
     pub control_snap: bool,
     pub language: String,
     pub pin_shortcut: String,
+    pub frame_color: String,
 }
 
 pub trait CaptureBackend: Send + Sync {

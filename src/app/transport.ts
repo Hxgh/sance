@@ -59,6 +59,8 @@ export const api = {
   clearUnpinnedUnsaved: () => invoke<number>("clear_unpinned_unsaved"),
   restoreAllInteractive: () => invoke<number>("restore_all_interactive"),
   setControlSnap: (enabled: boolean) => invoke<AppSnapshot>("set_control_snap", { enabled }),
+  setCaptureFrameColor: (color: string) =>
+    invoke<AppSnapshot>("set_capture_frame_color", { color }),
   setTranslateConfig: (
     freeChainEnabled: boolean,
     customKind: CustomTranslateKind,

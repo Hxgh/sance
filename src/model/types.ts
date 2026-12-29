@@ -115,6 +115,7 @@ export interface AppSnapshot {
   shortcuts: ShortcutSet;
   retention: RetentionSnapshot;
   control_snap: boolean;
+  capture_frame_color: string;
   translate: TranslateConfig;
   update: UpdateState;
   permissions?: PermissionState;

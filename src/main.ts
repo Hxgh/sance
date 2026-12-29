@@ -355,6 +355,10 @@ const settingsDialog = createSettingsDialog(t, {
       .then(applyBackendSnapshot)
       .catch(() => {});
   },
+  onCaptureFrameColorChange: async (color) => {
+    const next = await api.setCaptureFrameColor(color);
+    applyBackendSnapshot(next);
+  },
   onCheckPermissions: checkPermissionsLive,
   onAuthorizePermission: authorizePermissionLive,
   onOpenSystemSettings: openSystemSettingsPane,

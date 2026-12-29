@@ -1,6 +1,6 @@
 use super::capture::{Desktop, Surface};
 use super::*;
-use crate::core::snap::{apply_drag_edge_snap, detect_edge_rect};
+use crate::core::snap::{detect_edge_rect, snap_drag};
 use std::time::{Duration, Instant};
 thread_local! {static ACTIVE:RefCell<Option<Rc<RefCell<Overlay>>>>=const{RefCell::new(None)};}
 struct Display {
@@ -15,6 +15,7 @@ struct Overlay {
     controls: bool,
     english: bool,
     pin_shortcut: String,
+    frame_color_bgr: u32,
     point: POINT,
     selection: LogicalRect,
     locked: bool,
@@ -26,6 +27,7 @@ struct Overlay {
     reply: Option<mpsc::Receiver<Vec<LogicalRect>>>,
     changed: Instant,
     pending: bool,
+    manual_region: Option<LogicalRect>,
 }
 fn area(r: LogicalRect) -> RECT {
     rect(r.x as i32, r.y as i32, r.width as i32, r.height as i32)
@@ -81,7 +83,20 @@ impl Overlay {
         }
     }
     fn hover(&mut self, p: POINT) {
+        let previous = self.hit();
         self.point = p;
+        if !down(VK_CONTROL)
+            && previous == self.hit()
+            && contains(area(self.selection), p)
+            && (self.manual_region.is_some_and(|r| contains(area(r), p))
+                || previous.is_some_and(|i| {
+                    self.desktop.frozen.candidates[i].rect != self.selection
+                        && !self.choices.is_empty()
+                }))
+        {
+            return;
+        }
+        self.manual_region = None;
         self.changed = Instant::now();
         self.pending = false;
         self.reply = None;
@@ -94,7 +109,9 @@ impl Overlay {
         if let Some(i) = self.hit() {
             self.choices.push(self.desktop.frozen.candidates[i].rect)
         }
-        if let Some(i) = self.frame(p) {
+        if self.choices.is_empty()
+            && let Some(i) = self.frame(p)
+        {
             self.choices.push(self.desktop.frozen.frames[i].bounds)
         }
         if let Some(&r) = self.choices.first() {
@@ -125,10 +142,16 @@ impl Overlay {
                 let f = &self.desktop.frozen.frames[i];
                 let b = area(f.bounds);
                 let r = &f.raster;
+                let limit = area(self.selection);
                 if let Some((x, y, w, h)) = detect_edge_rect(
                     r,
                     ((p.x - b.left) as u32, (p.y - b.top) as u32),
-                    (0, 0, r.width, r.height),
+                    (
+                        (limit.left - b.left).max(0) as u32,
+                        (limit.top - b.top).max(0) as u32,
+                        (limit.right - limit.left.max(b.left)).max(0) as u32,
+                        (limit.bottom - limit.top.max(b.top)).max(0) as u32,
+                    ),
                 ) {
                     let edge = LogicalRect {
                         x: f.bounds.x + x as f64,
@@ -136,7 +159,9 @@ impl Overlay {
                         width: w.into(),
                         height: h.into(),
                     };
-                    if edge.area() < self.selection.area() {
+                    if self.hit().is_some() {
+                        self.choices.push(edge);
+                    } else if edge.area() < self.selection.area() {
                         self.choices.insert(0, edge);
                         self.selection = edge;
                         self.redraw();
@@ -146,9 +171,16 @@ impl Overlay {
         }
         if let Some(mut list) = self.reply.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.reply = None;
-            list.retain(|r| !self.choices.contains(r));
+            let window = self.choices[0];
+            list.retain(|r| {
+                r.x >= window.x
+                    && r.y >= window.y
+                    && r.x + r.width <= window.x + window.width
+                    && r.y + r.height <= window.y + window.height
+                    && r.area() < 0.9 * window.area()
+            });
             if !list.is_empty() {
-                list.append(&mut self.choices);
+                list.push(window);
                 list.dedup();
                 self.choices = list;
                 self.index = 0;
@@ -157,29 +189,37 @@ impl Overlay {
             }
         }
     }
+    fn cycle(&mut self, forward: bool) {
+        let n = self.choices.len();
+        if self.locked || self.drag.is_some() || n < 2 {
+            return;
+        }
+        self.manual_region = Some(self.selection);
+        self.index = (self.index + if forward { 1 } else { n - 1 }) % n;
+        self.selection = self.choices[self.index];
+        self.pending = false;
+        self.reply = None;
+        self.redraw()
+    }
     fn motion(&mut self, p: POINT) {
         if let Some(a) = self.drag {
             self.point = p;
-            let (mut x, mut y) = (p.x as f64, p.y as f64);
-            if !down(VK_CONTROL) {
-                let mut xs = vec![];
-                let mut ys = vec![];
-                for c in self
-                    .desktop
-                    .frozen
-                    .candidates
-                    .iter()
-                    .map(|c| c.rect)
-                    .chain(self.desktop.frozen.frames.iter().map(|f| f.bounds))
-                    .chain(self.choices.iter().copied())
-                {
-                    xs.extend([c.x, c.x + c.width]);
-                    ys.extend([c.y, c.y + c.height]);
-                }
-                x = apply_drag_edge_snap(x, &xs, &mut self.latches[0]);
-                y = apply_drag_edge_snap(y, &ys, &mut self.latches[1]);
-            }
-            let (ax, ay) = (a.x as f64, a.y as f64);
+            let mut endpoint = point(p);
+            endpoint.width = 0.;
+            endpoint.height = 0.;
+            let (x, y) = if down(VK_CONTROL) {
+                self.latches = [None, None];
+                (endpoint.x, endpoint.y)
+            } else {
+                snap_drag(&self.desktop.frozen, endpoint, &mut self.latches)
+            };
+            let (ax, ay) = if self.grip.is_none() && !down(VK_CONTROL) {
+                endpoint.x = a.x.into();
+                endpoint.y = a.y.into();
+                snap_drag(&self.desktop.frozen, endpoint, &mut [None, None])
+            } else {
+                (a.x as f64, a.y as f64)
+            };
             let mut next = LogicalRect {
                 x: x.min(ax),
                 y: y.min(ay),
@@ -257,7 +297,11 @@ impl Overlay {
             capture::blit(dc, &f.raster, w, h);
             RestoreDC(dc, saved);
             let brush = GetStockObject(WHITE_BRUSH);
-            FrameRect(dc, &r, brush);
+            let accent = CreateSolidBrush(self.frame_color_bgr);
+            FrameRect(dc, &r, if accent.is_null() { brush } else { accent });
+            if !accent.is_null() {
+                DeleteObject(accent);
+            }
             for (x, y) in handles(r) {
                 FillRect(dc, &rect(x - 3, y - 3, 6, 6), brush);
             }
@@ -441,17 +485,11 @@ fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
             done = Some(Some(CaptureAction::Copy))
         }
         WM_RBUTTONDOWN | WM_CLOSE | WM_DISPLAYCHANGE => done = Some(None),
-        WM_MOUSEWHEEL if !o.choices.is_empty() && !o.locked => {
-            let n = o.choices.len();
-            o.index = (o.index + if (w >> 16) as i16 > 0 { 1 } else { n - 1 }) % n;
-            o.selection = o.choices[o.index];
-            o.pending = false;
-            o.reply = None;
-            o.redraw()
-        }
+        WM_MOUSEWHEEL => o.cycle((w >> 16) as i16 > 0),
         WM_KEYUP if w as u16 == VK_CONTROL && !o.locked => o.motion(p),
         WM_KEYDOWN => match w as u16 {
             VK_ESCAPE => done = Some(None),
+            VK_TAB => o.cycle(!down(VK_SHIFT)),
             VK_F3 => done = Some(Some(CaptureAction::PinAndCopy)),
             VK_RETURN => done = Some(Some(CaptureAction::Copy)),
             VK_S if down(VK_CONTROL) => done = Some(Some(CaptureAction::Save)),
@@ -508,6 +546,20 @@ impl Drop for Display {
         }
     }
 }
+fn parse_hex_bgr(hex: &str) -> u32 {
+    let raw = hex.trim().trim_start_matches('#');
+    if raw.len() == 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u32::from_str_radix(&raw[0..2], 16),
+            u32::from_str_radix(&raw[2..4], 16),
+            u32::from_str_radix(&raw[4..6], 16),
+        )
+    {
+        return r | (g << 8) | (b << 16);
+    }
+    0xC7 | (0xA9 << 8) | (0x6B << 16)
+}
+
 pub(super) fn start(session: u64, options: CaptureOptions, sink: EventSink) -> Result<(), String> {
     if ACTIVE.with_borrow(Option::is_some) {
         return Err("capture_busy".into());
@@ -519,7 +571,7 @@ pub(super) fn start(session: u64, options: CaptureOptions, sink: EventSink) -> R
         let mut dim = Surface::new(w, h)?;
         let canvas = Surface::new(w, h)?;
         for (out, byte) in dim.bytes().iter_mut().zip(f.raster.bgra.iter()) {
-            *out = *byte / 2
+            *out = (u16::from(*byte) * 68 / 100) as u8
         }
         let h = window(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -538,6 +590,7 @@ pub(super) fn start(session: u64, options: CaptureOptions, sink: EventSink) -> R
         controls: options.control_snap,
         english: options.language.starts_with("en"),
         pin_shortcut: options.pin_shortcut,
+        frame_color_bgr: parse_hex_bgr(&options.frame_color),
         point: p,
         selection: point(p),
         locked: false,
@@ -549,6 +602,7 @@ pub(super) fn start(session: u64, options: CaptureOptions, sink: EventSink) -> R
         reply: None,
         changed: Instant::now(),
         pending: false,
+        manual_region: None,
     };
     o.hover(p);
     let handles: Vec<_> = o.displays.iter().map(|d| d.h).collect();

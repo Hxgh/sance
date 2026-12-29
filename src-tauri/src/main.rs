@@ -95,6 +95,7 @@ fn main() {
             desktop::clear_unpinned_unsaved,
             desktop::restore_all_interactive,
             desktop::set_control_snap,
+            desktop::set_capture_frame_color,
             desktop::set_translate_config,
             desktop::update_state,
             desktop::check_update,

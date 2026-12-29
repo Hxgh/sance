@@ -61,6 +61,7 @@ export function createSettingsDialog(
     onRetentionChange: (days: number | null, maxMb: number) => void;
     onClearUnpinned: () => void;
     onControlSnapChange: (enabled: boolean) => void;
+    onCaptureFrameColorChange: (color: string) => Promise<void>;
     onCheckPermissions: (silent: boolean) => Promise<void>;
     onAuthorizePermission: (permission: "screen_capture" | "accessibility") => Promise<void>;
     onOpenSystemSettings: (pane: "screen_capture" | "accessibility") => void;
@@ -429,6 +430,66 @@ export function createSettingsDialog(
   const controlSnapToggle = switchInput("UI element snapping");
   controlSnapToggle.onchange = () => handlers.onControlSnapChange(controlSnapToggle.checked);
 
+  const FRAME_PRESETS = [
+    { hex: "#C7A96B", key: "colorPresetGold" },
+    { hex: "#6EA5A3", key: "colorPresetCeladon" },
+    { hex: "#C84B31", key: "colorPresetCinnabar" },
+    { hex: "#3D6388", key: "colorPresetIndigo" },
+    { hex: "#5E9C76", key: "colorPresetMalachite" },
+    { hex: "#E5E7EB", key: "colorPresetPorcelain" },
+  ] as const;
+
+  const frameColorInput = el("input", "sance-input sance-color-input mono");
+  frameColorInput.type = "text";
+  frameColorInput.placeholder = "#C7A96B";
+  frameColorInput.setAttribute("autocomplete", "off");
+  frameColorInput.setAttribute("spellcheck", "false");
+
+  const frameColorPicker = el("input", "sance-color-native");
+  frameColorPicker.type = "color";
+  const frameColorPickerWrap = el("label", "sance-color-picker-btn", frameColorPicker);
+
+  const commitFrameColor = (raw: string) => {
+    void handlers.onCaptureFrameColorChange(raw).then(
+      () => showToast(t("saved")),
+      () => showToast(t("invalidColor")),
+    );
+  };
+
+  frameColorPicker.onchange = () => commitFrameColor(frameColorPicker.value);
+  frameColorInput.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commitFrameColor(frameColorInput.value);
+    }
+  };
+  frameColorInput.onblur = () => {
+    const val = frameColorInput.value.trim();
+    if (!val) return;
+    if (val.toUpperCase() !== (lastBackend?.capture_frame_color ?? "#C7A96B").toUpperCase()) {
+      commitFrameColor(val);
+    }
+  };
+
+  const presetBtns = FRAME_PRESETS.map((preset) => {
+    const btn = el("button", "sance-swatch-btn");
+    btn.type = "button";
+    btn.style.backgroundColor = preset.hex;
+    btn.dataset.hex = preset.hex;
+    btn.onclick = () => commitFrameColor(preset.hex);
+    return { btn, preset };
+  });
+
+  const frameColorSwatches = el(
+    "div",
+    "sance-color-swatches",
+    ...presetBtns.map((p) => p.btn),
+    frameColorPickerWrap,
+  );
+  const frameColorControl = el("div", "sance-color-control", frameColorSwatches, frameColorInput);
+  const frameColorLabel = el("div", "");
+  const frameColorDesc = el("p", "");
+
   const accStatusText = el("span", "sance-warn-text");
   const accOpenBtn = el("button", "kit-btn ghost sance-link-btn", "");
   accOpenBtn.type = "button";
@@ -458,6 +519,12 @@ export function createSettingsDialog(
       el("div", "kit-row", el("div", "", retentionLabel, retentionDesc), selectWrap(daysSelect)),
       el("div", "kit-row", el("div", "", budgetLabel, budgetDesc), selectWrap(budgetSelect)),
       el("div", "kit-row", el("div", "", clearLabel, clearDesc), clearBtn),
+      el(
+        "div",
+        "kit-row sance-row-wide",
+        el("div", "", frameColorLabel, frameColorDesc),
+        frameColorControl,
+      ),
       el("div", "kit-row sance-row-status-host", el("div", "", snapLabel, snapDesc), controlSnapToggle, accStatusRow),
     ),
   );
@@ -956,6 +1023,16 @@ export function createSettingsDialog(
     clearBtn.textContent = t("clearUnpinnedBtn");
     snapLabel.textContent = t("controlSnap");
     snapDesc.textContent = t("controlSnapDesc");
+    frameColorLabel.textContent = t("captureFrameColor");
+    frameColorDesc.textContent = t("captureFrameColorDesc");
+    frameColorPickerWrap.title = t("colorPickerTip");
+    frameColorPicker.setAttribute("aria-label", t("colorPickerTip"));
+    frameColorInput.setAttribute("aria-label", t("captureFrameColor"));
+    for (const { btn, preset } of presetBtns) {
+      const name = t(preset.key);
+      btn.title = `${name} (${preset.hex})`;
+      btn.setAttribute("aria-label", name);
+    }
     accStatusText.textContent = t("controlSnapNeedsAccessibility");
     accOpenBtn.textContent = t("viewPermissions");
 
@@ -1059,6 +1136,16 @@ export function createSettingsDialog(
       daysSelect.value = backend.retention.days ? String(backend.retention.days) : "0";
       budgetSelect.value = String(backend.retention.max_mb);
       controlSnapToggle.checked = backend.control_snap;
+      const activeColor = (backend.capture_frame_color || "#C7A96B").toUpperCase();
+      frameColorPicker.value = /^#[0-9A-F]{6}$/.test(activeColor) ? activeColor : "#C7A96B";
+      frameColorPickerWrap.style.backgroundColor = frameColorPicker.value;
+      if (document.activeElement !== frameColorInput) {
+        frameColorInput.value = activeColor;
+      }
+      for (const { btn, preset } of presetBtns) {
+        btn.classList.toggle("is-active", preset.hex === activeColor);
+        btn.setAttribute("aria-pressed", String(preset.hex === activeColor));
+      }
       const showAccWarn =
         backend.platform === "macos" &&
         backend.control_snap &&

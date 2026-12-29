@@ -4,7 +4,7 @@ use crate::core::{
         CaptureAction, FrozenDesktop, FrozenFrame, PinContent, PinEvent, decode_qr_codes,
         format_hex, new_entry_id, parse_clipboard_color,
     },
-    snap::{LogicalRect, apply_drag_edge_snap, detect_edge_rect},
+    snap::{LogicalRect, detect_edge_rect, snap_drag},
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -246,16 +246,26 @@ extern "C" fn sn_edge(ctx: u64, p: Point, b: Rect) -> Rect {
     .unwrap_or_default()
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn sn_snap(value: f64, edges: *const f64, count: usize, latch: *mut f64) -> f64 {
-    if edges.is_null() || latch.is_null() {
-        return value;
-    }
-    // Caller supplies a nonempty array and a separate writable axis latch.
-    let (edges, latch) = unsafe { (std::slice::from_raw_parts(edges, count), &mut *latch) };
-    let mut state = latch.is_finite().then_some(*latch);
-    let value = apply_drag_edge_snap(value, edges, &mut state);
-    *latch = state.unwrap_or(f64::NAN);
-    value
+unsafe extern "C" fn sn_snap(ctx: u64, moving: Rect, latch: *mut Point) -> Point {
+    catch_unwind(|| {
+        let desktop = {
+            let registry = CALLBACKS.lock().ok()?;
+            let Target::Capture(d, _) = &registry.get(&ctx)?.target else {
+                return None;
+            };
+            d.clone()
+        };
+        // The overlay lends its per-drag latch for this synchronous call.
+        let latch = unsafe { latch.as_mut()? };
+        let mut state = [latch.x, latch.y].map(|v| v.is_finite().then_some(v));
+        let (x, y) = snap_drag(&desktop, moving.into(), &mut state);
+        latch.x = state[0].unwrap_or(f64::NAN);
+        latch.y = state[1].unwrap_or(f64::NAN);
+        Some(Point { x, y })
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(moving.origin)
 }
 
 fn pin_event(v: &Value) -> Option<PinEvent> {
@@ -394,6 +404,7 @@ impl CaptureBackend for MacosPlatform {
                 "ax": options.control_snap,
                 "language": options.language,
                 "pin_shortcut": options.pin_shortcut,
+                "frame_color": options.frame_color,
             }),
             None,
         )
@@ -444,6 +455,27 @@ impl MacosPlatform {
     pub fn bring_pin_to_front(&self, id: &str, generation: u64) -> Result<(), String> {
         call(
             json!({"op":"pinFront","id":id,"generation":generation}),
+            &[],
+        )
+        .map(drop)
+    }
+    pub fn set_pin_overlay(
+        &self,
+        id: &str,
+        generation: u64,
+        active: bool,
+        loading: bool,
+        blocks: Option<&[crate::core::overlay_translate::OverlayBlock]>,
+    ) -> Result<(), String> {
+        call(
+            json!({
+                "op": "pinOverlay",
+                "id": id,
+                "generation": generation,
+                "active": active,
+                "loading": loading,
+                "blocks": blocks,
+            }),
             &[],
         )
         .map(drop)
@@ -729,11 +761,25 @@ mod tests {
             let s = CString::new(v.to_string()).unwrap();
             unsafe { sn_event(ctx, s.as_ptr()) };
         };
-        emit(json!({"kind":"frozen","candidates":[]}));
+        emit(json!({"kind":"frozen","candidates":[{
+            "level":"window","pid":19,"window_id":51,"source_app":"Editor",
+            "rect":{"x":-200.,"y":-80.,"width":120.,"height":70.}
+        }]}));
         let NativeEvent::Frozen(d) = rx.recv().unwrap() else {
             panic!()
         };
         assert_eq!((d.frames[0].scale_x, d.frames[0].scale_y), (2., 1.));
+        let mut latch = Point {
+            x: f64::NAN,
+            y: f64::NAN,
+        };
+        let drag = Rect {
+            origin: Point { x: -83., y: -14. },
+            ..Default::default()
+        };
+        let snapped = unsafe { sn_snap(ctx, drag, &mut latch) };
+        assert_eq!((snapped.x, snapped.y), (-80., -10.));
+        assert_eq!((latch.x, latch.y), (-80., -10.));
         for _ in 0..2 {
             emit(json!({"kind":"pin","rect":d.frames[0].bounds}));
         }

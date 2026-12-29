@@ -1,0 +1,148 @@
+// Exercise the native drawing and event paths with a synthetic frozen display.
+// Only the Rust callbacks are replaced; snap geometry is tested in core/snap.rs.
+#import "../src-tauri/native/macos/Capture.m"
+#import "../src-tauri/native/macos/Overlay.m"
+#import <assert.h>
+
+@implementation SNKeyPanel
+- (BOOL)canBecomeKeyWindow { return YES; }
+@end
+static NSData *baked;
+static BOOL acceptBake = YES;
+bool sn_annotated(uint64_t ctx, const uint8_t *data, uint32_t w, uint32_t h) {
+    assert(ctx == 1 && w == 480 && h == 240);
+    baked = [NSData dataWithBytes:data length:w * h * 4];
+    return acceptBake;
+}
+double sn_flip(double height, double y, double h) { return height - y - h; }
+CGRect sn_edge(uint64_t ctx, CGPoint p, CGRect bounds) {
+    assert(ctx == 1 && contains(bounds, p));
+    return CGRectInset(bounds, 20, 20);
+}
+CGPoint sn_snap(uint64_t ctx, CGRect moving, CGPoint *latch) {
+    assert(ctx == 1 && latch);
+    return moving.origin;
+}
+bool sn_frame(uint64_t ctx, uint32_t display, CGRect bounds, const uint8_t *bytes,
+              uint32_t width, uint32_t height) {
+    (void)ctx; (void)display; (void)bounds; (void)bytes; (void)width; (void)height;
+    abort();
+}
+bool sn_accessibility_access(void) { return false; }
+BOOL SNOpenPrivacyPane(NSString *pane) { (void)pane; abort(); }
+void SNEmit(uint64_t ctx, NSDictionary *event) { (void)ctx; (void)event; abort(); }
+
+static void testWindows(NSPanel *panel) {
+    CGRect r = SNFlip(panel.frame);
+    NSMutableDictionary *w = [@{ (__bridge id)kCGWindowNumber : @(panel.windowNumber),
+        (__bridge id)kCGWindowOwnerPID : @(getpid()), (__bridge id)kCGWindowLayer : @0,
+        (__bridge id)kCGWindowAlpha : @1, (__bridge id)kCGWindowIsOnscreen : @YES } mutableCopy];
+    assert(!snapWindow(w, r)); // hidden
+    [panel orderFrontRegardless];
+    assert(!snapWindow(w, r)); // borderless helper
+    panel.identifier = @"SancePin";
+    w[(__bridge id)kCGWindowLayer] = @(NSFloatingWindowLevel);
+    assert(snapWindow(w, r));
+    w[(__bridge id)kCGWindowAlpha] = @0;
+    assert(!snapWindow(w, r));
+    w[(__bridge id)kCGWindowAlpha] = @1;
+    for (NSNumber *layer in @[ @(-1), @20, @24, @(NSScreenSaverWindowLevel) ]) {
+        w[(__bridge id)kCGWindowLayer] = layer;
+        assert(!snapWindow(w, r));
+    }
+    [panel orderOut:nil];
+}
+
+static void testHover(SNOverlay *view) {
+    SNCaptureSession *s = view.capture;
+    CGRect r = CGRectInset(view.screen, 10, 10);
+    s.windows = @[ @{ @"pid": @(getpid()), @"window_id": @1, @"rect": SNRect(r) },
+                   @{ @"pid": @(getpid()), @"window_id": @2, @"rect": SNRect(view.screen) } ];
+    NSEvent *move = [NSEvent mouseEventWithType:NSEventTypeMouseMoved location:NSMakePoint(120,60)
+        modifierFlags:0 timestamp:0 windowNumber:view.window.windowNumber context:nil
+        eventNumber:1 clickCount:0 pressure:0];
+    [view mouseMoved:move];
+    assert(CGRectEqualToRect(s.selection, r));
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:1];
+    while (view.parents.count < 2 && until.timeIntervalSinceNow > 0)
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    assert(view.parents.count == 2 && CGRectEqualToRect(s.selection, r));
+    [view cycleDepth:1];
+    [view mouseMoved:move];
+    assert(CGRectEqualToRect(s.selection, CGRectInset(r, 20, 20)));
+    [view cycleDepth:-1];
+    assert(CGRectEqualToRect(s.selection, r));
+}
+
+static void testRedaction(SNOverlay *view) {
+    assert(mosaicBlockForStrength(.20) == 7 && mosaicBlockForStrength(.68) == 12 &&
+           mosaicBlockForStrength(1) == 22);
+    SNCaptureSession *s = view.capture;
+    s.selection = view.screen;
+    s.mosaicStyle = SNRedactFrosted;
+    s.locked = YES;
+    SNAnnotation *ann = [SNAnnotation new];
+    ann.kind = SNToolMosaic;
+    ann.redactStyle = SNRedactFrosted;
+    ann.mosaicRect = YES;
+    ann.start = view.screen.origin;
+    ann.end = CGPointMake(NSMaxX(view.screen), NSMaxY(view.screen));
+    ann.redactStrength = .68;
+    s.annotations = [NSMutableArray array];
+    view.draft = ann; // Enter / pin shortcut before mouse-up.
+    view.pixels = CGSizeMake(480, 240);
+    NSMutableData *source = [NSMutableData dataWithLength:480 * 240 * 4];
+    memset(source.mutableBytes, 255, source.length);
+    memset(source.mutableBytes, 0, source.length / 2);
+    view.data = source;
+    NSMutableData *preview = [NSMutableData dataWithLength:source.length];
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef cg = CGBitmapContextCreate(preview.mutableBytes, 480, 240, 8, 480 * 4, space,
+                                            kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
+    CGColorSpaceRelease(space);
+    CGContextTranslateCTM(cg, 0, 240);
+    CGContextScaleCTM(cg, 2, -2);
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:YES];
+    drawAnnotation(ann, s, view.screen.origin);
+    NSGraphicsContext.currentContext = nil;
+    CGContextRelease(cg);
+    assert(SNPrepareCommit(s));
+    assert(!view.draft && s.annotations.lastObject == ann);
+    uint8_t *p = preview.mutableBytes;
+    for (size_t i = 3; i < preview.length; i += 4)
+        p[i] = 255;
+    assert([preview isEqualToData:baked]);
+    assert(p[0] > 8 && p[0] < 70 && p[preview.length - 4] > 190 && p[preview.length - 4] < 251);
+    assert(p[120 * 480 * 4] > 80 && p[120 * 480 * 4] < 180);
+    [view adjustStrength:.20];
+    assert(!ann.cachedRedaction && SNPrepareCommit(s) && ![preview isEqualToData:baked]);
+    ann.redactStyle = SNRedactMosaic;
+    ann.cachedRedaction = nil;
+    assert(SNPrepareCommit(s));
+    const uint8_t *m = baked.bytes;
+    assert(m[0] == m[1] && m[1] == m[2] && m[0] < 5 && m[baked.length - 4] > 240);
+    acceptBake = NO;
+    assert(!SNPrepareCommit(s));
+}
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        current = [SNCaptureSession new];
+        current.ctx = 1;
+        NSPanel *panel = [[SNKeyPanel alloc] initWithContentRect:NSMakeRect(100, 100, 240, 120)
+            styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+        panel.alphaValue = 0;
+        testWindows(panel);
+        SNOverlay *view = [[SNOverlay alloc] initWithFrame:panel.contentView.bounds];
+        panel.contentView = view;
+        view.screen = SNFlip(panel.frame);
+        view.capture = current;
+        view.pixels = CGSizeMake(480, 240);
+        view.data = [NSMutableData dataWithLength:480 * 240 * 4];
+        current.panels = [NSMutableArray arrayWithObject:panel];
+        testHover(view);
+        testRedaction(view);
+    }
+    return 0;
+}

@@ -51,18 +51,49 @@ id SNRequestScreenCapture(void) {
     return @YES;
 }
 
+// CGWindowAlpha is the window's global opacity, not the opacity of its
+// contents. In particular the Dock publishes an alpha=1 display-sized surface.
+static BOOL snapWindow(NSDictionary *w, CGRect r) {
+    pid_t pid = [w[(__bridge id)kCGWindowOwnerPID] intValue];
+    NSInteger layer = [w[(__bridge id)kCGWindowLayer] integerValue];
+    if (pid <= 0 || !w[(__bridge id)kCGWindowNumber] ||
+        ![w[(__bridge id)kCGWindowIsOnscreen] boolValue] ||
+        [w[(__bridge id)kCGWindowAlpha] doubleValue] <= 0.01 ||
+        r.size.width < 4 || r.size.height < 4 || layer < NSNormalWindowLevel ||
+        layer > NSFloatingWindowLevel)
+        return NO;
+    if (pid == getpid()) {
+        NSWindow *own = [NSApp windowWithWindowNumber:[w[(__bridge id)kCGWindowNumber] integerValue]];
+        return own.visible && !own.miniaturized &&
+               ((own.styleMask & NSWindowStyleMaskTitled) || [own.identifier isEqual:@"SancePin"]);
+    }
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    NSString *bundle = app.bundleIdentifier;
+    if (app.hidden || app.terminated || [bundle isEqual:@"com.apple.dock"] ||
+        [bundle isEqual:@"com.apple.WindowServer"] || [bundle isEqual:@"com.apple.controlcenter"] ||
+        [bundle isEqual:@"com.apple.systemuiserver"] || [bundle hasPrefix:@"com.apple.wallpaper"])
+        return NO;
+    // Titles can be withheld by TCC. Keep real untitled document windows,
+    // but not full-display helper surfaces owned by background agents.
+    if (![w[(__bridge id)kCGWindowName] length] &&
+        (layer != NSNormalWindowLevel || !app || app.activationPolicy != NSApplicationActivationPolicyRegular)) {
+        for (NSScreen *screen in NSScreen.screens)
+            if (CGRectContainsRect(r, SNFlip(screen.frame)))
+                return NO;
+    }
+    return YES;
+}
+
 static NSArray *windows(void) {
     NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
     NSMutableArray *result = [NSMutableArray array];
     for (NSDictionary *w in list) {
         NSNumber *pid = w[(__bridge id)kCGWindowOwnerPID];
-        NSInteger layer = [w[(__bridge id)kCGWindowLayer] integerValue];
         CGRect r;
-        if (layer >= NSScreenSaverWindowLevel || [w[(__bridge id)kCGWindowAlpha] doubleValue] <= 0.01 ||
-            !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge id)kCGWindowBounds],
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge id)kCGWindowBounds],
                                                     &r) ||
-            r.size.width < 4 || r.size.height < 4)
+            !snapWindow(w, r))
             continue;
         [result addObject:@{
             @"pid" : pid,
@@ -114,20 +145,22 @@ static NSData *pixels(CGImageRef image) {
 - (BOOL)commit:(NSString *)action {
     if (!self.active || CGRectIsEmpty(self.selection))
         return NO;
-    SNPrepareCommit(self);
+    if (!SNPrepareCommit(self)) {
+        [self finish:SNError(@"annotation_render_failed")];
+        return YES; // Consumed: do not fall through to pinning the clipboard.
+    }
     [self
         finish:@{@"kind" : action, @"rect" : SNRect(self.selection), @"source" : self.source ?: NSNull.null}];
     return YES;
 }
 - (void)start {
-    self.windows = windows();
     self.panels = [NSMutableArray array];
     self.annotations = [NSMutableArray array];
     self.activeTool = 0;
     self.activeSize = 1;
     self.activeColor = 0;
     self.mosaicStyle = 0;
-    self.redactStrength = 0.55;
+    self.redactStrength = 0.68;
     self.mosaicBrush = NO;
     uint64_t ctx = self.ctx;
     [SCShareableContent
@@ -144,6 +177,14 @@ static NSData *pixels(CGImageRef image) {
                                        });
                                        return;
                                    }
+                                   // Take z-order alongside the frame requests, not before shareable
+                                   // content discovery. A just-ordered pin may not yet be registered
+                                   // with WindowServer at shortcut time. This main-queue block precedes
+                                   // all frame completion blocks and creation of the overlay panels.
+                                   dispatch_async(dispatch_get_main_queue(), ^{
+                                     if (self.active)
+                                         self.windows = windows();
+                                   });
                                    // Capture happens before overlay panels exist, so include Sance's own windows.
                                    NSMutableDictionary *frames = [NSMutableDictionary dictionary],
                                                        *sizes = [NSMutableDictionary dictionary];
@@ -208,6 +249,7 @@ id SNCapture(NSDictionary *a) {
         current.english = [SNValue(a[@"language"]) hasPrefix:@"en"];
         NSString *pinShortcut = SNValue(a[@"pin_shortcut"]);
         current.pinShortcut = pinShortcut.length ? pinShortcut : @"F3";
+        current.frameColor = SNColorFromHex(SNValue(a[@"frame_color"]) ?: @"#C7A96B");
         [current start];
         return @YES;
     }

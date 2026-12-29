@@ -24,6 +24,7 @@ fn main() {
             "AppKit",
             "Foundation",
             "CoreGraphics",
+            "CoreImage",
             "CoreFoundation",
             "ScreenCaptureKit",
             "CoreMedia",

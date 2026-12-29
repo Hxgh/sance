@@ -72,7 +72,11 @@ impl OcrProvider for WindowsPlatform {
                 Err(_) if !qr_payloads.is_empty() => String::new(),
                 result => result?,
             };
-            Ok(OcrResult { text, qr_payloads })
+            Ok(OcrResult {
+                text,
+                qr_payloads,
+                blocks: Vec::new(),
+            })
         })
     }
 }

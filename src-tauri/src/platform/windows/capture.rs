@@ -155,11 +155,47 @@ struct Windows {
     items: Vec<SnapCandidate>,
     handles: Vec<usize>,
 }
+fn helper_window(class: &str, ex: u32, style: u32, own: bool) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "tooltips_class32"
+            | "#32768"
+    ) || (!own && ex & WS_EX_TRANSPARENT != 0 && ex & (WS_EX_LAYERED | WS_EX_NOACTIVATE) != 0)
+        || (own
+            && class == "SanceNative"
+            && ex & WS_EX_TOOLWINDOW != 0
+            && ex & WS_EX_LAYERED == 0
+            && style & WS_CAPTION == 0)
+}
+
 unsafe extern "system" fn candidate(h: HWND, l: LPARAM) -> i32 {
     std::panic::catch_unwind(|| unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(h, &mut pid);
-        if IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+        if IsWindowVisible(h) == 0 || IsIconic(h) != 0 || h == GetShellWindow() {
+            return 1;
+        }
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        let mut class = [0u16; 256];
+        let len = GetClassNameW(h, class.as_mut_ptr(), class.len() as i32);
+        if helper_window(
+            &String::from_utf16_lossy(&class[..len as usize]),
+            ex,
+            GetWindowLongW(h, GWL_STYLE) as u32,
+            pid == GetCurrentProcessId(),
+        ) {
+            return 1;
+        }
+        let (mut alpha, mut flags) = (255, 0);
+        if ex & WS_EX_LAYERED != 0
+            && GetLayeredWindowAttributes(h, null_mut(), &mut alpha, &mut flags) != 0
+            && flags & LWA_ALPHA != 0
+            && alpha <= 2
+        {
             return 1;
         }
         let mut cloaked = 0u32;
@@ -182,7 +218,7 @@ unsafe extern "system" fn candidate(h: HWND, l: LPARAM) -> i32 {
         {
             GetWindowRect(h, &mut r);
         }
-        if r.right > r.left && r.bottom > r.top {
+        if r.right - r.left >= 4 && r.bottom - r.top >= 4 {
             let list = &mut *(l as *mut Windows);
             list.items.push(SnapCandidate {
                 level: SnapLevel::Window,
@@ -194,6 +230,28 @@ unsafe extern "system" fn candidate(h: HWND, l: LPARAM) -> i32 {
         1
     })
     .unwrap_or(0)
+}
+
+#[test]
+fn shell_and_transparent_helpers_are_not_pins() {
+    assert!(helper_window("WorkerW", 0, 0, false));
+    assert!(helper_window("Shell_TrayWnd", WS_EX_TOPMOST, 0, false));
+    let pin = WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+    assert!(helper_window("helper", pin, WS_POPUP, false));
+    assert!(!helper_window("SanceNative", pin, WS_POPUP, true));
+    assert!(!helper_window("Tauri", 0, 0, true));
+    assert!(helper_window(
+        "SanceNative",
+        WS_EX_TOOLWINDOW,
+        WS_POPUP,
+        true
+    ));
+    assert!(!helper_window(
+        "SanceNative",
+        WS_EX_TOOLWINDOW,
+        WS_CAPTION,
+        true
+    ));
 }
 pub(super) struct Desktop {
     pub frozen: Arc<FrozenDesktop>,
@@ -298,7 +356,20 @@ fn controls(
                         bottom: b.bottom,
                     };
                     if contains(r, p) {
-                        result.push(bounds(r));
+                        if let Ok(kind) = item.CurrentControlType()
+                            && [
+                                UIA_ButtonControlTypeId,
+                                UIA_CheckBoxControlTypeId,
+                                UIA_ComboBoxControlTypeId,
+                                UIA_EditControlTypeId,
+                                UIA_HyperlinkControlTypeId,
+                                UIA_RadioButtonControlTypeId,
+                                UIA_SliderControlTypeId,
+                            ]
+                            .contains(&kind)
+                        {
+                            result.push(bounds(r));
+                        }
                         node = item;
                         continue 'depth;
                     }

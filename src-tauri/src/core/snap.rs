@@ -12,7 +12,7 @@ pub struct LogicalRect {
 
 impl LogicalRect {
     pub fn contains(&self, px: f64, py: f64) -> bool {
-        px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
+        px >= self.x && px < self.x + self.width && py >= self.y && py < self.y + self.height
     }
 
     pub fn area(&self) -> f64 {
@@ -41,7 +41,51 @@ pub fn hit_test_z_order(candidates: &[SnapCandidate], x: f64, y: f64) -> Option<
     candidates.iter().find(|c| c.rect.contains(x, y))
 }
 
-use super::frame::Raster;
+use super::frame::{FrozenDesktop, Raster};
+
+/// A zero-size rect represents a drag endpoint. When translating a selection,
+/// snap either edge by converting both targets into possible origins.
+pub fn snap_drag(
+    desktop: &FrozenDesktop,
+    moving: LogicalRect,
+    latches: &mut [Option<f64>; 2],
+) -> (f64, f64) {
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    let mut add = |r: LogicalRect, front: &[SnapCandidate]| {
+        let right = r.x + r.width;
+        let bottom = r.y + r.height;
+        let mid = |a: f64, b: f64, lo: f64, hi: f64| {
+            ((a.max(lo) + b.min(hi)) / 2.).clamp(lo + 0.5, hi - 0.5)
+        };
+        let x = mid(moving.x, moving.x + moving.width, r.x, right);
+        let y = mid(moving.y, moving.y + moving.height, r.y, bottom);
+        if moving.y <= bottom + 10. && moving.y + moving.height >= r.y - 10. {
+            for (edge, inside) in [(r.x, r.x + 0.5), (right, right - 0.5)] {
+                if hit_test_z_order(front, inside, y).is_none() {
+                    xs.extend([edge, edge - moving.width]);
+                }
+            }
+        }
+        if moving.x <= right + 10. && moving.x + moving.width >= r.x - 10. {
+            for (edge, inside) in [(r.y, r.y + 0.5), (bottom, bottom - 0.5)] {
+                if hit_test_z_order(front, x, inside).is_none() {
+                    ys.extend([edge, edge - moving.height]);
+                }
+            }
+        }
+    };
+    for (i, c) in desktop.candidates.iter().enumerate() {
+        add(c.rect, &desktop.candidates[..i]);
+    }
+    for f in &desktop.frames {
+        add(f.bounds, &[]);
+    }
+    (
+        apply_drag_edge_snap(moving.x, &xs, &mut latches[0]),
+        apply_drag_edge_snap(moving.y, &ys, &mut latches[1]),
+    )
+}
 
 /// Snap a single logical drag coordinate; keep a separate latch for each axis.
 pub fn apply_drag_edge_snap(value: f64, edges: &[f64], latch: &mut Option<f64>) -> f64 {
@@ -137,10 +181,10 @@ pub fn detect_edge_rect(
                         continue;
                     }
                     let vertical = |x: usize| {
-                        (t..b).filter(|y| edges[y * w + x] & 1 != 0).count() * 100 >= 45 * (b - t)
+                        (t..b).filter(|y| edges[y * w + x] & 1 != 0).count() * 100 >= 75 * (b - t)
                     };
                     let horizontal = |y: usize| {
-                        (l..r).filter(|x| edges[y * w + x] & 2 != 0).count() * 100 >= 45 * (r - l)
+                        (l..r).filter(|x| edges[y * w + x] & 2 != 0).count() * 100 >= 75 * (r - l)
                     };
                     if vertical(l) && vertical(r) && horizontal(t) && horizontal(b) {
                         let (l, r, t, b) = (
@@ -169,6 +213,43 @@ pub fn detect_edge_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snap_only_near_visible_segments_and_align_either_side() {
+        let window = |x, y| SnapCandidate {
+            level: SnapLevel::Window,
+            rect: LogicalRect {
+                x,
+                y,
+                width: 100.,
+                height: 100.,
+            },
+            source_app: None,
+        };
+        let desktop = FrozenDesktop {
+            session: 1,
+            frames: vec![],
+            candidates: vec![window(-50., 0.), window(0., 50.)],
+        };
+        let snap = |x, y, width| {
+            snap_drag(
+                &desktop,
+                LogicalRect {
+                    x,
+                    y,
+                    width,
+                    height: 0.,
+                },
+                &mut [None, None],
+            )
+        };
+        assert_eq!(snap(3., 70., 0.), (3., 70.)); // covered
+        assert_eq!(snap(3., 125., 0.), (0., 125.));
+        assert_eq!(snap(3., 190., 0.), (3., 190.)); // distant
+        assert_eq!(snap(-54., 4., 0.), (-50., 0.));
+        assert_eq!(snap(77., 125., 20.), (80., 125.));
+        assert!(!desktop.candidates[0].rect.contains(50., 80.));
+    }
 
     #[test]
     fn sobel_and_hysteresis() {
