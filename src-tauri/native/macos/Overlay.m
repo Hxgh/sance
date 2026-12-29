@@ -109,7 +109,7 @@ static CGFloat strengthFraction(CGFloat strength) {
 }
 static CGFloat mosaicBlockForStrength(CGFloat strength) {
     CGFloat t = strengthFraction(strength);
-    return round(6 + 7 * t + 9 * t * t);
+    return round(8 + 14 * pow(t, 0.85));
 }
 static CGFloat mosaicBrushRadiusForStrength(CGFloat strength) {
     return round(14 + 22 * strengthFraction(strength));
@@ -122,9 +122,9 @@ static uint32_t mixHash(int64_t a, int64_t b, uint32_t salt) {
 }
 
 static uint8_t quantizeAndDither(double channel, uint32_t hash) {
-    // Shared luminance jitter keeps neutral surfaces neutral.
-    int q = (int)lround(channel / 12) * 12;
-    return (uint8_t)clamp(q + (int)(hash % 7) - 3, 0, 255);
+    // Shared luminance jitter keeps neutral surfaces neutral while breaking exact average inversion.
+    int q = (int)lround(channel / 8) * 8;
+    return (uint8_t)clamp(q + (int)(hash % 5) - 2, 0, 255);
 }
 
 static NSDictionary *pillAttrs(BOOL mono, CGFloat size, NSColor *color) {
@@ -431,8 +431,10 @@ static const CGFloat kSubH = 34.0;
 
 // Average the physical pixels in each cell, including cells straddling a
 // display boundary. Sparse point samples alias small text into bright specks.
-static void sampleCell(SNCaptureSession *session, CGRect cell, uint32_t hash, uint8_t *rgba) {
+static void sampleCell(SNCaptureSession *session, CGRect cell, uint32_t hash, BOOL dither,
+                       uint8_t *rgba) {
     uint64_t sum[3] = {0}, count = 0;
+    int minLuma = 255, maxLuma = 0;
     for (NSPanel *panel in session.panels) {
         SNOverlay *v = (SNOverlay *)panel.contentView;
         CGRect r = CGRectIntersection(cell, v.screen);
@@ -451,12 +453,18 @@ static void sampleCell(SNCaptureSession *session, CGRect cell, uint32_t hash, ui
                 sum[0] += p[2];
                 sum[1] += p[1];
                 sum[2] += p[0];
+                int luma = (54 * p[2] + 183 * p[1] + 19 * p[0]) >> 8;
+                if (luma < minLuma) minLuma = luma;
+                if (luma > maxLuma) maxLuma = luma;
                 count++;
             }
         }
     }
-    for (int c = 0; c < 3; c++)
-        rgba[c] = quantizeAndDither(count ? (double)sum[c] / count : 128, hash);
+    BOOL textured = dither && count > 0 && (maxLuma - minLuma) >= 12;
+    for (int c = 0; c < 3; c++) {
+        double avg = count ? (double)sum[c] / count : 128;
+        rgba[c] = textured ? quantizeAndDither(avg, hash) : (uint8_t)clamp(lround(avg), 0, 255);
+    }
     rgba[3] = 255;
 }
 
@@ -503,10 +511,10 @@ static NSBezierPath *redactClipPath(SNAnnotation *ann, CGPoint origin) {
     return path;
 }
 
-// Only the lossy grid reaches Core Image. Clamp before filtering, crop after
-// scaling, and materialize once so preview and export share the same grain.
-static NSData *frostedPixels(NSData *grid, CGSize cells, size_t width, size_t height,
-                             CGFloat t, uint32_t salt, CGColorSpaceRef space) {
+// Downsample smoothly before Core Image Gaussian blur so fine strokes cannot be
+// deconvolved while keeping true background luminance (no muddy gray cast on dark/light UI).
+static NSData *frostedPixels(NSData *grid, CGSize cells, CGFloat cellPt, size_t width,
+                             size_t height, CGFloat t, uint32_t salt, CGColorSpaceRef space) {
     static CIContext *context;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -514,8 +522,10 @@ static NSData *frostedPixels(NSData *grid, CGSize cells, size_t width, size_t he
     });
     CIImage *input = [CIImage imageWithBitmapData:grid bytesPerRow:(size_t)cells.width * 4
                                            size:cells format:kCIFormatRGBA8 colorSpace:space];
+    CGFloat sigmaPt = 5.0 + 18.0 * pow(t, 0.85);
+    CGFloat radius = MAX(1.5, sigmaPt / MAX(1.0, cellPt));
     CIImage *blur = [input.imageByClampingToExtent imageByApplyingFilter:@"CIGaussianBlur"
-        withInputParameters:@{ kCIInputRadiusKey : @(1.0 + 2.65 * t) }];
+        withInputParameters:@{ kCIInputRadiusKey : @(radius) }];
     CGAffineTransform scale = CGAffineTransformMakeScale(width / cells.width, height / cells.height);
     CGRect extent = CGRectMake(0, 0, width, height);
     CIImage *output = [[blur imageByApplyingTransform:scale] imageByCroppingToRect:extent];
@@ -525,18 +535,17 @@ static NSData *frostedPixels(NSData *grid, CGSize cells, size_t width, size_t he
     [context render:output toBitmap:data.mutableBytes rowBytes:width * 4 bounds:extent
              format:kCIFormatRGBA8 colorSpace:space];
 
-    // The veil is translucent over blurred colors, never over the source.
-    // Lift shadows, soften highlights and retain broad changes in hue.
-    CGFloat opacity = 0.14 + 0.30 * t;
+    // Preserve natural dark/light tones; add micro-fine optical frost grain only away from
+    // pure black/white extremes so solid surfaces stay clean instead of turning muddy gray.
     uint8_t *p = data.mutableBytes;
     for (size_t y = 0; y < height; y++) {
         for (size_t x = 0; x < width; x++, p += 4) {
-            double luma = (54 * p[0] + 183 * p[1] + 19 * p[2]) / 256.;
-            double veil = 70 + 0.53 * luma;
+            double luma = (54 * p[0] + 183 * p[1] + 19 * p[2]) / 256.0;
+            double edgeFade = clamp(MIN(luma, 255.0 - luma) / 24.0, 0.0, 1.0);
             uint32_t h = mixHash(x, y, salt);
-            int grain = (int)(h % 4) - (int)((h >> 8) % 4);
+            double grain = ((int)(h % 5) - 2) * edgeFade;
             for (int c = 0; c < 3; c++)
-                p[c] = clamp(round(p[c] + (veil - p[c]) * opacity) + grain, 0, 255);
+                p[c] = (uint8_t)clamp(lround(p[c] + grain), 0, 255);
             p[3] = 255;
         }
     }
@@ -546,30 +555,35 @@ static NSData *frostedPixels(NSData *grid, CGSize cells, size_t width, size_t he
 static NSImage *buildRedaction(SNCaptureSession *session, SNAnnotation *ann, CGRect bounds) {
     BOOL frost = ann.redactStyle == SNRedactFrosted;
     CGFloat t = strengthFraction(ann.redactStrength);
-    CGFloat cell = frost ? 5.5 + 5.5 * t : mosaicBlockForStrength(ann.redactStrength);
-    size_t cols = MAX(1, round(bounds.size.width / cell));
-    size_t rows = MAX(1, round(bounds.size.height / cell));
+    CGFloat cell = frost ? MAX(2.0, MAX(bounds.size.width, bounds.size.height) / 360.0)
+                         : mosaicBlockForStrength(ann.redactStrength);
+    size_t cols = MAX(1, (size_t)ceil(bounds.size.width / cell));
+    size_t rows = MAX(1, (size_t)ceil(bounds.size.height / cell));
     CGFloat scale = 1;
     for (NSPanel *panel in session.panels) {
         SNOverlay *v = (SNOverlay *)panel.contentView;
         if (CGRectIntersectsRect(v.screen, bounds))
             scale = MAX(scale, v.pixels.width / v.screen.size.width);
     }
-    size_t w = MAX(1, round(bounds.size.width * scale));
-    size_t h = MAX(1, round(bounds.size.height * scale));
+    size_t w = MAX(1, (size_t)lround(bounds.size.width * scale));
+    size_t h = MAX(1, (size_t)lround(bounds.size.height * scale));
     if (w > 134217728 / h)
         return nil;
     NSMutableData *grid = [NSMutableData dataWithLength:cols * rows * 4];
-    CGFloat dx = bounds.size.width / cols, dy = bounds.size.height / rows;
+    CGFloat dx = frost ? bounds.size.width / cols : cell;
+    CGFloat dy = frost ? bounds.size.height / rows : cell;
     uint32_t salt = (uint32_t)session.session ^ 0xA511E9B3U;
     for (size_t y = 0; y < rows; y++) {
         for (size_t x = 0; x < cols; x++) {
             CGRect r = CGRectMake(bounds.origin.x + x * dx, bounds.origin.y + y * dy, dx, dy);
-            sampleCell(session, r, mixHash(x, y, salt), (uint8_t *)grid.mutableBytes + (y * cols + x) * 4);
+            sampleCell(session, r, mixHash(x, y, salt), !frost,
+                       (uint8_t *)grid.mutableBytes + (y * cols + x) * 4);
         }
     }
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    NSData *pixels = frost ? frostedPixels(grid, CGSizeMake(cols, rows), w, h, t, salt, space) : nil;
+    NSData *pixels = frost ? frostedPixels(grid, CGSizeMake(cols, rows), MAX(dx, dy), w, h, t, salt, space)
+                           : nil;
+    CGSize imageSize = frost ? bounds.size : NSMakeSize(cols * cell, rows * cell);
     if (!pixels) {
         // Rendering failure must still leave a fully opaque, lossy mosaic.
         pixels = grid;
@@ -583,7 +597,7 @@ static NSImage *buildRedaction(SNCaptureSession *session, SNAnnotation *ann, CGR
     CGDataProviderRelease(provider);
     if (!cg)
         return nil;
-    NSImage *image = [[NSImage alloc] initWithCGImage:cg size:bounds.size];
+    NSImage *image = [[NSImage alloc] initWithCGImage:cg size:imageSize];
     CGImageRelease(cg);
     return image;
 }
@@ -600,6 +614,9 @@ static void drawRedaction(SNAnnotation *ann, SNCaptureSession *session, CGPoint 
     [redactClipPath(ann, origin) addClip];
     CGRect dst = CGRectOffset(bounds, -origin.x, -origin.y);
     if (ann.cachedRedaction) {
+        if (ann.redactStyle == SNRedactMosaic) {
+            dst.size = ann.cachedRedaction.size;
+        }
         NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationNone;
         [ann.cachedRedaction drawInRect:dst fromRect:NSZeroRect operation:NSCompositingOperationCopy
                                 fraction:1.0 respectFlipped:YES hints:nil];

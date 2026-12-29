@@ -554,10 +554,14 @@ export function createSettingsDialog(
   const rememberDesc = el("p", "");
   const remember = switchInput(t("rememberTools"));
   const redact = el("select");
-  const styles = ["redactMosaic", "redactFrost", "redactSolid"] as const;
-  styles.forEach((_, index) => {
+  const redactStyles = [
+    { value: "1", key: "redactFrost" },
+    { value: "0", key: "redactMosaic" },
+    { value: "2", key: "redactSolid" },
+  ] as const;
+  redactStyles.forEach((item) => {
     const option = el("option");
-    option.value = String(index);
+    option.value = item.value;
     redact.append(option);
   });
   const strength = el("input");
@@ -1079,7 +1083,7 @@ export function createSettingsDialog(
     remember.setAttribute("aria-label", t("rememberTools"));
     redact.setAttribute("aria-label", t("redactStyle"));
     strength.setAttribute("aria-label", t("redactStrength"));
-    styles.forEach((key, index) => { redact.options[index].textContent = t(key); });
+    redactStyles.forEach((item, index) => { redact.options[index].textContent = t(item.key); });
     themeLabel.textContent = t("theme");
     themeDesc.textContent = t("themeDesc");
     optThemeSys.textContent = t("system");

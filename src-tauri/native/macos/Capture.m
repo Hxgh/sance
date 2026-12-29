@@ -265,7 +265,7 @@ id SNCapture(NSDictionary *a) {
         current.rememberTools = [tools[@"remember_capture_tools"] boolValue];
         current.activeSize = [tools[@"default_annotation_size"] ?: @1 integerValue];
         current.activeColor = [tools[@"default_annotation_color"] integerValue];
-        current.mosaicStyle = [tools[@"default_redact_style"] integerValue];
+        current.mosaicStyle = [tools[@"default_redact_style"] ?: @1 integerValue];
         current.mosaicBrush = [tools[@"default_redact_brush"] boolValue];
         current.redactStrength = [tools[@"default_redact_strength"] ?: @0.32 doubleValue];
         [current start];

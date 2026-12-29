@@ -79,7 +79,7 @@ static void testHover(SNOverlay *view) {
 }
 
 static void testRedaction(SNOverlay *view) {
-    assert(mosaicBlockForStrength(.15) == 6 && mosaicBlockForStrength(.32) == 8 &&
+    assert(mosaicBlockForStrength(.15) == 8 && mosaicBlockForStrength(.32) == 12 &&
            mosaicBlockForStrength(1) == 22);
     SNCaptureSession *s = view.capture;
     s.selection = view.screen;
@@ -116,8 +116,8 @@ static void testRedaction(SNOverlay *view) {
     for (size_t i = 3; i < preview.length; i += 4)
         p[i] = 255;
     assert([preview isEqualToData:baked]);
-    assert(p[0] > 8 && p[0] < 70 && p[preview.length - 4] > 190 && p[preview.length - 4] < 251);
-    assert(p[120 * 480 * 4] > 80 && p[120 * 480 * 4] < 180);
+    assert(p[0] < 16 && p[preview.length - 4] > 239);
+    assert(p[120 * 480 * 4] > 80 && p[120 * 480 * 4] < 210);
     [view adjustStrength:.20];
     assert(!ann.cachedRedaction && SNPrepareCommit(s) && ![preview isEqualToData:baked]);
     ann.redactStyle = SNRedactMosaic;

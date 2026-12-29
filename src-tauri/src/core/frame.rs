@@ -204,7 +204,7 @@ impl Default for CaptureTools {
     fn default() -> Self {
         Self {
             remember_capture_tools: true,
-            default_redact_style: 0,
+            default_redact_style: 1,
             default_redact_brush: false,
             default_redact_strength: 0.32,
             default_annotation_size: 1,
