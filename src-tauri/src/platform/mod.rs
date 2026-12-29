@@ -3,6 +3,25 @@ pub mod macos;
 #[cfg(windows)]
 pub mod windows;
 
+use crate::core::snap::LogicalRect;
+#[cfg(target_os = "macos")]
+pub use macos::MacosPlatform as NativePlatform;
+#[cfg(windows)]
+pub use windows::WindowsPlatform as NativePlatform;
+#[derive(Clone, Debug, Serialize)]
+pub struct InspectorPayload {
+    pub entry_id: String,
+    pub anchor: LogicalRect,
+    pub ocr_text: Option<String>,
+    pub qr_payloads: Vec<String>,
+    pub translated_text: Option<String>,
+    pub translate_provider: Option<String>,
+    pub translate_error: Option<String>,
+    pub loading_ocr: bool,
+    pub loading_translate: bool,
+    pub language: String,
+}
+
 use crate::core::frame::{NativeEvent, PinPatch, PinSpec, Raster};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;

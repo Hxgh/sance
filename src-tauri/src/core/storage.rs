@@ -393,6 +393,12 @@ impl LibraryDb {
     ) -> Result<LibrarySnapshot> {
         Ok(self.store()?.query(filter, search, active, through, policy))
     }
+    pub fn mark_open(&self, id: &str) -> Result<bool> {
+        self.change(
+            "UPDATE entries SET closed_at=NULL,expires_at=NULL,click_through=0 WHERE id=?",
+            [id],
+        )
+    }
     pub fn mark_closed(&self, id: &str, now: u64, policy: &RetentionPolicy) -> Result<bool> {
         self.change(
             "UPDATE entries SET closed_at=?,expires_at=CASE WHEN is_saved=0 THEN ? END WHERE id=?",

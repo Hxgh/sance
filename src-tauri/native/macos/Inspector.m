@@ -66,6 +66,7 @@ static SNInspectorPanel *inspector;
     SNEmit(_ctx, @{@"kind" : _retry ? @"retry" : @"translate"});
 }
 - (void)dismiss:(id)sender {
+    SNEmit(_ctx, @{@"kind" : @"close"});
     SNCloseInspector(_ctx);
 }
 - (void)cancelOperation:(id)sender {
@@ -126,6 +127,8 @@ static SNInspectorPanel *inspector;
 void SNCloseInspector(uint64_t ctx) {
     if (ctx && ctx != inspector.ctx)
         return;
+    if (inspector)
+        SNEmit(inspector.ctx, @{@"kind" : @"closed"});
     [inspector orderOut:nil];
     inspector = nil;
 }

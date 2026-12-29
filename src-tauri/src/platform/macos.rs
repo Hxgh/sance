@@ -22,20 +22,6 @@ use std::{
 #[derive(Default)]
 pub struct MacosPlatform;
 
-#[derive(Clone, Debug, Serialize)]
-pub struct InspectorPayload {
-    pub entry_id: String,
-    pub anchor: LogicalRect,
-    pub ocr_text: Option<String>,
-    pub qr_payloads: Vec<String>,
-    pub translated_text: Option<String>,
-    pub translate_provider: Option<String>,
-    pub translate_error: Option<String>,
-    pub loading_ocr: bool,
-    pub loading_translate: bool,
-    pub language: String,
-}
-
 unsafe extern "C" {
     fn sn_call(json: *const c_char, bytes: *const u8, count: usize) -> *mut c_char;
     fn sn_free(response: *mut c_char);
@@ -319,7 +305,7 @@ unsafe extern "C" fn sn_event(ctx: u64, json: *const c_char) {
                         }
                         _ => NativeEvent::Failed {
                             session: Some(session),
-                            code: "screen_capture".into(),
+                            code: v["error"].as_str()?.into(),
                             message: v["error"].as_str()?.into(),
                         },
                     };
@@ -431,12 +417,13 @@ impl MacosPlatform {
         )
         .map(drop)
     }
-    pub fn show_inspector(&self, payload: InspectorPayload) -> Result<(), String> {
-        call(
+    pub fn show_inspector(&self, payload: InspectorPayload, sink: EventSink) -> Result<(), String> {
+        register(
+            sink,
+            Target::Pin(payload.entry_id.clone(), 0),
             json!({"op":"inspect","id":payload.entry_id,"payload":payload}),
-            &[],
+            None,
         )
-        .map(drop)
     }
     pub fn close_inspector(&self) {
         let _ = call(json!({"op":"dismiss"}), &[]);

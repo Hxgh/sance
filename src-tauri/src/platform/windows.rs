@@ -1,6 +1,6 @@
 use super::{
-    CaptureBackend, ClipboardPayload, ClipboardProvider, EventSink, OcrProvider, OcrResult,
-    PermissionService, PermissionState, PinWindowBackend, SecretStore,
+    CaptureBackend, ClipboardPayload, ClipboardProvider, EventSink, InspectorPayload, OcrProvider,
+    OcrResult, PermissionService, PermissionState, PinWindowBackend, SecretStore,
 };
 use crate::core::{frame::*, snap::LogicalRect};
 use ::windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -28,19 +28,6 @@ mod system;
 
 #[derive(Default)]
 pub struct WindowsPlatform;
-#[derive(Clone, Debug)]
-pub struct InspectorPayload {
-    pub entry_id: String,
-    pub anchor: LogicalRect,
-    pub ocr_text: Option<String>,
-    pub qr_payloads: Vec<String>,
-    pub translated_text: Option<String>,
-    pub translate_provider: Option<String>,
-    pub translate_error: Option<String>,
-    pub loading_ocr: bool,
-    pub loading_translate: bool,
-    pub language: String,
-}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -259,6 +246,10 @@ impl CaptureBackend for WindowsPlatform {
 }
 impl PinWindowBackend for WindowsPlatform {
     fn open_pin(&self, spec: PinSpec, sink: EventSink) -> Result<(), String> {
+        let mut spec = spec;
+        if let PinContent::Image(r) = &mut spec.content {
+            *r = r.apply_transform(spec.record.transform);
+        }
         ui(move |_| pin::open(spec, sink))
     }
     fn patch_pin(&self, id: &str, generation: u64, patch: PinPatch) -> Result<(), String> {
@@ -302,8 +293,8 @@ impl WindowsPlatform {
         let image = raster.clone();
         pin::with(id, generation, move |p| p.image(image, base_size))
     }
-    pub fn show_inspector(&self, payload: InspectorPayload) -> Result<(), String> {
-        ui(move |_| inspector::show(payload))
+    pub fn show_inspector(&self, payload: InspectorPayload, sink: EventSink) -> Result<(), String> {
+        ui(move |_| inspector::show(payload, sink))
     }
     pub fn close_inspector(&self) -> Result<(), String> {
         ui(|_| {

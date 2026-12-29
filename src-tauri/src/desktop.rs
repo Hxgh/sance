@@ -4,14 +4,40 @@ use crate::core::history::{
 };
 use crate::core::pin_state::PinRegistry;
 use crate::core::translate::{CustomTranslateKind, TranslateConfig};
+use crate::core::{
+    frame::*,
+    history::{HistoryEntry, ItemSource, LibraryEntryView},
+    pin_state::PinRecord,
+    snap::LogicalRect,
+    storage::Translation,
+    translate::{
+        TranslateEngine, TranslateRequest, config_profile_hash, detect_source_and_target,
+        translation_input_hash,
+    },
+};
 use crate::core::{media, storage::LibraryDb, translate::validate_endpoint};
 use crate::kit::hotkey::{ShortcutRuntime, ShortcutStatus};
 #[cfg(target_os = "macos")]
 use crate::kit::macos;
+use crate::kit::shell::TrayEntry;
 use crate::kit::shell::{DesktopConfig, ShellState, WindowSizeSnapshot};
 use crate::kit::update::{self, ManagerState, UpdateConfig, UpdateState};
 use crate::kit::{lifecycle, shortcuts, windows};
-use crate::platform::platform_name;
+use crate::platform::{
+    CaptureBackend, ClipboardPayload, ClipboardProvider, EventSink, InspectorPayload,
+    NativePlatform, OcrProvider, PermissionService, PermissionState, PinWindowBackend, SecretStore,
+    platform_name,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+const SECRET_KEY_ACCOUNT: &str = "translate_custom_api_key";
+type Job = Box<dyn FnOnce(&AppHandle, &DesktopCtx) + Send>;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -150,11 +176,7 @@ pub struct AppSnapshot {
     pub control_snap: bool,
     pub translate: TranslateConfig,
     pub update: UpdateState,
-}
-
-#[derive(Serialize, Clone)]
-struct ShortcutTriggerEvent {
-    action: ShortcutAction,
+    pub permissions: PermissionState,
 }
 
 pub struct DesktopCtx {
@@ -169,6 +191,15 @@ pub struct DesktopCtx {
     history: Mutex<LibraryDb>,
     pins: Mutex<PinRegistry>,
     updater: ManagerState,
+    platform: Arc<NativePlatform>,
+    translator: Arc<TranslateEngine>,
+    active_capture_session: Mutex<Option<u64>>,
+    next_session: AtomicU64,
+    pin_generations: Mutex<HashMap<String, u64>>,
+    library_revision: AtomicU64,
+    pending: Mutex<HashSet<String>>,
+    inspector: Mutex<Option<(String, u64)>>,
+    jobs: mpsc::Sender<(AppHandle, Job)>,
 }
 
 fn now_epoch_secs() -> u64 {
@@ -287,8 +318,30 @@ fn other_active_keys(ctx: &DesktopCtx, action: ShortcutAction) -> Vec<String> {
     keys
 }
 
-fn emit_shortcut_trigger(app: &AppHandle, action: ShortcutAction) {
-    let _ = app.emit("sance-shortcut", ShortcutTriggerEvent { action });
+// Serialize pin lifecycle changes off the UI thread. Native callbacks only enqueue work.
+fn enqueue(app: &AppHandle, job: impl FnOnce(&AppHandle, &DesktopCtx) + Send + 'static) {
+    let _ = app
+        .state::<DesktopCtx>()
+        .jobs
+        .send((app.clone(), Box::new(job)));
+}
+async fn submit<T: Send + 'static>(
+    app: &AppHandle,
+    job: impl FnOnce(&AppHandle, &DesktopCtx) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    enqueue(app, move |a, c| {
+        let _ = tx.send(job(a, c));
+    });
+    rx.await.map_err(|_| "host_stopped")?
+}
+fn sink(app: &AppHandle) -> EventSink {
+    let app = app.clone();
+    Arc::new(move |event| {
+        enqueue(&app, move |a, c| {
+            let _ = handle_native_event(a, c, event);
+        })
+    })
 }
 
 pub fn media_request(
@@ -375,43 +428,100 @@ pub fn setup(
         .cleanup(now, &policy, &pins.active_ids())
         .map_err(std::io::Error::other)?;
 
-    let capture_hotkey = ShortcutRuntime::new();
-    let init_cap = capture_hotkey.init(
-        app,
-        &prefs.capture_key,
-        prefs.auto,
-        CAPTURE_FALLBACKS,
-        Arc::new(|a| emit_shortcut_trigger(a, ShortcutAction::Capture)),
-    );
-    if !init_cap.active.is_empty() && init_cap.active != prefs.capture_key {
-        prefs.capture_key = init_cap.active.clone();
+    let platform = Arc::new(NativePlatform);
+    platform.cleanup_temp_drag_files();
+    prefs.translate.has_custom_key = platform
+        .read_secret(SECRET_KEY_ACCOUNT)
+        .ok()
+        .flatten()
+        .is_some_and(|s| !s.is_empty());
+    let (jobs, rx) = mpsc::channel::<(AppHandle, Job)>();
+    app.manage(DesktopCtx {
+        prefs_path,
+        prefs: Mutex::new(prefs.clone()),
+        tray_icon,
+        autostart_allowed,
+        shell: shell.clone(),
+        capture_hotkey: ShortcutRuntime::new(),
+        pin_hotkey: ShortcutRuntime::new(),
+        restore_hotkey: ShortcutRuntime::new(),
+        history: Mutex::new(history),
+        pins: Mutex::new(pins),
+        updater,
+        platform,
+        translator: Arc::new(TranslateEngine::new().map_err(std::io::Error::other)?),
+        active_capture_session: Mutex::default(),
+        next_session: AtomicU64::new(1),
+        pin_generations: Mutex::default(),
+        library_revision: AtomicU64::new(0),
+        pending: Mutex::default(),
+        inspector: Mutex::default(),
+        jobs,
+    });
+    std::thread::Builder::new()
+        .name("sance-host".into())
+        .spawn(move || {
+            for (app, job) in rx {
+                job(&app, &app.state::<DesktopCtx>());
+            }
+        })?;
+    let ctx = app.state::<DesktopCtx>();
+    for (action, key, fallbacks) in [
+        (
+            ShortcutAction::Capture,
+            &prefs.capture_key,
+            CAPTURE_FALLBACKS,
+        ),
+        (ShortcutAction::Pin, &prefs.pin_key, PIN_FALLBACKS),
+        (
+            ShortcutAction::Restore,
+            &prefs.restore_key,
+            RESTORE_FALLBACKS,
+        ),
+    ] {
+        let status = runtime_for(&ctx, action).init(
+            app,
+            key,
+            prefs.auto,
+            fallbacks,
+            Arc::new(move |a| {
+                enqueue(a, move |a, c| {
+                    let _ = shortcut(a, c, action);
+                })
+            }),
+        );
+        if !status.active.is_empty() {
+            update_pref_key(&mut ctx.prefs.lock().unwrap(), action, status.active);
+        }
     }
-
-    let pin_hotkey = ShortcutRuntime::new();
-    let init_pin = pin_hotkey.init(
-        app,
-        &prefs.pin_key,
-        prefs.auto,
-        PIN_FALLBACKS,
-        Arc::new(|a| emit_shortcut_trigger(a, ShortcutAction::Pin)),
-    );
-    if !init_pin.active.is_empty() && init_pin.active != prefs.pin_key {
-        prefs.pin_key = init_pin.active.clone();
-    }
-
-    let restore_hotkey = ShortcutRuntime::new();
-    let init_restore = restore_hotkey.init(
-        app,
-        &prefs.restore_key,
-        prefs.auto,
-        RESTORE_FALLBACKS,
-        Arc::new(|a| emit_shortcut_trigger(a, ShortcutAction::Restore)),
-    );
-    if !init_restore.active.is_empty() && init_restore.active != prefs.restore_key {
-        prefs.restore_key = init_restore.active.clone();
-    }
-
-    save_prefs(&prefs_path, &prefs);
+    save_prefs(&ctx.prefs_path, &ctx.prefs.lock().unwrap());
+    app.on_menu_event(|app, event| {
+        let menu = event.id().as_ref();
+        if let Some(id) = menu.strip_prefix("sance:recent:") {
+            let id = id.to_owned();
+            enqueue(app, move |a, c| {
+                let _ = pin_existing(a, c, &id);
+            });
+        } else if menu == "sance:restore-interactive" {
+            enqueue(app, |a, c| {
+                restore_interactive(a, c);
+            });
+        }
+    });
+    refresh_tray(app, &ctx);
+    let timer = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            enqueue(&timer, |a, c| {
+                if cleanup(c, false).is_ok_and(|n| n > 0) {
+                    changed(a, c);
+                }
+            });
+        }
+    });
 
     let explicit_open = !autostart_launch;
     if lifecycle::show_on_launch(autostart_launch, prefs.tray, explicit_open) {
@@ -429,19 +539,6 @@ pub fn setup(
         });
     }
 
-    app.manage(DesktopCtx {
-        prefs_path,
-        prefs: Mutex::new(prefs),
-        tray_icon,
-        autostart_allowed,
-        shell,
-        capture_hotkey,
-        pin_hotkey,
-        restore_hotkey,
-        history: Mutex::new(history),
-        pins: Mutex::new(pins),
-        updater,
-    });
     Ok(())
 }
 
@@ -476,6 +573,7 @@ async fn make_snapshot(app: &AppHandle, ctx: &DesktopCtx) -> AppSnapshot {
             max_mb: prefs.max_mb,
         },
         control_snap: prefs.control_snap,
+        permissions: ctx.platform.permissions(),
         translate: prefs.translate,
         update,
     }
@@ -527,6 +625,7 @@ pub async fn set_tray(
         guard.tray = enabled;
         save_prefs(&ctx.prefs_path, &guard);
     }
+    refresh_tray(&app, &ctx);
     Ok(make_snapshot(&app, &ctx).await)
 }
 
@@ -574,6 +673,7 @@ pub async fn set_language(
     }
     ctx.shell
         .update_tray_labels(&app, show_txt, quit_txt, Some(tip_txt));
+    refresh_tray(&app, &ctx);
     Ok(())
 }
 
@@ -722,69 +822,950 @@ pub async fn set_retention(
 ) -> Result<AppSnapshot, String> {
     let normalized_days = days.filter(|d| *d > 0);
     let normalized_mb = max_mb.clamp(50, 10_240);
-    let policy = {
-        let mut guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut guard = ctx.prefs.lock().unwrap();
         guard.retention_days = normalized_days;
         guard.max_mb = normalized_mb;
         save_prefs(&ctx.prefs_path, &guard);
-        retention_policy_from(&guard)
-    };
-    {
-        let mut pins = ctx.pins.lock().unwrap_or_else(|e| e.into_inner());
-        let history = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
-        for id in history.cleanup(now_epoch_secs(), &policy, &pins.active_ids())? {
-            pins.remove_closed_id(&id)
-        }
     }
+    submit(&app, |a, c| {
+        cleanup(c, false)?;
+        changed(a, c);
+        Ok(())
+    })
+    .await?;
     Ok(make_snapshot(&app, &ctx).await)
 }
-
-#[tauri::command]
-pub fn toggle_saved(ctx: State<'_, DesktopCtx>, id: String) -> Result<LibrarySnapshot, String> {
-    let policy = {
-        let guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        retention_policy_from(&guard)
-    };
-    ctx.history
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .toggle_saved(&id, now_epoch_secs(), &policy)?;
-    library_snapshot(&ctx, LibraryFilter::All, "")
-}
-
-#[tauri::command]
-pub fn delete_entry(ctx: State<'_, DesktopCtx>, id: String) -> Result<LibrarySnapshot, String> {
-    {
-        let mut pins = ctx.pins.lock().unwrap_or_else(|e| e.into_inner());
-        ctx.history
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .delete_entry(&id)?;
-        pins.forget(&id);
+fn tray_entries(lang: &str, recent: &[HistoryEntry], through: usize) -> Vec<TrayEntry> {
+    let zh = lang.starts_with("zh");
+    let mut extras = Vec::new();
+    if !recent.is_empty() {
+        let items = recent
+            .iter()
+            .take(8)
+            .map(|e| {
+                let label = match e.source {
+                    ItemSource::ClipboardText => if zh { "纯文本" } else { "Plain text" }.into(),
+                    ItemSource::ClipboardColor => e
+                        .payload
+                        .as_deref()
+                        .and_then(parse_clipboard_color)
+                        .map(format_hex)
+                        .unwrap_or_default(),
+                    _ => {
+                        let size = format!("{}×{}", e.width, e.height);
+                        if let Some(app) = &e.source_app {
+                            format!("{} · {size}", app.chars().take(30).collect::<String>())
+                        } else {
+                            size
+                        }
+                    }
+                };
+                TrayEntry::Item {
+                    id: format!("sance:recent:{}", e.id),
+                    label,
+                    enabled: true,
+                }
+            })
+            .collect();
+        extras.push(TrayEntry::Submenu {
+            id: "sance:recent".into(),
+            label: if zh { "最近项目" } else { "Recent" }.into(),
+            items,
+        });
     }
-    library_snapshot(&ctx, LibraryFilter::All, "")
+    if through > 0 {
+        extras.push(TrayEntry::Item {
+            id: "sance:restore-interactive".into(),
+            label: if zh {
+                "恢复所有贴图交互"
+            } else {
+                "Restore pin interaction"
+            }
+            .into(),
+            enabled: true,
+        });
+    }
+    extras
 }
-
-#[tauri::command]
-pub fn clear_unpinned_unsaved(ctx: State<'_, DesktopCtx>) -> Result<usize, String> {
-    let mut pins = ctx.pins.lock().unwrap_or_else(|e| e.into_inner());
-    let removed = ctx
+fn refresh_tray(app: &AppHandle, c: &DesktopCtx) {
+    let lang = {
+        let p = c.prefs.lock().unwrap();
+        if !p.tray {
+            return;
+        }
+        p.language.clone()
+    };
+    let recent = c
         .history
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear_unpinned_unsaved(&pins.active_ids())?;
+        .unwrap()
+        .recent_entries(8)
+        .unwrap_or_default();
+    let count = c.pins.lock().unwrap().click_through_count();
+    let _ = c
+        .shell
+        .update_tray_extras(app, &tray_entries(&lang, &recent, count));
+}
+fn emit_library_changed(app: &AppHandle, c: &DesktopCtx) {
+    let rev = c.library_revision.fetch_add(1, Ordering::Relaxed) + 1;
+    if app.get_webview_window("main").is_some() {
+        let _ = app.emit_to("main", "sance-library-changed", rev);
+    }
+}
+fn changed(app: &AppHandle, c: &DesktopCtx) {
+    refresh_tray(app, c);
+    emit_library_changed(app, c);
+}
+fn policy(c: &DesktopCtx) -> RetentionPolicy {
+    retention_policy_from(&c.prefs.lock().unwrap())
+}
+fn cleanup(c: &DesktopCtx, clear: bool) -> Result<usize, String> {
+    let active = c.pins.lock().unwrap().active_ids();
+    let policy = policy(c);
+    let removed = {
+        let db = c.history.lock().unwrap();
+        if clear {
+            db.clear_unpinned_unsaved(&active)?
+        } else {
+            db.cleanup(now_epoch_secs(), &policy, &active)?
+        }
+    };
     for id in &removed {
-        pins.remove_closed_id(id)
+        c.pins.lock().unwrap().remove_closed_id(id);
+        dismiss(c, id);
     }
     Ok(removed.len())
 }
+fn entry(c: &DesktopCtx, id: &str) -> Result<HistoryEntry, String> {
+    c.history
+        .lock()
+        .unwrap()
+        .get_entry(id)?
+        .ok_or_else(|| "entry_not_found".into())
+}
+fn view(c: &DesktopCtx, id: &str) -> Result<LibraryEntryView, String> {
+    let mut entry = entry(c, id)?;
+    let pins = c.pins.lock().unwrap();
+    let pin = pins.get(id);
+    entry.click_through = pin.is_some_and(|p| p.click_through);
+    Ok(LibraryEntryView {
+        entry,
+        is_pinned: pin.is_some(),
+    })
+}
+fn original(c: &DesktopCtx, id: &str) -> Result<Raster, String> {
+    // Use the same ID and symlink checks as the gallery protocol.
+    let req = tauri::http::Request::builder()
+        .uri(format!("sance-media://localhost/original-{id}.png"))
+        .body(vec![])
+        .map_err(|_| "invalid_id")?;
+    let res = media::handle(&c.history.lock().unwrap(), &req);
+    if !res.status().is_success() {
+        return Err("image_not_found".into());
+    }
+    Raster::from_png_bytes(res.body())
+}
+fn content(c: &DesktopCtx, e: &HistoryEntry) -> Result<PinContent, String> {
+    Ok(match e.source {
+        ItemSource::ClipboardText => PinContent::Text(e.payload.clone().ok_or("missing_text")?),
+        ItemSource::ClipboardColor => PinContent::Color(
+            e.payload
+                .as_deref()
+                .and_then(parse_clipboard_color)
+                .ok_or("invalid_color")?,
+        ),
+        _ => PinContent::Image(original(c, &e.id)?),
+    })
+}
+fn copy(c: &DesktopCtx, id: &str) -> Result<(), String> {
+    let e = entry(c, id)?;
+    c.platform.write_clipboard(&match content(c, &e)? {
+        PinContent::Image(r) => ClipboardPayload::Image(r.apply_transform(e.transform)),
+        PinContent::Color(v) => ClipboardPayload::Color(v),
+        PinContent::Text(v) => ClipboardPayload::Text(v),
+    })
+}
+fn save_as(c: &DesktopCtx, id: &str) -> Result<bool, String> {
+    let e = entry(c, id)?;
+    let png = original(c, id)?
+        .apply_transform(e.transform)
+        .to_png_bytes()?;
+    c.platform.save_png_dialog("Sance.png", &png)
+}
+fn create(
+    c: &DesktopCtx,
+    data: ClipboardPayload,
+    rect: Option<LogicalRect>,
+    source_app: Option<String>,
+) -> Result<(HistoryEntry, PinContent), String> {
+    let mut png = None;
+    let mut thumb = None;
+    let (source, payload, content, width, height) = match data {
+        ClipboardPayload::Image(r) => {
+            png = Some(r.to_png_bytes()?);
+            thumb = Some(r.make_thumbnail_png(320)?);
+            (
+                if rect.is_some() {
+                    ItemSource::Capture
+                } else {
+                    ItemSource::ClipboardImage
+                },
+                None,
+                PinContent::Image(r.clone()),
+                r.width,
+                r.height,
+            )
+        }
+        ClipboardPayload::Text(t) => (
+            ItemSource::ClipboardText,
+            Some(t.clone()),
+            PinContent::Text(t),
+            320,
+            180,
+        ),
+        ClipboardPayload::Color(v) => (
+            ItemSource::ClipboardColor,
+            Some(format_hex(v)),
+            PinContent::Color(v),
+            180,
+            120,
+        ),
+    };
+    let e = HistoryEntry {
+        id: new_entry_id(),
+        created_at: now_epoch_secs(),
+        closed_at: None,
+        expires_at: None,
+        is_saved: false,
+        source,
+        source_app,
+        file_size: (png.as_ref().map_or(0, Vec::len)
+            + thumb.as_ref().map_or(0, Vec::len)
+            + payload.as_ref().map_or(0, String::len)) as u64,
+        width,
+        height,
+        payload,
+        qr_payloads: vec![],
+        ocr_transform_key: None,
+        display_key: None,
+        base_width: Some(rect.map_or(width as f64, |r| r.width)),
+        base_height: Some(rect.map_or(height as f64, |r| r.height)),
+        click_through: false,
+        translate_target_lang: None,
+        opacity: 1.,
+        ocr_text: None,
+        translated_text: None,
+        translate_provider: None,
+        transform: Default::default(),
+        last_x: rect.map(|r| r.x),
+        last_y: rect.map(|r| r.y),
+        last_scale: Some(1.),
+        thumb_path: None,
+    };
+    c.history
+        .lock()
+        .unwrap()
+        .insert_entry(&e, png.as_deref(), thumb.as_deref())?;
+    Ok((e, content))
+}
+fn base(e: &HistoryEntry) -> (f64, f64) {
+    let w = e.base_width.unwrap_or(e.width as f64);
+    let h = e.base_height.unwrap_or(e.height as f64);
+    if e.transform.rotation % 180 == 90 {
+        (h, w)
+    } else {
+        (w, h)
+    }
+}
+fn record(pins: &PinRegistry, e: &HistoryEntry) -> PinRecord {
+    let (x, y) = pins.next_staggered_origin(e.last_x.unwrap_or(96.), e.last_y.unwrap_or(96.));
+    PinRecord {
+        history_id: e.id.clone(),
+        x,
+        y,
+        scale: e.last_scale.unwrap_or(1.),
+        opacity: e.opacity,
+        click_through: false,
+        transform: e.transform,
+    }
+}
+fn persist(db: &LibraryDb, p: &PinRecord, e: &HistoryEntry) -> Result<(), String> {
+    db.update_pin_geometry(
+        &e.id,
+        (p.x, p.y),
+        p.scale,
+        p.opacity,
+        e.display_key.as_deref(),
+        (
+            e.base_width.unwrap_or(e.width as f64),
+            e.base_height.unwrap_or(e.height as f64),
+        ),
+    )?;
+    db.update_transform(&e.id, p.transform)?;
+    db.update_click_through(&e.id, p.click_through)?;
+    Ok(())
+}
+fn generation(c: &DesktopCtx, id: &str) -> Option<u64> {
+    c.pin_generations.lock().unwrap().get(id).copied()
+}
+fn open(
+    app: &AppHandle,
+    c: &DesktopCtx,
+    e: &HistoryEntry,
+    p: PinRecord,
+    content: PinContent,
+) -> Result<(), String> {
+    let generation = c.next_session.fetch_add(1, Ordering::Relaxed);
+    let language = c.prefs.lock().unwrap().language.clone();
+    c.platform.open_pin(
+        PinSpec {
+            record: p.clone(),
+            content,
+            base_size: base(e),
+            saved: e.is_saved,
+            language,
+            generation,
+        },
+        sink(app),
+    )?;
+    let result = {
+        let db = c.history.lock().unwrap();
+        persist(&db, &p, e).and_then(|_| db.mark_open(&e.id))
+    };
+    if !matches!(result, Ok(true)) {
+        let _ = c.platform.close_pin(&e.id, generation);
+        return Err(result.err().unwrap_or_else(|| "entry_not_found".into()));
+    }
+    c.pins.lock().unwrap().insert(p);
+    c.pin_generations
+        .lock()
+        .unwrap()
+        .insert(e.id.clone(), generation);
+    Ok(())
+}
+fn through(c: &DesktopCtx, id: &str, g: u64, enabled: bool) -> Result<(), String> {
+    c.platform.patch_pin(
+        id,
+        g,
+        PinPatch {
+            click_through: Some(enabled),
+            ..Default::default()
+        },
+    )?;
+    c.pins.lock().unwrap().set_click_through(id, enabled);
+    c.history
+        .lock()
+        .unwrap()
+        .update_click_through(id, enabled)?;
+    Ok(())
+}
+fn restore_interactive(app: &AppHandle, c: &DesktopCtx) -> usize {
+    let ids = c.pins.lock().unwrap().click_through_ids();
+    let n = ids
+        .iter()
+        .filter(|id| generation(c, id).is_some_and(|g| through(c, id, g, false).is_ok()))
+        .count();
+    if n > 0 {
+        changed(app, c);
+    }
+    n
+}
+fn pin_existing(app: &AppHandle, c: &DesktopCtx, id: &str) -> Result<(), String> {
+    if let Some(g) = generation(c, id) {
+        if c.pins
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|p| p.click_through)
+        {
+            through(c, id, g, false)?;
+        }
+        c.platform.bring_pin_to_front(id, g)?;
+    } else {
+        let e = entry(c, id)?;
+        let p = record(&c.pins.lock().unwrap(), &e);
+        open(app, c, &e, p, content(c, &e)?)?;
+    }
+    changed(app, c);
+    Ok(())
+}
+fn take_closed(pins: &mut PinRegistry) -> Option<PinRecord> {
+    // pop_recently_closed optimistically activates; commit only after native open succeeds.
+    let mut p = pins.pop_recently_closed()?;
+    pins.forget(&p.history_id);
+    p.click_through = false;
+    Some(p)
+}
+fn finish_capture(c: &DesktopCtx, session: u64) -> bool {
+    let mut current = c.active_capture_session.lock().unwrap();
+    current.take_if(|s| *s == session).is_some()
+}
+fn shortcut(app: &AppHandle, c: &DesktopCtx, action: ShortcutAction) -> Result<(), String> {
+    match action {
+        ShortcutAction::Capture => {
+            let session = c.next_session.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut active = c.active_capture_session.lock().unwrap();
+                if active.is_some() {
+                    return Ok(());
+                }
+                *active = Some(session);
+            }
+            let snap = c.prefs.lock().unwrap().control_snap;
+            if let Err(code) = c.platform.start_capture(session, snap, sink(app)) {
+                finish_capture(c, session);
+                if code == "permission_denied:screen_capture" {
+                    let _ = c.shell.open_or_focus(app);
+                }
+                return Err(code);
+            }
+        }
+        ShortcutAction::Pin => {
+            let session = *c.active_capture_session.lock().unwrap();
+            if session.is_some_and(|s| c.platform.commit_active_capture_as_pin(s)) {
+                return Ok(());
+            }
+            if let Some(data) = c.platform.read_clipboard()? {
+                let (e, content) = create(c, data, None, None)?;
+                let p = record(&c.pins.lock().unwrap(), &e);
+                let result = open(app, c, &e, p, content);
+                if result.is_err() {
+                    mark_closed(c, &e.id)?;
+                }
+                cleanup(c, false)?;
+                changed(app, c);
+                result?;
+            }
+        }
+        ShortcutAction::Restore => loop {
+            let Some(p) = take_closed(&mut c.pins.lock().unwrap()) else {
+                break;
+            };
+            let Some(e) = c.history.lock().unwrap().get_entry(&p.history_id)? else {
+                continue;
+            };
+            open(app, c, &e, p, content(c, &e)?)?;
+            changed(app, c);
+            break;
+        },
+    }
+    Ok(())
+}
+fn mark_closed(c: &DesktopCtx, id: &str) -> Result<(), String> {
+    let policy = policy(c);
+    c.history
+        .lock()
+        .unwrap()
+        .mark_closed(id, now_epoch_secs(), &policy)?;
+    Ok(())
+}
+fn handle_native_event(app: &AppHandle, c: &DesktopCtx, event: NativeEvent) -> Result<(), String> {
+    match event {
+        NativeEvent::CaptureCommitted {
+            session,
+            rect,
+            action,
+            source_app,
+            raster,
+        } => {
+            if !finish_capture(c, session) {
+                return Ok(());
+            }
+            let data = ClipboardPayload::Image(raster);
+            let (e, content) = create(c, data.clone(), Some(rect), source_app)?;
+            if matches!(action, CaptureAction::Copy | CaptureAction::PinAndCopy) {
+                let _ = c.platform.write_clipboard(&data);
+            }
+            if matches!(action, CaptureAction::PinAndCopy) {
+                let p = PinRecord::new(e.id.clone(), rect.x, rect.y);
+                if open(app, c, &e, p, content).is_err() {
+                    mark_closed(c, &e.id)?;
+                }
+            } else {
+                mark_closed(c, &e.id)?;
+                match action {
+                    CaptureAction::Ocr => inspect(app, c, &e, rect, PinEvent::Ocr)?,
+                    CaptureAction::Save => {
+                        let platform = c.platform.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            if let PinContent::Image(r) = content
+                                && let Ok(bytes) = r.to_png_bytes()
+                            {
+                                let _ = platform.save_png_dialog("Sance.png", &bytes);
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            cleanup(c, false)?;
+            changed(app, c);
+        }
+        NativeEvent::CaptureCancelled { session }
+        | NativeEvent::CaptureColorCopied { session, .. } => {
+            finish_capture(c, session);
+        }
+        NativeEvent::Failed { session, code, .. } => {
+            if session.is_some_and(|s| finish_capture(c, s))
+                && code == "permission_denied:screen_capture"
+            {
+                let _ = c.shell.open_or_focus(app);
+            }
+        }
+        NativeEvent::Pin {
+            id,
+            generation,
+            event,
+        } => pin_event(app, c, &id, generation, event)?,
+        NativeEvent::PinClosed { id, generation } if generation != 0 => {
+            pin_event(app, c, &id, generation, PinEvent::Close)?
+        }
+        _ => {}
+    }
+    Ok(())
+}
+fn save_flag(
+    app: &AppHandle,
+    c: &DesktopCtx,
+    id: &str,
+    wanted: Option<bool>,
+) -> Result<(), String> {
+    let policy = policy(c);
+    let saved = {
+        let db = c.history.lock().unwrap();
+        let current = db.get_entry(id)?.ok_or("entry_not_found")?.is_saved;
+        if wanted == Some(current) {
+            current
+        } else {
+            db.toggle_saved(id, now_epoch_secs(), &policy)?
+                .ok_or("entry_not_found")?
+        }
+    };
+    if let Some(g) = generation(c, id) {
+        let _ = c.platform.patch_pin(
+            id,
+            g,
+            PinPatch {
+                saved: Some(saved),
+                ..Default::default()
+            },
+        );
+    }
+    changed(app, c);
+    Ok(())
+}
+fn schedule_flush(app: &AppHandle, c: &DesktopCtx, id: &str) {
+    if !c.pending.lock().unwrap().insert(id.into()) {
+        return;
+    }
+    let app = app.clone();
+    let id = id.to_owned();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        enqueue(&app, move |_, c| {
+            c.pending.lock().unwrap().remove(&id);
+            let p = c.pins.lock().unwrap().get(&id).cloned();
+            if let Some(p) = p
+                && let Ok(e) = entry(c, &id)
+            {
+                let _ = persist(&c.history.lock().unwrap(), &p, &e);
+            }
+        });
+    });
+}
+fn pin_event(
+    app: &AppHandle,
+    c: &DesktopCtx,
+    id: &str,
+    g: u64,
+    event: PinEvent,
+) -> Result<(), String> {
+    if g == 0 {
+        if !matches!(event, PinEvent::Translate | PinEvent::RetryTranslation) {
+            return Ok(());
+        }
+    } else if generation(c, id) != Some(g) {
+        return Ok(());
+    }
+    if matches!(
+        event,
+        PinEvent::Move { .. } | PinEvent::Resize { .. } | PinEvent::Opacity(_)
+    ) {
+        {
+            let mut pins = c.pins.lock().unwrap();
+            let p = pins.get_mut(id).ok_or("pin_not_found")?;
+            match event {
+                PinEvent::Move { x, y } => (p.x, p.y) = (x, y),
+                PinEvent::Resize { scale } => p.scale = scale,
+                PinEvent::Opacity(v) => p.opacity = v,
+                _ => unreachable!(),
+            }
+        }
+        schedule_flush(app, c, id);
+        return Ok(());
+    }
+    let mut e = entry(c, id)?;
+    let pin = c.pins.lock().unwrap().get(id).cloned();
+    match event {
+        PinEvent::Keep(saved) => save_flag(app, c, id, Some(saved))?,
+        PinEvent::ClickThrough(enabled) => {
+            through(c, id, g, enabled)?;
+            changed(app, c);
+        }
+        PinEvent::Ocr | PinEvent::Translate | PinEvent::RetryTranslation => {
+            let p = pin.unwrap_or_else(|| record(&PinRegistry::default(), &e));
+            let (w, h) = base(&e);
+            inspect(
+                app,
+                c,
+                &e,
+                LogicalRect {
+                    x: p.x,
+                    y: p.y,
+                    width: w * p.scale,
+                    height: h * p.scale,
+                },
+                event,
+            )?;
+        }
+        PinEvent::Copy => copy(c, id)?,
+        PinEvent::SaveAs => {
+            let app = app.clone();
+            let id = id.to_owned();
+            tauri::async_runtime::spawn_blocking(move || save_as(&app.state::<DesktopCtx>(), &id));
+        }
+        PinEvent::Transform(t) => {
+            e.transform = t;
+            let r = original(c, id)?.apply_transform(t);
+            c.platform.update_pin_image(id, g, &r, base(&e))?;
+            c.pins.lock().unwrap().update_transform(id, t);
+            c.history.lock().unwrap().update_transform(id, t)?;
+            dismiss(c, id);
+            changed(app, c);
+        }
+        PinEvent::Close => {
+            let p = pin.ok_or("pin_not_found")?;
+            persist(&c.history.lock().unwrap(), &p, &e)?;
+            mark_closed(c, id)?;
+            c.pins.lock().unwrap().close(id);
+            c.pin_generations.lock().unwrap().remove(id);
+            let _ = c.platform.close_pin(id, g);
+            dismiss(c, id);
+            cleanup(c, false)?;
+            changed(app, c);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+fn dismiss(c: &DesktopCtx, id: &str) {
+    let closed = c.inspector.lock().unwrap().take_if(|(key, _)| key == id);
+    if closed.is_some() {
+        #[cfg(windows)]
+        let _ = c.platform.close_inspector();
+        #[cfg(target_os = "macos")]
+        c.platform.close_inspector();
+    }
+}
+fn text_for(e: &HistoryEntry) -> Option<String> {
+    if e.source == ItemSource::ClipboardText {
+        e.payload.clone()
+    } else {
+        e.ocr_text.clone()
+    }
+}
+async fn ocr(app: &AppHandle, id: &str) -> Result<HistoryEntry, String> {
+    let c = app.state::<DesktopCtx>();
+    let e = entry(&c, id)?;
+    let key = serde_json::to_string(&e.transform).map_err(|e| e.to_string())?;
+    if e.source == ItemSource::ClipboardText
+        || (e.ocr_transform_key.as_ref() == Some(&key) && e.ocr_text.is_some())
+    {
+        return Ok(e);
+    }
+    let worker = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let c = worker.state::<DesktopCtx>();
+        let image = original(&c, &e.id)?.apply_transform(e.transform);
+        c.platform.recognize(&image, &[])
+    })
+    .await
+    .map_err(|_| "ocr_failed")??;
+    {
+        let db = c.history.lock().unwrap();
+        if db
+            .get_entry(id)?
+            .is_none_or(|current| current.transform != e.transform)
+        {
+            return Err("stale_entry".into());
+        }
+        db.update_ocr(id, &result.text, &result.qr_payloads, &key)?;
+    }
+    emit_library_changed(app, &c);
+    entry(&c, id)
+}
+async fn translate(app: &AppHandle, id: &str, exclude: Option<String>) -> Result<(), String> {
+    let e = ocr(app, id).await?;
+    let text = text_for(&e)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("no_text")?;
+    let c = app.state::<DesktopCtx>();
+    let (cfg, lang) = {
+        let p = c.prefs.lock().unwrap();
+        (p.translate.clone(), p.language.clone())
+    };
+    let (source, target_lang) = detect_source_and_target(&text, &cfg.target_lang, &lang);
+    let input_hash = translation_input_hash(&text);
+    let profile = config_profile_hash(&cfg);
+    let cached = if exclude.is_none() {
+        c.history
+            .lock()
+            .unwrap()
+            .get_cached_translation(id, &input_hash, &target_lang, &profile)?
+    } else {
+        None
+    };
+    let mut translation = if let Some(t) = cached {
+        t
+    } else {
+        let key = if cfg.has_custom_key && cfg.custom_kind != CustomTranslateKind::None {
+            c.platform.read_secret(SECRET_KEY_ACCOUNT)?
+        } else {
+            None
+        };
+        let req = TranslateRequest {
+            text: text.clone(),
+            source_lang: Some(source),
+            target_lang: target_lang.clone(),
+        };
+        let result = c
+            .translator
+            .translate(&cfg, &req, key.as_deref(), exclude.as_slice())
+            .await?;
+        Translation {
+            input_hash,
+            target_lang,
+            profile,
+            provider: result.provider,
+            translated_text: result.text,
+            created_at: 0,
+        }
+    };
+    translation.created_at = now_epoch_secs();
+    {
+        let db = c.history.lock().unwrap();
+        let current = db.get_entry(id)?.ok_or("entry_not_found")?;
+        if current.transform != e.transform || text_for(&current).as_ref() != Some(&text) {
+            return Err("stale_entry".into());
+        }
+        db.save_translation(id, &translation)?;
+    }
+    emit_library_changed(app, &c);
+    Ok(())
+}
+fn inspect(
+    app: &AppHandle,
+    c: &DesktopCtx,
+    e: &HistoryEntry,
+    anchor: LogicalRect,
+    event: PinEvent,
+) -> Result<(), String> {
+    let token = c.next_session.fetch_add(1, Ordering::Relaxed);
+    let id = e.id.clone();
+    *c.inspector.lock().unwrap() = Some((id.clone(), token));
+    let translate_requested = !matches!(event, PinEvent::Ocr);
+    let exclude = if matches!(event, PinEvent::RetryTranslation) {
+        e.translate_provider.clone()
+    } else {
+        None
+    };
+    let dispatcher = app.clone();
+    let callback: EventSink = Arc::new(move |event| {
+        if let NativeEvent::Pin {
+            id,
+            generation: 0,
+            event,
+        } = event
+        {
+            enqueue(&dispatcher, move |app, c| {
+                if c.inspector.lock().unwrap().as_ref() != Some(&(id.clone(), token)) {
+                    return;
+                }
+                if matches!(event, PinEvent::Close) {
+                    *c.inspector.lock().unwrap() = None;
+                } else {
+                    let _ = pin_event(app, c, &id, 0, event);
+                }
+            });
+        }
+    });
+    let mut payload = InspectorPayload {
+        entry_id: id.clone(),
+        anchor,
+        ocr_text: text_for(e),
+        qr_payloads: e.qr_payloads.clone(),
+        translated_text: e.translated_text.clone(),
+        translate_provider: e.translate_provider.clone(),
+        translate_error: None,
+        loading_ocr: !translate_requested || text_for(e).is_none(),
+        loading_translate: translate_requested,
+        language: c.prefs.lock().unwrap().language.clone(),
+    };
+    c.platform
+        .show_inspector(payload.clone(), callback.clone())?;
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = if translate_requested {
+            translate(&app, &id, exclude).await
+        } else {
+            ocr(&app, &id).await.map(drop)
+        };
+        enqueue(&app, move |_, c| {
+            if c.inspector.lock().unwrap().as_ref() != Some(&(id.clone(), token)) {
+                return;
+            }
+            let Ok(e) = entry(c, &id) else { return };
+            payload.loading_ocr = false;
+            payload.loading_translate = false;
+            payload.ocr_text = text_for(&e);
+            payload.qr_payloads = e.qr_payloads;
+            payload.translated_text = e.translated_text;
+            payload.translate_provider = e.translate_provider;
+            if result.is_err() {
+                payload.translate_error = Some(
+                    match (payload.language.starts_with("zh"), translate_requested) {
+                        (true, true) => "翻译暂不可用",
+                        (false, true) => "Translation unavailable",
+                        (true, false) => "识别失败",
+                        (false, false) => "Recognition failed",
+                    }
+                    .into(),
+                );
+            }
+            let _ = c.platform.show_inspector(payload, callback);
+        });
+    });
+    Ok(())
+}
 
 #[tauri::command]
-pub fn restore_all_interactive(ctx: State<'_, DesktopCtx>) -> usize {
-    ctx.pins
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .restore_all_interactive()
+pub async fn trigger_capture(app: AppHandle) -> Result<(), String> {
+    submit(&app, |a, c| shortcut(a, c, ShortcutAction::Capture)).await
+}
+#[tauri::command]
+pub async fn pin_entry(app: AppHandle, id: String) -> Result<LibrarySnapshot, String> {
+    submit(&app, move |a, c| {
+        pin_existing(a, c, &id)?;
+        library_snapshot(c, LibraryFilter::All, "")
+    })
+    .await
+}
+#[tauri::command]
+pub async fn toggle_saved(app: AppHandle, id: String) -> Result<LibrarySnapshot, String> {
+    submit(&app, move |a, c| {
+        save_flag(a, c, &id, None)?;
+        library_snapshot(c, LibraryFilter::All, "")
+    })
+    .await
+}
+#[tauri::command]
+pub async fn delete_entry(app: AppHandle, id: String) -> Result<LibrarySnapshot, String> {
+    submit(&app, move |a, c| {
+        if let Some(g) = generation(c, &id) {
+            c.platform.close_pin(&id, g)?;
+        }
+        c.history.lock().unwrap().delete_entry(&id)?;
+        c.pin_generations.lock().unwrap().remove(&id);
+        c.pins.lock().unwrap().forget(&id);
+        dismiss(c, &id);
+        changed(a, c);
+        library_snapshot(c, LibraryFilter::All, "")
+    })
+    .await
+}
+#[tauri::command]
+pub async fn clear_unpinned_unsaved(app: AppHandle) -> Result<usize, String> {
+    submit(&app, |a, c| {
+        let n = cleanup(c, true)?;
+        changed(a, c);
+        Ok(n)
+    })
+    .await
+}
+#[tauri::command]
+pub async fn restore_all_interactive(app: AppHandle) -> Result<usize, String> {
+    submit(&app, |a, c| Ok(restore_interactive(a, c))).await
+}
+#[tauri::command]
+pub async fn copy_entry_image(app: AppHandle, id: String) -> Result<(), String> {
+    submit(&app, move |_, c| copy(c, &id)).await
+}
+#[tauri::command]
+pub async fn save_entry_as(app: AppHandle, id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || save_as(&app.state::<DesktopCtx>(), &id))
+        .await
+        .map_err(|_| "save_failed")?
+}
+#[tauri::command]
+pub async fn run_entry_ocr(app: AppHandle, id: String) -> Result<LibraryEntryView, String> {
+    ocr(&app, &id).await?;
+    view(&app.state::<DesktopCtx>(), &id)
+}
+#[tauri::command]
+pub async fn translate_entry(
+    app: AppHandle,
+    id: String,
+    exclude_provider: Option<String>,
+) -> Result<LibraryEntryView, String> {
+    translate(&app, &id, exclude_provider).await?;
+    view(&app.state::<DesktopCtx>(), &id)
+}
+#[tauri::command]
+pub async fn request_screen_capture_permission(
+    app: AppHandle,
+    ctx: State<'_, DesktopCtx>,
+) -> Result<AppSnapshot, String> {
+    ctx.platform.request_screen_capture()?;
+    Ok(make_snapshot(&app, &ctx).await)
+}
+#[tauri::command]
+pub async fn request_accessibility_permission(
+    app: AppHandle,
+    ctx: State<'_, DesktopCtx>,
+) -> Result<AppSnapshot, String> {
+    ctx.platform.request_accessibility()?;
+    Ok(make_snapshot(&app, &ctx).await)
+}
+#[tauri::command]
+pub async fn open_system_settings(ctx: State<'_, DesktopCtx>, pane: String) -> Result<(), String> {
+    if !matches!(pane.as_str(), "screen_capture" | "accessibility") {
+        return Err("invalid_pane".into());
+    }
+    ctx.platform.open_system_settings(&pane)
+}
+#[tauri::command]
+pub async fn set_translate_api_key(
+    app: AppHandle,
+    ctx: State<'_, DesktopCtx>,
+    api_key: String,
+) -> Result<AppSnapshot, String> {
+    let key = api_key.trim();
+    ctx.platform
+        .write_secret(SECRET_KEY_ACCOUNT, (!key.is_empty()).then_some(key))?;
+    {
+        let mut prefs = ctx.prefs.lock().unwrap();
+        prefs.translate.has_custom_key = !key.is_empty();
+        save_prefs(&ctx.prefs_path, &prefs);
+    }
+    Ok(make_snapshot(&app, &ctx).await)
+}
+fn endpoint(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        Ok(String::new())
+    } else {
+        validate_endpoint(raw)
+    }
 }
 
 #[tauri::command]
@@ -808,17 +1789,18 @@ pub async fn set_translate_config(
     free_chain_enabled: bool,
     custom_kind: CustomTranslateKind,
     custom_endpoint: String,
+    libre_endpoint: String,
+    target_lang: String,
 ) -> Result<AppSnapshot, String> {
-    let endpoint = if custom_endpoint.trim().is_empty() {
-        String::new()
-    } else {
-        validate_endpoint(&custom_endpoint)?
-    };
+    let custom = endpoint(&custom_endpoint)?;
+    let libre = endpoint(&libre_endpoint)?;
     {
-        let mut guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = ctx.prefs.lock().unwrap();
         guard.translate.free_chain_enabled = free_chain_enabled;
         guard.translate.custom_kind = custom_kind;
-        guard.translate.custom_endpoint = endpoint;
+        guard.translate.custom_endpoint = custom;
+        guard.translate.libre_endpoint = libre;
+        guard.translate.target_lang = target_lang.trim().into();
         save_prefs(&ctx.prefs_path, &guard);
     }
     Ok(make_snapshot(&app, &ctx).await)
@@ -868,4 +1850,100 @@ pub async fn install_update(
     ctx: State<'_, DesktopCtx>,
 ) -> Result<UpdateState, String> {
     update::install_update(&app, &ctx.updater).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::history::tests::sample;
+
+    #[test]
+    fn tray_is_localized_and_never_previews_text() {
+        assert!(tray_entries("en", &[], 0).is_empty());
+        let mut image = sample("image", 1, 10);
+        image.ocr_text = Some("sensitive OCR".into());
+        let mut text = sample("text", 1, 10);
+        text.source = ItemSource::ClipboardText;
+        text.payload = Some("private clipboard".into());
+        let mut color = sample("color", 1, 10);
+        color.source = ItemSource::ClipboardColor;
+        color.payload = Some("#1F2937".into());
+        let mut recent = vec![image.clone(), text, color];
+        recent.extend(vec![image; 8]);
+        for (lang, title, plain) in [
+            ("zh-CN", "最近项目", "纯文本"),
+            ("en", "Recent", "Plain text"),
+        ] {
+            let extras = tray_entries(lang, &recent, 0);
+            let [TrayEntry::Submenu { id, label, items }] = extras.as_slice() else {
+                panic!()
+            };
+            assert_eq!(id, "sance:recent");
+            assert_eq!(label, title);
+            assert_eq!(items.len(), 8);
+            for (item, expected) in items.iter().zip(["Safari · 800×600", plain, "#1F2937"]) {
+                assert!(matches!(item,TrayEntry::Item{label,enabled:true,..} if label==expected));
+            }
+            let debug = format!("{extras:?}");
+            assert!(!debug.contains("sensitive") && !debug.contains("private"));
+            assert!(
+                matches!(tray_entries(lang,&recent,1).last(),Some(TrayEntry::Item{id,..}) if id=="sance:restore-interactive")
+            );
+        }
+    }
+
+    #[test]
+    fn pin_restore_and_delete_are_consistent_with_sqlite() {
+        let db = LibraryDb::in_memory().unwrap();
+        let mut pins = PinRegistry::default();
+        let id = new_entry_id();
+        let mut e = sample(&id, 1, 20);
+        e.transform.rotate_cw();
+        e.last_scale = Some(1.5);
+        e.opacity = 0.7;
+        db.insert_entry(&e, None, None).unwrap();
+        let p = record(&pins, &e);
+        assert_eq!(base(&e), (600., 800.));
+        pins.insert(p.clone());
+        assert_ne!(record(&pins, &e).x, p.x);
+        pins.set_click_through(&id, true);
+        persist(&db, pins.get(&id).unwrap(), &e).unwrap();
+        assert!(db.get_entry(&id).unwrap().unwrap().click_through);
+        pins.close(&id);
+        db.mark_closed(&id, 10, &RetentionPolicy::default())
+            .unwrap();
+        assert!(db.get_entry(&id).unwrap().unwrap().expires_at.is_some());
+        let restored = take_closed(&mut pins).unwrap();
+        assert!(pins.get(&id).is_none());
+        assert_eq!(restored, p);
+        db.mark_open(&id).unwrap();
+        pins.insert(restored);
+        let opened = db.get_entry(&id).unwrap().unwrap();
+        assert!(!opened.click_through && opened.closed_at.is_none() && opened.expires_at.is_none());
+        assert_eq!(record(&PinRegistry::default(), &opened), p);
+        pins.close(&id);
+        pins.forget(&id);
+        db.delete_entry(&id).unwrap();
+        assert!(take_closed(&mut pins).is_none() && !db.entry_exists(&id).unwrap());
+    }
+
+    #[test]
+    fn optional_translation_endpoints() {
+        assert_eq!(endpoint("  ").unwrap(), "");
+        assert_eq!(
+            endpoint(" https://example.org ").unwrap(),
+            "https://example.org/"
+        );
+        assert_eq!(
+            endpoint("http://localhost:5000").unwrap(),
+            "http://localhost:5000/"
+        );
+        for invalid in [
+            "http://example.org",
+            "https://example.org/#fragment",
+            "relative",
+        ] {
+            assert!(endpoint(invalid).is_err());
+        }
+    }
 }

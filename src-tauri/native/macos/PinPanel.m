@@ -294,7 +294,7 @@ id SNPin(NSDictionary *a, NSData *bytes) {
     SNPinView *view = (SNPinView *)panel.contentView;
     uint64_t generation = [a[@"generation"] unsignedLongLongValue];
     if ([op isEqual:@"inspect"])
-        return SNInspector(a[@"payload"], view.ctx);
+        return SNInspector(a[@"payload"], [a[@"ctx"] unsignedLongLongValue]);
     if ([op isEqual:@"pinOpen"]) {
         if (panel)
             return SNError(@"pin_already_open");

@@ -17,7 +17,17 @@ fn choice(h: HWND, data: &InspectorPayload) -> Option<&str> {
     let i = unsafe { SendDlgItemMessageW(h, 10, CB_GETCURSEL, 0, 0) };
     data.qr_payloads.get(i as usize).map(String::as_str)
 }
-fn command(h: HWND, id: usize, data: &InspectorPayload) {
+fn notify(sink: &EventSink, data: &InspectorPayload, event: PinEvent) {
+    emit(
+        sink,
+        NativeEvent::Pin {
+            id: data.entry_id.clone(),
+            generation: 0,
+            event,
+        },
+    );
+}
+fn command(h: HWND, id: usize, data: &InspectorPayload, sink: &EventSink) {
     let copy = match id {
         1 => choice(h, data),
         2 => {
@@ -38,7 +48,17 @@ fn command(h: HWND, id: usize, data: &InspectorPayload) {
         3 => data.ocr_text.as_deref(),
         4 => data.translated_text.as_deref(),
         5 => {
-            pin::retry(&data.entry_id);
+            if !data.loading_ocr && !data.loading_translate {
+                notify(
+                    sink,
+                    data,
+                    if data.translated_text.is_some() || data.translate_error.is_some() {
+                        PinEvent::RetryTranslation
+                    } else {
+                        PinEvent::Translate
+                    },
+                );
+            }
             None
         }
         10 => {
@@ -84,7 +104,7 @@ fn child(h: HWND, class: &str, s: &str, id: usize, r: RECT, style: u32) -> Resul
         Ok(ctrl)
     }
 }
-fn layout(h: HWND, d: &InspectorPayload) -> Result<(), String> {
+fn layout(h: HWND, d: &InspectorPayload, sink: &EventSink) -> Result<(), String> {
     let zh = d.language.starts_with("zh");
     let copy = if zh { "复制" } else { "Copy" };
     let button = |id, x, y, w, title| child(h, "BUTTON", title, id, rect(x, y, w, 28), WS_TABSTOP);
@@ -121,7 +141,7 @@ fn layout(h: HWND, d: &InspectorPayload) -> Result<(), String> {
         }
         button(1, 260, y, 62, copy)?;
         button(2, 326, y, 64, if zh { "打开" } else { "Open" })?;
-        command(h, 10, d);
+        command(h, 10, d, sink);
         y += 38;
     }
     child(
@@ -152,7 +172,15 @@ fn layout(h: HWND, d: &InspectorPayload) -> Result<(), String> {
         196,
         y,
         126,
-        if zh { "换源重试" } else { "Retry Another" },
+        match (
+            zh,
+            d.translated_text.is_some() || d.translate_error.is_some(),
+        ) {
+            (true, true) => "换源重试",
+            (true, false) => "翻译",
+            (false, true) => "Retry Another",
+            (false, false) => "Translate",
+        },
     )?;
     button(4, 326, y, 64, copy)?;
     edit(
@@ -164,7 +192,7 @@ fn layout(h: HWND, d: &InspectorPayload) -> Result<(), String> {
     )?;
     Ok(())
 }
-pub(super) fn show(payload: InspectorPayload) -> Result<(), String> {
+pub(super) fn show(payload: InspectorPayload, sink: EventSink) -> Result<(), String> {
     close();
     let d = Rc::new(payload);
     let a = d.anchor;
@@ -195,6 +223,7 @@ pub(super) fn show(payload: InspectorPayload) -> Result<(), String> {
         }
     }
     let data = d.clone();
+    let events = sink.clone();
     let h = window(
         ex,
         style,
@@ -202,10 +231,11 @@ pub(super) fn show(payload: InspectorPayload) -> Result<(), String> {
         null_mut(),
         Rc::new(move |h, m, w, _| match m {
             WM_COMMAND => {
-                command(h, w & 65535, &data);
+                command(h, w & 65535, &data, &events);
                 Some(0)
             }
             WM_CLOSE => {
+                notify(&events, &data, PinEvent::Close);
                 close();
                 Some(0)
             }
@@ -213,7 +243,7 @@ pub(super) fn show(payload: InspectorPayload) -> Result<(), String> {
         }),
     )?;
     CURRENT.set(h);
-    if let Err(e) = layout(h, &d) {
+    if let Err(e) = layout(h, &d, &sink) {
         close();
         return Err(e);
     }

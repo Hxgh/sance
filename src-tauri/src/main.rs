@@ -49,6 +49,12 @@ fn main() {
 
     let app = tauri::Builder::default()
         .register_uri_scheme_protocol("sance-media", |ctx, req| {
+            if ctx.webview_label() != "main" {
+                return tauri::http::Response::builder()
+                    .status(403)
+                    .body(Vec::new())
+                    .unwrap();
+            }
             desktop::media_request(ctx.app_handle(), req)
         })
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -69,6 +75,16 @@ fn main() {
             desktop::reset_window,
             desktop::sync_snap_button,
             desktop::open_url,
+            desktop::trigger_capture,
+            desktop::pin_entry,
+            desktop::copy_entry_image,
+            desktop::save_entry_as,
+            desktop::run_entry_ocr,
+            desktop::translate_entry,
+            desktop::set_translate_api_key,
+            desktop::request_screen_capture_permission,
+            desktop::request_accessibility_permission,
+            desktop::open_system_settings,
             desktop::list_library,
             desktop::set_retention,
             desktop::toggle_saved,
