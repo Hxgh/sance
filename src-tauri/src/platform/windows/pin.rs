@@ -3,7 +3,17 @@ use super::*;
 use std::collections::HashMap;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 thread_local! {static PINS:RefCell<HashMap<String,Rc<Pin>>>=RefCell::new(HashMap::new());}
+const WHEEL_TIMER: usize = 1;
+struct Layer {
+    surface: Surface,
+    size: (i32, i32),
+    painted: Option<(i32, i32, bool, bool)>,
+}
 pub(super) struct Pin {
+    layer: RefCell<Option<Layer>>,
+    source: RefCell<Vec<[u8; 4]>>,
+    resized: Cell<bool>,
+    faded: Cell<bool>,
     h: Cell<HWND>,
     spec: RefCell<PinSpec>,
     sink: EventSink,
@@ -43,6 +53,10 @@ pub(super) fn open(spec: PinSpec, sink: EventSink) -> Result<(), String> {
     let r = rect(spec.record.x as i32, spec.record.y as i32, 1, 1);
     let pin = Rc::new(Pin {
         h: Cell::new(null_mut()),
+        layer: RefCell::new(None),
+        source: RefCell::new(Vec::new()),
+        resized: Cell::new(false),
+        faded: Cell::new(false),
         spec: RefCell::new(spec),
         sink,
         hover: Cell::new(false),
@@ -74,24 +88,63 @@ fn size(spec: &PinSpec) -> (i32, i32) {
     let side = |v: f64| (v * spec.record.scale).round().max(1.) as i32;
     (side(spec.base_size.0), side(spec.base_size.1))
 }
-fn content(spec: &PinSpec, w: i32, h: i32, width: i32, height: i32) -> Result<Surface, String> {
-    let mut surface = Surface::new(width, height)?;
-    surface.bytes().fill(0);
+fn content(
+    spec: &PinSpec,
+    surface: &mut Surface,
+    source: &mut Vec<[u8; 4]>,
+    w: i32,
+    h: i32,
+    width: i32,
+    height: i32,
+) -> Result<(), String> {
+    let bytes = surface.bytes();
+    if w != width || h != height {
+        bytes.fill(0);
+    }
     match &spec.content {
         PinContent::Image(image) => {
-            // GDI does not guarantee preservation of the high byte when stretching a DIB.
-            for (y, row) in surface
-                .bytes()
+            let sw = image.width as usize;
+            let sh = image.height as usize;
+            if source.is_empty() {
+                if sw == 0
+                    || sh == 0
+                    || image.stride < sw * 4
+                    || image
+                        .stride
+                        .checked_mul(sh - 1)
+                        .and_then(|v| v.checked_add(sw * 4))
+                        .is_none_or(|n| n > image.bgra.len())
+                {
+                    return Err("invalid_raster".into());
+                }
+                source.reserve(sw * sh);
+                for row in image.bgra.chunks(image.stride).take(sh) {
+                    source.extend(
+                        row[..sw * 4]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&[b, g, r, a]| {
+                                let mul = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+                                [mul(b), mul(g), mul(r), a]
+                            }),
+                    );
+                }
+            }
+            for (y, row) in bytes
                 .chunks_exact_mut(width as usize * 4)
                 .take(h as usize)
                 .enumerate()
             {
-                let sy = (y * image.height as usize / h as usize) as u32;
-                for (x, pixel) in row.chunks_exact_mut(4).take(w as usize).enumerate() {
-                    let sx = (x * image.width as usize / w as usize) as u32;
-                    let [r, g, b, a] = image.sample_pixel(sx, sy).ok_or("invalid_raster")?;
-                    let mul = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
-                    pixel.copy_from_slice(&[mul(b), mul(g), mul(r), a]);
+                let offset = y * sh / h as usize * sw;
+                let src = &source[offset..offset + sw];
+                let dest = &mut row.as_chunks_mut::<4>().0[..w as usize];
+                if sw == dest.len() {
+                    dest.copy_from_slice(src);
+                } else {
+                    for (x, pixel) in dest.iter_mut().enumerate() {
+                        *pixel = src[x * sw / w as usize];
+                    }
                 }
             }
         }
@@ -131,7 +184,7 @@ fn content(spec: &PinSpec, w: i32, h: i32, width: i32, height: i32) -> Result<Su
             }
         }
     }
-    Ok(surface)
+    Ok(())
 }
 impl Pin {
     fn event(&self, event: PinEvent) {
@@ -150,6 +203,7 @@ impl Pin {
         if h.is_null() {
             return Ok(());
         }
+        self.flush_wheel(h);
         if notify {
             self.event(PinEvent::Close)
         }
@@ -188,6 +242,10 @@ impl Pin {
     }
     pub fn image(&self, image: Raster, base: (f64, f64)) -> Result<(), String> {
         let mut s = self.spec.borrow_mut();
+        self.source.borrow_mut().clear();
+        if let Some(layer) = self.layer.borrow_mut().as_mut() {
+            layer.painted = None;
+        }
         s.content = PinContent::Image(image);
         s.base_size = base;
         drop(s);
@@ -247,39 +305,67 @@ impl Pin {
         let (w, h) = size(&s);
         let bar = self.hover.get();
         let (width, height) = if bar { (w.max(360), h.max(30)) } else { (w, h) };
-        let mut surface = content(&s, w, h, width, height)?;
-        if bar {
-            let labels = if s.language.starts_with("zh") {
-                [
-                    if s.saved { "取消保留" } else { "保留" },
-                    "OCR",
-                    "翻译",
-                    "复制",
-                    "...",
-                    "拖出",
-                ]
-            } else {
-                [
-                    if s.saved { "Unkeep" } else { "Keep" },
-                    "OCR",
-                    "Translate",
-                    "Copy",
-                    "...",
-                    "Drag",
-                ]
-            };
-            for (i, text) in labels.iter().enumerate() {
-                label(surface.dc, rect(i as i32 * 60, 0, 60, 30), text)
-            }
-            for row in surface
-                .bytes()
-                .chunks_exact_mut(width as usize * 4)
-                .take(30)
-            {
-                for alpha in row[..360 * 4].iter_mut().skip(3).step_by(4) {
-                    *alpha = 255
+        // Keep the DC alive without holding a RefCell borrow across reentrant DPI messages.
+        let mut layer = match self.layer.take() {
+            Some(layer) if layer.size == (width, height) => layer,
+            old => match Surface::new(width, height) {
+                Ok(surface) => Layer {
+                    surface,
+                    size: (width, height),
+                    painted: None,
+                },
+                Err(e) => {
+                    self.layer.replace(old);
+                    return Err(e);
+                }
+            },
+        };
+        let surface = &mut layer.surface;
+        let key = (w, h, bar, bar && s.saved);
+        if layer.painted != Some(key) {
+            content(
+                &s,
+                surface,
+                &mut self.source.borrow_mut(),
+                w,
+                h,
+                width,
+                height,
+            )?;
+            if bar {
+                let labels = if s.language.starts_with("zh") {
+                    [
+                        if s.saved { "取消保留" } else { "保留" },
+                        "OCR",
+                        "翻译",
+                        "复制",
+                        "...",
+                        "拖出",
+                    ]
+                } else {
+                    [
+                        if s.saved { "Unkeep" } else { "Keep" },
+                        "OCR",
+                        "Translate",
+                        "Copy",
+                        "...",
+                        "Drag",
+                    ]
+                };
+                for (i, text) in labels.iter().enumerate() {
+                    label(surface.dc, rect(i as i32 * 60, 0, 60, 30), text)
+                }
+                for row in surface
+                    .bytes()
+                    .chunks_exact_mut(width as usize * 4)
+                    .take(30)
+                {
+                    for alpha in row[..360 * 4].iter_mut().skip(3).step_by(4) {
+                        *alpha = 255
+                    }
                 }
             }
+            layer.painted = Some(key);
         }
         let r = &s.record;
         let dst = POINT {
@@ -293,7 +379,7 @@ impl Pin {
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         drop(s);
-        if unsafe {
+        let ok = unsafe {
             UpdateLayeredWindow(
                 self.h.get(),
                 null_mut(),
@@ -308,11 +394,40 @@ impl Pin {
                 &blend,
                 ULW_ALPHA,
             )
-        } == 0
-        {
+        };
+        if self.layer.borrow().is_none() {
+            self.layer.replace(Some(layer));
+        }
+        if ok == 0 {
             return Err(error());
         }
         Ok(())
+    }
+
+    fn queue_wheel(&self, flag: &Cell<bool>) {
+        let pending = self.resized.get() || self.faded.get();
+        flag.set(true);
+        let h = self.h.get();
+        if !pending && unsafe { SetTimer(h, WHEEL_TIMER, 80, None) } == 0 {
+            self.flush_wheel(h);
+        }
+    }
+    fn flush_wheel(&self, h: HWND) {
+        if !self.resized.get() && !self.faded.get() {
+            return;
+        }
+        unsafe {
+            KillTimer(h, WHEEL_TIMER);
+        }
+        let s = self.spec.borrow();
+        let r = &s.record;
+        if self.resized.take() {
+            self.event(PinEvent::Resize { scale: r.scale });
+            self.event(PinEvent::Move { x: r.x, y: r.y });
+        }
+        if self.faded.take() {
+            self.event(PinEvent::Opacity(r.opacity));
+        }
     }
 
     fn zoom(&self, scale: f64, p: POINT) {
@@ -326,8 +441,7 @@ impl Pin {
         (r.scale, r.x, r.y) = (scale, x, y);
         drop(s);
         if self.render().is_ok() {
-            self.event(PinEvent::Resize { scale });
-            self.event(PinEvent::Move { x, y });
+            self.queue_wheel(&self.resized);
         } else {
             self.spec.borrow_mut().record = old;
         }
@@ -409,7 +523,8 @@ impl Pin {
             PinContent::Image(r) => r.clone(),
             _ => {
                 let (w, h) = size(&s);
-                let mut surface = content(&s, w, h, w, h)?;
+                let mut surface = Surface::new(w, h)?;
+                content(&s, &mut surface, &mut Vec::new(), w, h, w, h)?;
                 let bytes = surface.bytes();
                 if let PinContent::Color([r, g, b, a]) = s.content {
                     for p in bytes.chunks_exact_mut(4) {
@@ -468,11 +583,14 @@ impl Pin {
                     let _ = self.render();
                 }
             }
+            WM_TIMER if w == WHEEL_TIMER => self.flush_wheel(h),
             WM_MOUSELEAVE => {
+                self.flush_wheel(h);
                 self.hover.set(false);
                 let _ = self.render();
             }
             WM_LBUTTONDOWN => {
+                self.flush_wheel(h);
                 let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
                 if self.hover.get() && (0..30).contains(&y) && (0..360).contains(&x) {
                     match x / 60 {
@@ -527,8 +645,11 @@ impl Pin {
                 if down(VK_MENU) {
                     let opacity = (r.opacity + delta * 0.05).clamp(0.1, 1.);
                     self.spec.borrow_mut().record.opacity = opacity;
-                    self.event(PinEvent::Opacity(opacity));
-                    let _ = self.render();
+                    if self.render().is_ok() {
+                        self.queue_wheel(&self.faded);
+                    } else {
+                        self.spec.borrow_mut().record.opacity = r.opacity;
+                    }
                 } else {
                     self.zoom(r.scale * 1.1f64.powf(delta), cursor())
                 }

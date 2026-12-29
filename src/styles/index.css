@@ -423,6 +423,8 @@ body {
   background: var(--kit-card);
   border: 1px solid var(--kit-border);
   cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 210px;
   transition: border-color var(--kit-dur) var(--kit-ease), background var(--kit-dur) var(--kit-ease);
 }
 .lib-card:hover {

@@ -73,6 +73,7 @@ export function createDetailDialog(
   let t = initialT;
   let current: LibraryEntryView | null = null;
   let entries: LibraryEntryView[] = [];
+  let viewToken = 0;
   let ocrBusy = false;
   let ocrError: string | null = null;
   let ocrRanEmpty = false;
@@ -153,6 +154,7 @@ export function createDetailDialog(
   };
 
   dialog.addEventListener("close", () => {
+    viewToken += 1;
     releaseVideo();
     protect(null);
     delete bodyEl.dataset.recording;
@@ -178,6 +180,7 @@ export function createDetailDialog(
     const idx = currentIndex();
     if (idx < 0) return;
     const nextIdx = (idx + delta + entries.length) % entries.length;
+    viewToken += 1;
     resetPerItemState();
     current = entries[nextIdx];
     redraw();
@@ -246,12 +249,18 @@ export function createDetailDialog(
       (isRecording(current) || isImageSource(current.source))
     ) {
       e.preventDefault();
+      const targetId = current.id;
       const targetRec = isRecording(current);
-      void handlers.onSaveAs(current.id).then(
+      const token = viewToken;
+      void handlers.onSaveAs(targetId).then(
         (saved) => {
+          if (!dialog.open || current?.id !== targetId || token !== viewToken) return;
           if (saved) showToast(targetRec ? t("detailSavedFile") : t("detailSavedPng"));
         },
-        (err) => showToast(t("actionFailed", { msg: String(err) })),
+        (err) => {
+          if (!dialog.open || current?.id !== targetId || token !== viewToken) return;
+          showToast(t("actionFailed", { msg: String(err) }));
+        },
       );
     }
   };
@@ -408,20 +417,22 @@ export function createDetailDialog(
       runBtn.onclick = () => {
         if (!current || ocrBusy) return;
         const targetId = current.id;
+        const token = viewToken;
         ocrBusy = true;
         ocrError = null;
         ocrRanEmpty = false;
         redraw();
         void handlers.onRunOcr(targetId).then(
           (updated) => {
-            if (current?.id !== targetId) return;
+            entries = entries.map((e) => (e.id === updated.id ? updated : e));
+            if (!dialog.open || current?.id !== targetId || token !== viewToken) return;
             ocrBusy = false;
             current = updated;
             ocrRanEmpty = !updated.ocr_text?.trim();
             redraw();
           },
           (err) => {
-            if (current?.id !== targetId) return;
+            if (!dialog.open || current?.id !== targetId || token !== viewToken) return;
             ocrBusy = false;
             ocrError = String(err);
             redraw();
@@ -478,18 +489,20 @@ export function createDetailDialog(
     const triggerTranslate = (excludeProvider?: string | null) => {
       if (!current || transBusy) return;
       const targetId = current.id;
+      const token = viewToken;
       transBusy = true;
       transError = null;
       redraw();
       void handlers.onTranslate(targetId, excludeProvider).then(
         (updated) => {
-          if (current?.id !== targetId) return;
+          entries = entries.map((e) => (e.id === updated.id ? updated : e));
+          if (!dialog.open || current?.id !== targetId || token !== viewToken) return;
           transBusy = false;
           current = updated;
           redraw();
         },
         (err) => {
-          if (current?.id !== targetId) return;
+          if (!dialog.open || current?.id !== targetId || token !== viewToken) return;
           transBusy = false;
           transError = String(err);
           redraw();
@@ -618,11 +631,17 @@ export function createDetailDialog(
 
       const saveAsBtn = makePanelIconBtn(ICONS.download, t("detailSaveAs"), "sance-foot-icon");
       saveAsBtn.onclick = () => {
-        void handlers.onSaveAs(entry.id).then(
+        const srcId = entry.id;
+        const token = viewToken;
+        void handlers.onSaveAs(srcId).then(
           (saved) => {
+            if (!dialog.open || current?.id !== srcId || token !== viewToken) return;
             if (saved) showToast(t("detailSavedFile"));
           },
-          (err) => showToast(t("actionFailed", { msg: String(err) })),
+          (err) => {
+            if (!dialog.open || current?.id !== srcId || token !== viewToken) return;
+            showToast(t("actionFailed", { msg: String(err) }));
+          },
         );
       };
 
@@ -643,7 +662,7 @@ export function createDetailDialog(
       saveBtn.onclick = () => void handlers.onToggleSaved(entry.id);
 
       leftActions.append(copyFileBtn, saveAsBtn, revealBtn, saveBtn);
-      if (entry.media_kind === "mp4") {
+      if (entry.media_kind === "mp4" && isMacPlatform()) {
         const gifBtn = el(
           "button",
           `kit-btn sance-detail-primary${gifBusy ? " is-spinning" : ""}`,
@@ -657,17 +676,23 @@ export function createDetailDialog(
         gifBtn.onclick = () => {
           if (gifBusy || !current) return;
           const srcId = current.id;
+          const token = viewToken;
           gifBusy = true;
           redraw();
           void api.convertEntryToGif(srcId).then(
             (created) => {
-              gifBusy = false;
               entries = [created, ...entries.filter((e) => e.id !== created.id)];
+              if (!dialog.open || current?.id !== srcId || token !== viewToken) {
+                if (dialog.open) showToast(t("detailConvertedGif"));
+                return;
+              }
+              gifBusy = false;
               current = created;
               redraw();
               showToast(t("detailConvertedGif"));
             },
             (err) => {
+              if (!dialog.open || current?.id !== srcId || token !== viewToken) return;
               gifBusy = false;
               redraw();
               showToast(t("actionFailed", { msg: String(err) }));
@@ -717,11 +742,17 @@ export function createDetailDialog(
       if (isImg) {
         const savePngBtn = makePanelIconBtn(ICONS.download, t("detailSavePng"), "sance-foot-icon");
         savePngBtn.onclick = () => {
-          void handlers.onSaveAs(entry.id).then(
+          const srcId = entry.id;
+          const token = viewToken;
+          void handlers.onSaveAs(srcId).then(
             (saved) => {
+              if (!dialog.open || current?.id !== srcId || token !== viewToken) return;
               if (saved) showToast(t("detailSavedPng"));
             },
-            (err) => showToast(t("actionFailed", { msg: String(err) })),
+            (err) => {
+              if (!dialog.open || current?.id !== srcId || token !== viewToken) return;
+              showToast(t("actionFailed", { msg: String(err) }));
+            },
           );
         };
         leftActions.append(savePngBtn);
@@ -758,6 +789,7 @@ export function createDetailDialog(
   return {
     dialog,
     open: (entry, list) => {
+      viewToken += 1;
       resetPerItemState();
       current = entry;
       if (list) entries = list;

@@ -103,7 +103,7 @@ static NSScreen *screenForRect(CGRect r) {
 - (void)toggleTranslation;
 @property BOOL saved, english, hoverPin, hoverBar, exporting, copiedFlash, overlayActive, overlayLoading;
 @property BOOL dirtyMove, dirtyResize;
-@property(strong) NSTimer *hudTimer, *hideBarTimer, *flashTimer, *syncTimer;
+@property(strong) NSTimer *hudTimer, *hideBarTimer, *flashTimer, *syncTimer, *opacityTimer;
 @property(strong) SNKeyPanel *toolbarPanel;
 @property(strong) SNPinToolbarView *toolbarView;
 @property(strong) SNKeyPanel *hudPanel;
@@ -342,6 +342,7 @@ static const CGFloat kPinBarH = 34.0;
     [_hideBarTimer invalidate];
     [_flashTimer invalidate];
     [_syncTimer invalidate];
+    [_opacityTimer invalidate];
 }
 - (void)layout {
     [super layout];
@@ -502,6 +503,7 @@ static const CGFloat kPinBarH = 34.0;
     [self syncLayers];
 }
 - (void)cleanupAuxPanels {
+    [self flushOpacity];
     [self flushGeometrySync];
     [_hudTimer invalidate];
     _hudTimer = nil;
@@ -645,7 +647,17 @@ static const CGFloat kPinBarH = 34.0;
             }];
     }
 }
+- (void)flushOpacity {
+    if (!_opacityTimer)
+        return;
+    [_opacityTimer invalidate];
+    _opacityTimer = nil;
+    if (self.window)
+        [self emit:@"opacity" value:@(self.window.alphaValue)];
+}
 - (void)emit:(NSString *)kind value:(id)value {
+    if ([kind isEqual:@"close"])
+        [self flushOpacity];
     SNEmit(_ctx, @{@"kind" : kind, @"value" : value ?: NSNull.null});
 }
 - (void)moved {
@@ -786,13 +798,28 @@ static const CGFloat kPinBarH = 34.0;
     }
     return [super performKeyEquivalent:e];
 }
+- (void)flagsChanged:(NSEvent *)e {
+    if (!(e.modifierFlags & NSEventModifierFlagOption))
+        [self flushOpacity];
+    [super flagsChanged:e];
+}
 - (void)scrollWheel:(NSEvent *)e {
     double delta = e.scrollingDeltaY * (e.hasPreciseScrollingDeltas ? .004 : .06);
     if (e.modifierFlags & NSEventModifierFlagOption) {
         self.window.alphaValue = MAX(.15, MIN(1, self.window.alphaValue + delta));
         [self showHud:[NSString stringWithFormat:@"◐ %.0f%%", self.window.alphaValue * 100.0]];
-        [self emit:@"opacity" value:@(self.window.alphaValue)];
+        if (!_opacityTimer) {
+            __weak SNPinView *weakSelf = self;
+            _opacityTimer = [NSTimer timerWithTimeInterval:0.1 repeats:NO block:^(NSTimer *timer) {
+                (void)timer;
+                [weakSelf flushOpacity];
+            }];
+            [NSRunLoop.mainRunLoop addTimer:_opacityTimer forMode:NSRunLoopCommonModes];
+        }
+        if (e.phase & (NSEventPhaseEnded | NSEventPhaseCancelled))
+            [self flushOpacity];
     } else {
+        [self flushOpacity];
         [self scale:_zoom * exp(delta) around:NSEvent.mouseLocation];
     }
 }

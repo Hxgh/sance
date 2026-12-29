@@ -37,22 +37,23 @@ void SNEmit(uint64_t ctx, NSDictionary *event) {
 }
 
 static void testWindows(NSPanel *panel) {
+    NSMutableDictionary *apps = [NSMutableDictionary dictionary];
     CGRect r = SNFlip(panel.frame);
     NSMutableDictionary *w = [@{ (__bridge id)kCGWindowNumber : @(panel.windowNumber),
         (__bridge id)kCGWindowOwnerPID : @(getpid()), (__bridge id)kCGWindowLayer : @0,
         (__bridge id)kCGWindowAlpha : @1, (__bridge id)kCGWindowIsOnscreen : @YES } mutableCopy];
-    assert(!snapWindow(w, r)); // hidden
+    assert(!snapWindow(w, r, apps)); // hidden
     [panel orderFrontRegardless];
-    assert(!snapWindow(w, r)); // borderless helper
+    assert(!snapWindow(w, r, apps)); // borderless helper
     panel.identifier = @"SancePin";
     w[(__bridge id)kCGWindowLayer] = @(NSFloatingWindowLevel);
-    assert(snapWindow(w, r));
+    assert(snapWindow(w, r, apps));
     w[(__bridge id)kCGWindowAlpha] = @0;
-    assert(!snapWindow(w, r));
+    assert(!snapWindow(w, r, apps));
     w[(__bridge id)kCGWindowAlpha] = @1;
     for (NSNumber *layer in @[ @(-1), @20, @24, @(NSScreenSaverWindowLevel) ]) {
         w[(__bridge id)kCGWindowLayer] = layer;
-        assert(!snapWindow(w, r));
+        assert(!snapWindow(w, r, apps));
     }
     [panel orderOut:nil];
 }
@@ -224,6 +225,8 @@ int main(void) {
         assert(![stale boolValue] && !current.translated);
         [view cancel];
         assert([lastEvent[@"kind"] isEqual:@"cancel"]);
+        assert(!view.data && !view.image);
+        panel.contentView = view;
         // Cancelling a capture must not overwrite remembered tool defaults.
         assert(lastEvent[@"tools"] == nil);
 

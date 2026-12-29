@@ -55,7 +55,7 @@ id SNRequestScreenCapture(void) {
 
 // CGWindowAlpha is the window's global opacity, not the opacity of its
 // contents. In particular the Dock publishes an alpha=1 display-sized surface.
-static BOOL snapWindow(NSDictionary *w, CGRect r) {
+static BOOL snapWindow(NSDictionary *w, CGRect r, NSMutableDictionary<NSNumber *, id> *apps) {
     pid_t pid = [w[(__bridge id)kCGWindowOwnerPID] intValue];
     NSInteger layer = [w[(__bridge id)kCGWindowLayer] integerValue];
     if (pid <= 0 || !w[(__bridge id)kCGWindowNumber] ||
@@ -69,7 +69,9 @@ static BOOL snapWindow(NSDictionary *w, CGRect r) {
         return own.visible && !own.miniaturized &&
                ((own.styleMask & NSWindowStyleMaskTitled) || [own.identifier isEqual:@"SancePin"]);
     }
-    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!apps[@(pid)])
+        apps[@(pid)] = [NSRunningApplication runningApplicationWithProcessIdentifier:pid] ?: NSNull.null;
+    NSRunningApplication *app = SNValue(apps[@(pid)]);
     NSString *bundle = app.bundleIdentifier;
     if (app.hidden || app.terminated || [bundle isEqual:@"com.apple.dock"] ||
         [bundle isEqual:@"com.apple.WindowServer"] || [bundle isEqual:@"com.apple.controlcenter"] ||
@@ -90,18 +92,24 @@ static NSArray *windows(void) {
     NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
     NSMutableArray *result = [NSMutableArray array];
+    NSMutableDictionary<NSNumber *, id> *apps = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSNumber *, NSString *> *names = [NSMutableDictionary dictionary];
     for (NSDictionary *w in list) {
         NSNumber *pid = w[(__bridge id)kCGWindowOwnerPID];
         CGRect r;
         if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge id)kCGWindowBounds],
                                                     &r) ||
-            !snapWindow(w, r))
+            !snapWindow(w, r, apps))
             continue;
+        if (!names[pid]) {
+            NSRunningApplication *app = SNValue(apps[pid]);
+            names[pid] = w[(__bridge id)kCGWindowOwnerName] ?: app.localizedName ?: @"";
+        }
         [result addObject:@{
             @"pid" : pid,
             @"window_id" : w[(__bridge id)kCGWindowNumber],
             @"rect" : SNRect(r),
-            @"source_app" : w[(__bridge id)kCGWindowOwnerName] ?: NSNull.null,
+            @"source_app" : names[pid].length ? names[pid] : NSNull.null,
             @"level" : @"window"
         }];
     }
@@ -115,15 +123,31 @@ static NSData *pixels(CGImageRef image) {
     NSMutableData *data = [NSMutableData dataWithLength:w * h * 4];
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef c = CGBitmapContextCreate(data.mutableBytes, w, h, 8, w * 4, space,
-                                           kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
+                                           kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
     CGColorSpaceRelease(space);
     if (!c)
         return nil;
+    // An opaque source drawn into a real alpha channel synthesizes 0xff,
+    // unlike the unspecified padding byte of a skip-first destination.
+    CGContextSetBlendMode(c, kCGBlendModeCopy);
     CGContextDrawImage(c, CGRectMake(0, 0, w, h), image);
     CGContextRelease(c);
-    uint8_t *p = data.mutableBytes;
-    for (size_t i = 3; i < data.length; i += 4)
-        p[i] = 255;
+    CGImageAlphaInfo alpha = CGImageGetAlphaInfo(image);
+    if (alpha != kCGImageAlphaNone && alpha != kCGImageAlphaNoneSkipFirst &&
+        alpha != kCGImageAlphaNoneSkipLast) {
+        uint32_t *p = data.mutableBytes;
+        size_t count = w * h;
+        // Check one cache line at a time; opaque desktop frames need no writes.
+        for (size_t i = 0; i < count; i += 32) {
+            size_t end = MIN(i + 32, count);
+            uint32_t mask = UINT32_MAX;
+            for (size_t j = i; j < end; j++)
+                mask &= p[j];
+            if (mask < 0xff000000u)
+                for (size_t j = i; j < end; j++)
+                    p[j] |= 0xff000000u;
+        }
+    }
     return data;
 }
 
@@ -158,11 +182,13 @@ static NSData *pixels(CGImageRef image) {
     // Detach before ordering out: AppKit may synchronously re-enter a shortcut handler.
     NSArray *closing = self.panels.copy;
     [self.panels removeAllObjects];
+    [self.annotations removeAllObjects];
+    [self.redoStack removeAllObjects];
+    ++self.revision;
     current = nil;
     for (NSPanel *p in closing) {
         [p orderOut:nil];
-        if ([event[@"kind"] isEqual:@"record"])
-            SNReleaseOverlay(p);
+        SNReleaseOverlay(p);
     }
     [NSCursor.arrowCursor set];
     SNEmit(ctx, result);
@@ -208,7 +234,7 @@ static NSData *pixels(CGImageRef image) {
                                    });
                                    // Capture happens before overlay panels exist, so include Sance's own windows.
                                    NSMutableDictionary *frames = [NSMutableDictionary dictionary],
-                                                       *sizes = [NSMutableDictionary dictionary];
+                                                       *images = [NSMutableDictionary dictionary];
                                    for (SCDisplay *display in content.displays) {
                                        SCContentFilter *filter =
                                            [[SCContentFilter alloc] initWithDisplay:display
@@ -230,6 +256,7 @@ static NSData *pixels(CGImageRef image) {
                                                            h = image ? (uint32_t)CGImageGetHeight(image) : 0;
                                                   BOOL ok = data && sn_frame(ctx, key.unsignedIntValue,
                                                                              bounds, data.bytes, w, h);
+                                                  id frozen = ok ? (__bridge id)image : nil;
                                                   dispatch_async(dispatch_get_main_queue(), ^{
                                                     if (!self.active)
                                                         return;
@@ -241,7 +268,7 @@ static NSData *pixels(CGImageRef image) {
                                                         return;
                                                     }
                                                     frames[key] = data;
-                                                    sizes[key] = [NSValue valueWithSize:NSMakeSize(w, h)];
+                                                    images[key] = frozen;
                                                     if (frames.count == content.displays.count) {
                                                         captureGranted();
                                                         SNEmit(ctx, @{
@@ -249,7 +276,7 @@ static NSData *pixels(CGImageRef image) {
                                                             @"candidates" : self.windows
                                                         });
                                                         if (self.active)
-                                                            SNPresent(self, frames, sizes);
+                                                            SNPresent(self, frames, images);
                                                     }
                                                   });
                                                 }];
@@ -300,8 +327,7 @@ id SNCapture(NSDictionary *a) {
             if (!current.reader.lines.count && !current.reader.codes.count)
                 current.notice = current.english ? @"No text found" : @"未识别到文字";
         }
-        for (NSPanel *panel in current.panels)
-            panel.contentView.needsDisplay = YES;
+        SNRefreshOverlays(current);
         return @YES;
     }
     if ([a[@"op"] isEqual:@"capturePin"])

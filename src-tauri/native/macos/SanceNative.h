@@ -116,5 +116,6 @@ id SNRecognizeImage(CGImageRef image, NSArray *languages);
 - (BOOL)commit:(NSString *)action;
 @end
 BOOL SNPrepareCommit(SNCaptureSession *capture);
+void SNRefreshOverlays(SNCaptureSession *capture);
 void SNPresent(SNCaptureSession *capture, NSDictionary<NSNumber *, NSData *> *frames,
-               NSDictionary<NSNumber *, NSValue *> *sizes);
+               NSDictionary<NSNumber *, id> *images);

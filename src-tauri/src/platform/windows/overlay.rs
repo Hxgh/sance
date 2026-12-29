@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 thread_local! {static ACTIVE:RefCell<Option<Rc<RefCell<Overlay>>>>=const{RefCell::new(None)};}
 struct Display {
     h: HWND,
-    dim: Surface,
+    dim: Vec<u8>,
+    previous: Option<RECT>,
+    lens: Option<RECT>,
     canvas: Surface,
 }
 struct Overlay {
@@ -18,6 +20,8 @@ struct Overlay {
     frame_color_bgr: u32,
     point: POINT,
     selection: LogicalRect,
+    candidate: Option<usize>,
+    resolved: Option<(LogicalRect, Option<String>)>,
     locked: bool,
     drag: Option<POINT>,
     grip: Option<usize>,
@@ -75,18 +79,73 @@ impl Overlay {
             .iter()
             .position(|c| contains(area(c.rect), self.point))
     }
-    fn redraw(&self) {
-        for d in &self.displays {
+    fn redraw_lens(&mut self) {
+        let cursor = self.frame(self.point);
+        for (i, d) in self.displays.iter_mut().enumerate() {
             unsafe {
-                InvalidateRect(d.h, null(), 0);
+                if let Some(old) = d.lens.take() {
+                    InvalidateRect(d.h, &old, 0);
+                }
+                if cursor == Some(i) && (!self.locked || self.drag.is_some()) {
+                    let b = area(self.desktop.frozen.frames[i].bounds);
+                    let lens = rect(
+                        self.point.x - b.left - 125,
+                        self.point.y - b.top - 150,
+                        255,
+                        310,
+                    );
+                    InvalidateRect(d.h, &lens, 0);
+                    d.lens = Some(lens);
+                }
             }
         }
     }
+    fn redraw(&mut self) {
+        let selection = area(self.selection);
+        let toolbar = self.toolbar();
+        self.redraw_lens();
+        for (i, d) in self.displays.iter_mut().enumerate() {
+            let b = area(self.desktop.frozen.frames[i].bounds);
+            let mut dirty = RECT::default();
+            unsafe {
+                if IntersectRect(&mut dirty, &selection, &b) != 0 {
+                    // Handles and the size label extend beyond the selection.
+                    dirty.left -= 3;
+                    dirty.top -= 30;
+                    dirty.right = (dirty.right + 3).max(selection.left + 230);
+                    dirty.bottom = (dirty.bottom + 3).max(b.top + 24);
+                }
+                if let Some((j, t)) = toolbar
+                    && j == i
+                {
+                    let old = dirty;
+                    UnionRect(&mut dirty, &old, &t);
+                }
+                OffsetRect(&mut dirty, -b.left, -b.top);
+                let next = (dirty.right > dirty.left && dirty.bottom > dirty.top).then_some(dirty);
+                if let Some(old) = std::mem::replace(&mut d.previous, next) {
+                    InvalidateRect(d.h, &old, 0);
+                }
+                if let Some(r) = next {
+                    InvalidateRect(d.h, &r, 0);
+                }
+            }
+        }
+    }
+    fn source(&self) -> Option<String> {
+        if let Some((r, app)) = &self.resolved
+            && *r == self.selection
+        {
+            return app.clone();
+        }
+        resolve_source_app(&self.desktop.frozen.candidates, self.selection)
+    }
     fn hover(&mut self, p: POINT) {
-        let previous = self.hit();
+        let previous = self.candidate;
         self.point = p;
+        self.candidate = self.hit();
         if !down(VK_CONTROL)
-            && previous == self.hit()
+            && previous == self.candidate
             && contains(area(self.selection), p)
             && (self.manual_region.is_some_and(|r| contains(area(r), p))
                 || previous.is_some_and(|i| {
@@ -106,7 +165,7 @@ impl Overlay {
         if down(VK_CONTROL) {
             return;
         }
-        if let Some(i) = self.hit() {
+        if let Some(i) = self.candidate {
             self.choices.push(self.desktop.frozen.candidates[i].rect)
         }
         if self.choices.is_empty()
@@ -127,7 +186,7 @@ impl Overlay {
             self.pending = false;
             let p = self.point;
             if self.controls
-                && let Some(i) = self.hit()
+                && let Some(i) = self.candidate
             {
                 let (tx, rx) = mpsc::channel();
                 capture::query(capture::Query {
@@ -159,7 +218,7 @@ impl Overlay {
                         width: w.into(),
                         height: h.into(),
                     };
-                    if self.hit().is_some() {
+                    if self.candidate.is_some() {
                         self.choices.push(edge);
                     } else if edge.area() < self.selection.area() {
                         self.choices.insert(0, edge);
@@ -202,6 +261,7 @@ impl Overlay {
         self.redraw()
     }
     fn motion(&mut self, p: POINT) {
+        let previous = (self.selection, self.candidate);
         if let Some(a) = self.drag {
             self.point = p;
             let mut endpoint = point(p);
@@ -235,9 +295,14 @@ impl Overlay {
         } else if !self.locked {
             self.hover(p)
         } else {
-            self.point = p
+            self.point = p;
+            return;
         }
-        self.redraw()
+        if previous == (self.selection, self.candidate) {
+            self.redraw_lens();
+        } else {
+            self.redraw();
+        }
     }
     fn toolbar(&self) -> Option<(usize, RECT)> {
         if !self.locked || self.drag.is_some() {
@@ -282,38 +347,68 @@ impl Overlay {
         )
     }
 
-    fn paint(&self, i: usize, target: HDC) {
-        let d = &self.displays[i];
+    fn paint(&mut self, i: usize, target: HDC, dirty: RECT) {
+        if dirty.left >= dirty.right || dirty.top >= dirty.bottom {
+            return;
+        }
+        let d = &mut self.displays[i];
         let f = &self.desktop.frozen.frames[i];
         let b = area(f.bounds);
         let (w, h) = (b.right - b.left, b.bottom - b.top);
+        let dirty = rect(
+            dirty.left.max(0),
+            dirty.top.max(0),
+            dirty.right.min(w) - dirty.left.max(0),
+            dirty.bottom.min(h) - dirty.top.max(0),
+        );
+        if dirty.right <= dirty.left || dirty.bottom <= dirty.top {
+            return;
+        }
         let dc = d.canvas.dc;
         let mut r = area(self.selection);
         unsafe {
             OffsetRect(&mut r, -b.left, -b.top);
-            BitBlt(dc, 0, 0, w, h, d.dim.dc, 0, 0, SRCCOPY);
+            // Both frozen buffers are tightly packed top-down BGRA in physical pixels.
+            let pixels = d.canvas.bytes();
+            for y in dirty.top..dirty.bottom {
+                let offset = y as usize * w as usize * 4;
+                let at = |x: i32| offset + x as usize * 4;
+                let row = at(dirty.left)..at(dirty.right);
+                if y < r.top || y >= r.bottom || r.right <= dirty.left || r.left >= dirty.right {
+                    pixels[row.clone()].copy_from_slice(&d.dim[row]);
+                } else {
+                    let left = at(r.left.max(dirty.left));
+                    let right = at(r.right.min(dirty.right));
+                    pixels[row.start..left].copy_from_slice(&d.dim[row.start..left]);
+                    pixels[left..right].copy_from_slice(&f.raster.bgra[left..right]);
+                    pixels[right..row.end].copy_from_slice(&d.dim[right..row.end]);
+                }
+            }
             let saved = SaveDC(dc);
-            IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-            capture::blit(dc, &f.raster, w, h);
-            RestoreDC(dc, saved);
-            let brush = GetStockObject(WHITE_BRUSH);
-            let accent = CreateSolidBrush(self.frame_color_bgr);
-            FrameRect(dc, &r, if accent.is_null() { brush } else { accent });
-            if !accent.is_null() {
-                DeleteObject(accent);
-            }
-            for (x, y) in handles(r) {
-                FillRect(dc, &rect(x - 3, y - 3, 6, 6), brush);
-            }
-            let app = self
-                .hit()
-                .and_then(|j| self.desktop.frozen.candidates[j].source_app.as_deref())
+            IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+            if r.left < w && r.top < h && r.right > 0 && r.bottom > 0 {
+                let brush = GetStockObject(WHITE_BRUSH);
+                let accent = CreateSolidBrush(self.frame_color_bgr);
+                FrameRect(dc, &r, if accent.is_null() { brush } else { accent });
+                if !accent.is_null() {
+                    DeleteObject(accent);
+                }
+                for (x, y) in handles(r) {
+                    FillRect(dc, &rect(x - 3, y - 3, 6, 6), brush);
+                }
+                let app = if self.locked && self.drag.is_none() {
+                    self.resolved.as_ref().and_then(|(_, app)| app.as_deref())
+                } else {
+                    self.candidate
+                        .and_then(|j| self.desktop.frozen.candidates[j].source_app.as_deref())
+                }
                 .unwrap_or("");
-            label(
-                dc,
-                rect(r.left, (r.top - 30).max(0), 230, 24),
-                &format!("{} × {}   {app}", r.right - r.left, r.bottom - r.top),
-            );
+                label(
+                    dc,
+                    rect(r.left, (r.top - 30).max(0), 230, 24),
+                    &format!("{} × {}   {app}", r.right - r.left, r.bottom - r.top),
+                );
+            }
             if self.frame(self.point) == Some(i) && (!self.locked || self.drag.is_some()) {
                 let x = self.point.x - b.left;
                 let y = self.point.y - b.top;
@@ -333,7 +428,11 @@ impl Overlay {
                         );
                     }
                 }
-                FrameRect(dc, &rect(left + 50, top + 50, 10, 10), brush);
+                FrameRect(
+                    dc,
+                    &rect(left + 50, top + 50, 10, 10),
+                    GetStockObject(WHITE_BRUSH),
+                );
                 label(
                     dc,
                     rect(left, top + 110, 110, 24),
@@ -382,7 +481,18 @@ impl Overlay {
                     );
                 }
             }
-            BitBlt(target, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+            RestoreDC(dc, saved);
+            BitBlt(
+                target,
+                dirty.left,
+                dirty.top,
+                dirty.right - dirty.left,
+                dirty.bottom - dirty.top,
+                dc,
+                dirty.left,
+                dirty.top,
+                SRCCOPY,
+            );
         }
     }
 }
@@ -445,7 +555,7 @@ pub(super) fn finish(session: u64, action: Option<CaptureAction>) -> bool {
     let rect = o.selection;
     let event = if let Some(action) = action {
         if let Some(raster) = o.desktop.frozen.crop_logical_rect(rect) {
-            let source_app = resolve_source_app(&o.desktop.frozen.candidates, rect);
+            let source_app = o.source();
             NativeEvent::CaptureCommitted {
                 session,
                 rect,
@@ -477,7 +587,7 @@ fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
         WM_PAINT => unsafe {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(h, &mut ps);
-            o.paint(i, dc);
+            o.paint(i, dc, ps.rcPaint);
             EndPaint(h, &ps);
         },
         WM_TIMER => o.tick(),
@@ -503,7 +613,7 @@ fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
                         session,
                         rect,
                         display_id: Some(frame.display_id.clone()),
-                        source_app: resolve_source_app(&o.desktop.frozen.candidates, rect),
+                        source_app: o.source(),
                         format: None,
                     };
                     let sink = o.sink.clone();
@@ -531,6 +641,7 @@ fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
                     p
                 });
                 o.latches = [None, None];
+                o.redraw();
                 unsafe {
                     SetCapture(h);
                 }
@@ -539,6 +650,7 @@ fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
         WM_LBUTTONUP if o.drag.is_some() => {
             o.drag = None;
             o.locked = true;
+            o.resolved = Some((o.selection, o.source()));
             unsafe {
                 ReleaseCapture();
             }
@@ -582,6 +694,7 @@ fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
                 if o.locked {
                     o.selection.x += dx as f64;
                     o.selection.y += dy as f64;
+                    o.resolved = Some((o.selection, o.source()));
                     o.redraw()
                 } else {
                     unsafe {
@@ -631,9 +744,9 @@ pub(super) fn start(session: u64, options: CaptureOptions, sink: EventSink) -> R
     let mut displays = vec![];
     for (i, f) in desktop.frozen.frames.iter().enumerate() {
         let (w, h) = (f.raster.width as i32, f.raster.height as i32);
-        let mut dim = Surface::new(w, h)?;
+        let mut dim = vec![0; f.raster.bgra.len()];
         let canvas = Surface::new(w, h)?;
-        for (out, byte) in dim.bytes().iter_mut().zip(f.raster.bgra.iter()) {
+        for (out, byte) in dim.iter_mut().zip(f.raster.bgra.iter()) {
             *out = (u16::from(*byte) * 68 / 100) as u8
         }
         let h = window(
@@ -643,7 +756,13 @@ pub(super) fn start(session: u64, options: CaptureOptions, sink: EventSink) -> R
             null_mut(),
             Rc::new(move |h, m, w, _| message(h, m, w, i)),
         )?;
-        displays.push(Display { h, dim, canvas });
+        displays.push(Display {
+            h,
+            dim,
+            canvas,
+            previous: None,
+            lens: None,
+        });
     }
     let p = cursor();
     let mut o = Overlay {
@@ -656,6 +775,8 @@ pub(super) fn start(session: u64, options: CaptureOptions, sink: EventSink) -> R
         frame_color_bgr: parse_hex_bgr(&options.frame_color),
         point: p,
         selection: point(p),
+        candidate: None,
+        resolved: None,
         locked: false,
         drag: None,
         grip: None,
@@ -668,6 +789,7 @@ pub(super) fn start(session: u64, options: CaptureOptions, sink: EventSink) -> R
         manual_region: None,
     };
     o.hover(p);
+    o.redraw();
     let handles: Vec<_> = o.displays.iter().map(|d| d.h).collect();
     let focus = handles[o.frame(p).unwrap_or(0)];
     emit(&o.sink, NativeEvent::Frozen(o.desktop.frozen.clone()));

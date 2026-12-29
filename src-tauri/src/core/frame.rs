@@ -4,9 +4,10 @@ use super::{
     pin_state::PinRecord,
     snap::{LogicalRect, SnapCandidate},
 };
-use image::{ImageFormat, RgbaImage, imageops};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ImageEncoder, ImageFormat, RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
-use std::{io::Cursor, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct Raster {
@@ -53,15 +54,28 @@ impl Raster {
         Some([r, g, b, a])
     }
     fn rgba(&self) -> RgbaImage {
-        RgbaImage::from_fn(self.width, self.height, |x, y| {
-            image::Rgba(self.sample_pixel(x, y).unwrap_or_default())
-        })
+        let row = self.width as usize * 4;
+        let mut data = Vec::with_capacity(row * self.height as usize);
+        for y in 0..self.height as usize {
+            let start = y * self.stride;
+            data.extend_from_slice(&self.bgra[start..start + row]);
+        }
+        for pixel in data.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        RgbaImage::from_raw(self.width, self.height, data).unwrap()
     }
     fn encode(img: RgbaImage) -> Result<Vec<u8>, String> {
-        let mut bytes = Cursor::new(Vec::new());
-        img.write_to(&mut bytes, ImageFormat::Png)
+        let mut bytes = Vec::new();
+        PngEncoder::new_with_quality(&mut bytes, CompressionType::Fast, FilterType::Sub)
+            .write_image(
+                &img,
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgba8,
+            )
             .map_err(|e| e.to_string())?;
-        Ok(bytes.into_inner())
+        Ok(bytes)
     }
     pub fn to_png_bytes(&self) -> Result<Vec<u8>, String> {
         Self::encode(self.rgba())
@@ -73,11 +87,30 @@ impl Raster {
         if self.width.max(self.height) <= max_side {
             return self.to_png_bytes();
         }
-        Self::encode(
-            image::DynamicImage::ImageRgba8(self.rgba())
-                .thumbnail(max_side, max_side)
-                .into_rgba8(),
-        )
+        let longest = self.width.max(self.height) as u64;
+        let scale = |n: u32| ((n as u64 * max_side as u64 + longest / 2) / longest).max(1) as u32;
+        let (w, h) = (scale(self.width), scale(self.height));
+        // Average each source box in BGRA order, swapping channels only at output.
+        let bound =
+            |i: u32, src: u32, dst: u32| (i as u64 * src as u64).div_ceil(dst as u64) as usize;
+        Self::encode(RgbaImage::from_fn(w, h, |x, y| {
+            let left = bound(x, self.width, w);
+            let right = bound(x + 1, self.width, w);
+            let top = bound(y, self.height, h);
+            let bottom = bound(y + 1, self.height, h);
+            let mut sums = [0u64; 4];
+            for row in top..bottom {
+                let start = row * self.stride;
+                for p in self.bgra[start + left * 4..start + right * 4].chunks_exact(4) {
+                    sums[0] += p[2] as u64;
+                    sums[1] += p[1] as u64;
+                    sums[2] += p[0] as u64;
+                    sums[3] += p[3] as u64;
+                }
+            }
+            let n = ((right - left) * (bottom - top)) as u64;
+            image::Rgba(sums.map(|s| ((s + n / 2) / n) as u8))
+        }))
     }
     pub fn apply_transform(&self, t: TransformState) -> Self {
         if t == TransformState::default() {
@@ -401,6 +434,27 @@ pub fn new_entry_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn png_and_thumbnail_4k() {
+        let raster = Raster {
+            width: 3840,
+            height: 2160,
+            stride: 3840 * 4,
+            bgra: [13, 71, 199, 153].repeat(3840 * 2160).into(),
+        };
+        let start = std::time::Instant::now();
+        let png = raster.to_png_bytes().unwrap();
+        let full = start.elapsed();
+        let thumb = raster.make_thumbnail_png(320).unwrap();
+        eprintln!("4K PNG {full:?}, thumbnail {:?}", start.elapsed() - full);
+        for (bytes, size) in [(png, (3840, 2160)), (thumb, (320, 180))] {
+            let img = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
+                .unwrap()
+                .into_rgba8();
+            assert_eq!(img.dimensions(), size);
+            assert_eq!(img.get_pixel(size.0 - 1, size.1 - 1).0, [199, 71, 13, 153]);
+        }
+    }
     #[test]
     fn color() {
         for (input, hex) in [

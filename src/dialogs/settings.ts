@@ -130,7 +130,10 @@ export function createSettingsDialog(
 ): SettingsDialogView {
   let t = initialT;
   let lastBackend: AppSnapshot | null = null;
+  let lastPrefs: SettingsPrefsView | null = null;
   let lastLibrary: LibrarySnapshot | null = null;
+  let labelsDirty = false;
+  let renderDirty = false;
   let recordingAction: ShortcutAction | null = null;
   let recordingPreview: string | null = null;
   let recordingController: AbortController | null = null;
@@ -1629,12 +1632,96 @@ export function createSettingsDialog(
     syncKitSelects(dialog);
   };
 
+  const flushRender = () => {
+    if (labelsDirty) {
+      labelsDirty = false;
+      applyStaticLabels();
+    }
+    if (!renderDirty || !lastPrefs) return;
+    renderDirty = false;
+    const backend = lastBackend;
+    const prefs = lastPrefs;
+
+    themeSelect.value = prefs.theme;
+    langSelect.value = prefs.language;
+    headerSelect.value = prefs.header;
+    if (!backend) {
+      renderStorageAndPools();
+      syncKitSelects(dialog);
+      return;
+    }
+
+    if (backend.platform && backend.platform !== "macos" && !permissionsRemoved) {
+      permissionsRemoved = true;
+      clearDelayedPermChecks();
+      disarmReset();
+      stopSections();
+      navPermissions.btn.remove();
+      secPermissions.remove();
+      stopSections = sections(dialog);
+    }
+
+    sizeVal.textContent = `${backend.window_size.width} × ${backend.window_size.height}`;
+    resetWinBtn.disabled = backend.window_size.is_default;
+    traySelect.value = backend.tray ? "tray" : "quit";
+    closeDesc.textContent = backend.tray ? t("closeTrayDesc") : t("closeQuitDesc");
+    loginToggle.checked = backend.login;
+    loginToggle.disabled = !backend.autostart_supported;
+    loginDesc.textContent = backend.autostart_supported ? t("autostartDesc") : t("autostartBlocked");
+    autoFallbackToggle.checked = backend.auto;
+
+    controlSnapToggle.checked = backend.control_snap;
+    renderTools(backend);
+    renderRecordingPrefs();
+    renderStorageAndPools();
+    const activeColor = (backend.capture_frame_color || "#C7A96B").toUpperCase();
+    frameColorPicker.value = /^#[0-9A-F]{6}$/.test(activeColor) ? activeColor : "#C7A96B";
+    frameColorChip.style.backgroundColor = frameColorPicker.value;
+    if (document.activeElement !== frameColorInput) {
+      frameColorInput.value = activeColor;
+    }
+    for (const { btn, preset } of presetBtns) {
+      btn.classList.toggle("is-active", preset.hex === activeColor);
+      btn.setAttribute("aria-pressed", String(preset.hex === activeColor));
+    }
+    const showAccWarn =
+      backend.platform === "macos" &&
+      backend.control_snap &&
+      Boolean(backend.permissions && !backend.permissions.accessibility);
+    accStatusRow.hidden = !showAccWarn;
+
+    freeChainToggle.checked = backend.translate.free_chain_enabled;
+    prioritySelect.value = backend.translate.priority || "auto";
+    targetLangSelect.value = backend.translate.target_lang || "auto";
+    if (document.activeElement !== libreInput) {
+      libreInput.value = backend.translate.libre_endpoint ?? "";
+    }
+    customKindSelect.value = backend.translate.custom_kind;
+    if (document.activeElement !== endpointInput) {
+      endpointInput.value = backend.translate.custom_endpoint ?? "";
+    }
+    const showCustom = backend.translate.custom_kind !== "none";
+    endpointRow.hidden = !showCustom;
+    apiKeyRow.hidden = !showCustom;
+    apiKeyStatus.textContent = backend.translate.has_custom_key
+      ? t("customApiKeySaved")
+      : t("customApiKeyUnset");
+    clearKeyBtn.hidden = !backend.translate.has_custom_key;
+    renderTranslateChain();
+
+    renderPermissions();
+    renderShortcuts(backend);
+    renderUpdateInline(backend.update, backend.current_version);
+    syncKitSelects(dialog);
+  };
+
   applyStaticLabels();
 
   return {
     dialog,
     open: (sectionId) => {
       const wasOpen = dialog.open;
+      flushRender();
       if (!wasOpen) dialog.showModal();
       if (sectionId === "sec-permissions" && !permissionsRemoved) {
         if (!wasOpen) {
@@ -1660,83 +1747,21 @@ export function createSettingsDialog(
     },
     render: (backend, prefs, library) => {
       lastBackend = backend;
+      lastPrefs = prefs;
       if (library !== undefined) lastLibrary = library;
-      themeSelect.value = prefs.theme;
-      langSelect.value = prefs.language;
-      headerSelect.value = prefs.header;
-      if (!backend) {
-        renderStorageAndPools();
-        syncKitSelects(dialog);
-        return;
+      renderDirty = true;
+      if (dialog.open) {
+        flushRender();
       }
-
-      if (backend.platform && backend.platform !== "macos" && !permissionsRemoved) {
-        permissionsRemoved = true;
-        clearDelayedPermChecks();
-        disarmReset();
-        stopSections();
-        navPermissions.btn.remove();
-        secPermissions.remove();
-        stopSections = sections(dialog);
-      }
-
-      sizeVal.textContent = `${backend.window_size.width} × ${backend.window_size.height}`;
-      resetWinBtn.disabled = backend.window_size.is_default;
-      traySelect.value = backend.tray ? "tray" : "quit";
-      closeDesc.textContent = backend.tray ? t("closeTrayDesc") : t("closeQuitDesc");
-      loginToggle.checked = backend.login;
-      loginToggle.disabled = !backend.autostart_supported;
-      loginDesc.textContent = backend.autostart_supported ? t("autostartDesc") : t("autostartBlocked");
-      autoFallbackToggle.checked = backend.auto;
-
-      controlSnapToggle.checked = backend.control_snap;
-      renderTools(backend);
-      renderRecordingPrefs();
-      renderStorageAndPools();
-      const activeColor = (backend.capture_frame_color || "#C7A96B").toUpperCase();
-      frameColorPicker.value = /^#[0-9A-F]{6}$/.test(activeColor) ? activeColor : "#C7A96B";
-      frameColorChip.style.backgroundColor = frameColorPicker.value;
-      if (document.activeElement !== frameColorInput) {
-        frameColorInput.value = activeColor;
-      }
-      for (const { btn, preset } of presetBtns) {
-        btn.classList.toggle("is-active", preset.hex === activeColor);
-        btn.setAttribute("aria-pressed", String(preset.hex === activeColor));
-      }
-      const showAccWarn =
-        backend.platform === "macos" &&
-        backend.control_snap &&
-        Boolean(backend.permissions && !backend.permissions.accessibility);
-      accStatusRow.hidden = !showAccWarn;
-
-      freeChainToggle.checked = backend.translate.free_chain_enabled;
-      prioritySelect.value = backend.translate.priority || "auto";
-      targetLangSelect.value = backend.translate.target_lang || "auto";
-      if (document.activeElement !== libreInput) {
-        libreInput.value = backend.translate.libre_endpoint ?? "";
-      }
-      customKindSelect.value = backend.translate.custom_kind;
-      if (document.activeElement !== endpointInput) {
-        endpointInput.value = backend.translate.custom_endpoint ?? "";
-      }
-      const showCustom = backend.translate.custom_kind !== "none";
-      endpointRow.hidden = !showCustom;
-      apiKeyRow.hidden = !showCustom;
-      apiKeyStatus.textContent = backend.translate.has_custom_key
-        ? t("customApiKeySaved")
-        : t("customApiKeyUnset");
-      clearKeyBtn.hidden = !backend.translate.has_custom_key;
-      renderTranslateChain();
-
-      renderPermissions();
-      renderShortcuts(backend);
-      renderUpdateInline(backend.update, backend.current_version);
-      syncKitSelects(dialog);
     },
     showToast,
     setTranslator: (nextT) => {
       t = nextT;
-      applyStaticLabels();
+      labelsDirty = true;
+      renderDirty = true;
+      if (dialog.open) {
+        flushRender();
+      }
     },
     dispose: () => {
       window.removeEventListener("focus", onPermWindowFocus);

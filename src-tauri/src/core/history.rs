@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 fn opaque() -> f64 {
@@ -353,7 +353,17 @@ impl HistoryStore {
         let mut pinned_count = 0usize;
         let mut saved_count = 0usize;
         let mut total_bytes = 0u64;
-        let mut app_counts: Vec<SourceAppCount> = Vec::new();
+        let mut apps = HashMap::new();
+        let mut key = String::new();
+        let matches_search = |s: &str| {
+            if s.is_ascii() {
+                s.as_bytes()
+                    .windows(needle.len())
+                    .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+            } else {
+                s.to_lowercase().contains(&needle)
+            }
+        };
         let mut stats = StorageStats {
             image_bytes: 0,
             image_count: 0,
@@ -362,7 +372,7 @@ impl HistoryStore {
             saved_bytes: 0,
         };
 
-        for e in &self.entries {
+        for (index, e) in self.entries.iter().enumerate() {
             let is_pinned = active_ids.contains(&e.id);
             if is_pinned {
                 pinned_count += 1;
@@ -380,26 +390,32 @@ impl HistoryStore {
             total_bytes = total_bytes.saturating_add(e.file_size);
 
             if let Some(raw_app) = e.source_app.as_deref() {
-                let mut seen = Vec::new();
                 for part in raw_app
                     .split(" + ")
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    if seen.iter().any(|s: &&str| s.eq_ignore_ascii_case(part)) {
-                        continue;
-                    }
-                    seen.push(part);
-                    if let Some(item) = app_counts
-                        .iter_mut()
-                        .find(|a| a.name.eq_ignore_ascii_case(part))
-                    {
-                        item.count += 1;
+                    key.clear();
+                    key.push_str(part);
+                    key.make_ascii_lowercase();
+                    // Count each app once per entry, retaining its first spelling.
+                    if let Some((item, last)) = apps.get_mut(&key) {
+                        let item: &mut SourceAppCount = item;
+                        if *last != index {
+                            item.count += 1;
+                            *last = index;
+                        }
                     } else {
-                        app_counts.push(SourceAppCount {
-                            name: part.to_owned(),
-                            count: 1,
-                        });
+                        apps.insert(
+                            key.clone(),
+                            (
+                                SourceAppCount {
+                                    name: part.to_owned(),
+                                    count: 1,
+                                },
+                                index,
+                            ),
+                        );
                     }
                 }
             }
@@ -422,22 +438,17 @@ impl HistoryStore {
                 }
             }
 
-            if !needle.is_empty() {
-                let in_ocr = e
-                    .ocr_text
-                    .as_deref()
-                    .is_some_and(|s| s.to_lowercase().contains(&needle));
-                let in_trans = e
-                    .translated_text
-                    .as_deref()
-                    .is_some_and(|s| s.to_lowercase().contains(&needle));
-                let in_app = e
-                    .source_app
-                    .as_deref()
-                    .is_some_and(|s| s.to_lowercase().contains(&needle));
-                if !in_ocr && !in_trans && !in_app {
-                    continue;
-                }
+            if !needle.is_empty()
+                && ![
+                    e.ocr_text.as_deref(),
+                    e.translated_text.as_deref(),
+                    e.source_app.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(matches_search)
+            {
+                continue;
             }
 
             entries.push(LibraryEntryView {
@@ -449,6 +460,7 @@ impl HistoryStore {
             });
         }
 
+        let mut app_counts: Vec<_> = apps.into_values().map(|(item, _)| item).collect();
         app_counts.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
 
         LibrarySnapshot {
@@ -608,6 +620,34 @@ pub(crate) mod tests {
         assert_eq!(removed, 1);
         let ids: Vec<&str> = store.entries().iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, vec!["c", "b"]);
+    }
+
+    #[test]
+    fn query_500_apps() {
+        let mut store = HistoryStore::in_memory();
+        for i in 0..500 {
+            let mut e = sample(&i.to_string(), i, 1);
+            e.source_app = Some(format!("App{i} + app{i} + Common"));
+            store.insert(e);
+        }
+        let start = std::time::Instant::now();
+        let result = store.query(
+            LibraryFilter::All,
+            "NOTE-49",
+            None,
+            &HashSet::new(),
+            &HashSet::new(),
+            &RetentionPolicy::default(),
+        );
+        eprintln!("query 500: {:?}", start.elapsed());
+        assert_eq!(result.entries.len(), 11);
+        assert_eq!(result.source_apps.len(), 501);
+        assert_eq!(result.source_apps[0].count, 500);
+        assert!(
+            result.source_apps[1..]
+                .iter()
+                .all(|a| a.count == 1 && a.name.starts_with("App"))
+        );
     }
 
     #[test]

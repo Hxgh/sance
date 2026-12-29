@@ -5,7 +5,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <ImageIO/ImageIO.h>
 
-static CGImageRef scaleCGImage(CGImageRef src, CGFloat maxSide) {
+static CGImageRef scaleCGImage(CGImageRef src, CGFloat maxSide, CGContextRef *scratch) {
     if (!src)
         return NULL;
     CGFloat w = CGImageGetWidth(src), h = CGImageGetHeight(src);
@@ -16,24 +16,26 @@ static CGImageRef scaleCGImage(CGImageRef src, CGFloat maxSide) {
     CGFloat s = maxSide / MAX(w, h);
     size_t nw = MAX(2, (size_t)(2 * llround(w * s / 2.0)));
     size_t nh = MAX(2, (size_t)(2 * llround(h * s / 2.0)));
-    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = CGBitmapContextCreate(NULL, nw, nh, 8, 0, space, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
-    CGColorSpaceRelease(space);
-    if (!ctx) {
-        CGImageRetain(src);
-        return src;
+    CGContextRef ctx = *scratch;
+    if (!ctx || CGBitmapContextGetWidth(ctx) != nw || CGBitmapContextGetHeight(ctx) != nh) {
+        if (ctx) CGContextRelease(ctx);
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        *scratch = ctx = CGBitmapContextCreate(NULL, nw, nh, 8, 0, space, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+        CGColorSpaceRelease(space);
+        if (!ctx)
+            return CGImageRetain(src);
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
     }
-    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
     CGContextDrawImage(ctx, CGRectMake(0, 0, nw, nh), src);
-    CGImageRef dst = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    return dst;
+    return CGBitmapContextCreateImage(ctx);
 }
 
 static NSData *thumbnailFromImage(CGImageRef frame) {
     if (!frame)
         return nil;
-    CGImageRef small = scaleCGImage(frame, 320);
+    CGContextRef scratch = NULL;
+    CGImageRef small = scaleCGImage(frame, 320, &scratch);
+    if (scratch) CGContextRelease(scratch);
     if (!small)
         return nil;
     NSMutableData *data = [NSMutableData data];
@@ -84,23 +86,29 @@ static BOOL writeGIF(AVAsset *asset, AVAssetTrack *track, NSURL *url, int count,
     CGImageDestinationSetProperties(dest, (__bridge CFDictionaryRef)loop);
     CMSampleBufferRef next = [output copyNextSampleBuffer];
     CGImageRef image = NULL;
+    CGContextRef scratch = NULL;
     NSData *firstThumb = nil;
     BOOL ok = YES;
     for (int i = 0; i < count && ok; i++) {
         @autoreleasepool {
-            while (next && (!image || CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(next),
-                                                     CMTimeMake(i, fps)) <= 0)) {
+            CMTime target = CMTimeMake(i, fps);
+            CMSampleBufferRef selected = NULL;
+            while (next && ((!image && !selected) ||
+                            CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(next), target) <= 0)) {
+                if (selected) CFRelease(selected);
+                selected = next;
+                next = [output copyNextSampleBuffer];
+            }
+            if (selected) {
                 CGImageRelease(image);
                 image = NULL;
                 CGImageRef raw = NULL;
                 OSStatus status = VTCreateCGImageFromCVPixelBuffer(
-                    CMSampleBufferGetImageBuffer(next), NULL, &raw);
-                CFRelease(next);
-                if (status == noErr && raw) {
-                    image = scaleCGImage(raw, maxSide);
-                    CGImageRelease(raw);
-                }
-                next = status == noErr ? [output copyNextSampleBuffer] : NULL;
+                    CMSampleBufferGetImageBuffer(selected), NULL, &raw);
+                CFRelease(selected);
+                if (status == noErr && raw)
+                    image = scaleCGImage(raw, maxSide, &scratch);
+                CGImageRelease(raw);
             }
             ok = image && reader.status != AVAssetReaderStatusFailed;
             if (ok) {
@@ -116,6 +124,7 @@ static BOOL writeGIF(AVAsset *asset, AVAssetTrack *track, NSURL *url, int count,
     }
     if (next) CFRelease(next);
     CGImageRelease(image);
+    if (scratch) CGContextRelease(scratch);
     ok = ok && CGImageDestinationFinalize(dest);
     CFRelease(dest);
     if (ok && outThumb && !*outThumb)

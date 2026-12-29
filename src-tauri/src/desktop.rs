@@ -288,6 +288,8 @@ pub struct DesktopCtx {
     pin_overlays: Mutex<HashMap<String, PinOverlayState>>,
     library_revision: AtomicU64,
     pending: Mutex<HashSet<String>>,
+    tray_signature: Mutex<Option<String>>,
+    capture_access: Mutex<Option<bool>>,
     #[cfg(windows)]
     inspector: Mutex<Option<(String, u64)>>,
     jobs: mpsc::Sender<(AppHandle, Job)>,
@@ -598,6 +600,8 @@ pub fn setup(
         pin_overlays: Mutex::default(),
         library_revision: AtomicU64::new(0),
         pending: Mutex::default(),
+        tray_signature: Mutex::default(),
+        capture_access: Mutex::default(),
         #[cfg(windows)]
         inspector: Mutex::default(),
         jobs,
@@ -1105,6 +1109,15 @@ fn refresh_tray(app: &AppHandle, c: &DesktopCtx) {
         .unwrap_or_default();
     let count = c.pins.lock().unwrap().click_through_count();
     let extras = tray_entries(&lang, &recent, count);
+    let signature = format!(
+        "{lang}|{}|{count}|{:?}",
+        c.recording.lock().unwrap().session().is_some(),
+        extras
+    );
+    if c.tray_signature.lock().unwrap().as_ref() == Some(&signature) {
+        return;
+    }
+    *c.tray_signature.lock().unwrap() = Some(signature);
     if c.recording.lock().unwrap().session().is_some() {
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -1467,10 +1480,16 @@ fn finish_capture(c: &DesktopCtx, session: u64) -> bool {
     current.take_if(|s| *s == session).is_some()
 }
 fn capture_access_changed(app: &AppHandle, c: &DesktopCtx, granted: bool) {
+    let changed = {
+        let mut access = c.capture_access.lock().unwrap();
+        let changed = *access != Some(granted);
+        *access = Some(granted);
+        changed
+    };
     if !granted {
         let _ = c.shell.open_or_focus(app);
     }
-    if let Some(window) = app.get_webview_window("main") {
+    if changed && let Some(window) = app.get_webview_window("main") {
         let _ = window.emit("sance-screen-capture-access", granted);
     }
 }
@@ -1808,7 +1827,6 @@ fn handle_native_event(app: &AppHandle, c: &DesktopCtx, event: NativeEvent) -> R
         }
         NativeEvent::Frozen(_) => {
             capture_access_changed(app, c, true);
-            changed(app, c);
         }
         NativeEvent::CaptureCommitted {
             session,

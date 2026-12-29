@@ -71,14 +71,21 @@ pub fn handle(
     let base = || {
         Response::builder()
             .header("X-Content-Type-Options", "nosniff")
-            .header("Cache-Control", "no-store")
             .header("Vary", "Origin")
     };
-    let reject = |code: u16| base().status(code).body(vec![]).unwrap();
+    let reject = |code: u16| {
+        base()
+            .header("Cache-Control", "no-store")
+            .status(code)
+            .body(vec![])
+            .unwrap()
+    };
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
         return reject(405);
     }
-    let mut builder = base().header("Accept-Ranges", "bytes");
+    let mut builder = base()
+        .header("Cache-Control", "no-store")
+        .header("Accept-Ranges", "bytes");
     let mut origins = req.headers().get_all("origin").iter();
     if let Some(origin) = origins.next() {
         if origins.next().is_some()
@@ -98,6 +105,14 @@ pub fn handle(
     let Some(path) = resolve(dir, id, ext) else {
         return reject(404);
     };
+    if dir == "thumbs" {
+        builder = base()
+            .header("Cache-Control", "private, max-age=31536000, immutable")
+            .header("Accept-Ranges", "bytes");
+        if let Some(origin) = req.headers().get("origin") {
+            builder = builder.header("Access-Control-Allow-Origin", origin);
+        }
+    }
     let Ok(mut file) = fs::File::open(path) else {
         return reject(404);
     };
@@ -224,7 +239,10 @@ mod tests {
         let res = request("GET", &uri, origin);
         assert_eq!(res.body(), b"thumbnail");
         assert_eq!(res.headers()["access-control-allow-origin"], origin);
-        assert_eq!(res.headers()["cache-control"], "no-store");
+        assert_eq!(
+            res.headers()["cache-control"],
+            "private, max-age=31536000, immutable"
+        );
         assert_eq!(res.headers()["x-content-type-options"], "nosniff");
         let win = format!("http://sance-media.localhost/original-{id}.png");
         let head = request("HEAD", &win, "http://tauri.localhost");

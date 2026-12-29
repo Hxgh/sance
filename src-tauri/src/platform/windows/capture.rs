@@ -76,37 +76,6 @@ impl Drop for Surface {
     }
 }
 
-pub(super) fn blit(dc: HDC, r: &Raster, w: i32, h: i32) {
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: r.width as i32,
-            biHeight: -(r.height as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    unsafe {
-        SetStretchBltMode(dc, COLORONCOLOR);
-        StretchDIBits(
-            dc,
-            0,
-            0,
-            w,
-            h,
-            0,
-            0,
-            r.width as i32,
-            r.height as i32,
-            r.bgra.as_ptr().cast(),
-            &info,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
-    }
-}
 struct Screen(HDC);
 impl Drop for Screen {
     fn drop(&mut self) {
@@ -152,6 +121,7 @@ fn app(pid: u32) -> Option<String> {
 }
 #[derive(Default)]
 struct Windows {
+    apps: std::collections::HashMap<u32, Option<String>>,
     items: Vec<SnapCandidate>,
     handles: Vec<usize>,
 }
@@ -223,7 +193,7 @@ unsafe extern "system" fn candidate(h: HWND, l: LPARAM) -> i32 {
             list.items.push(SnapCandidate {
                 level: SnapLevel::Window,
                 rect: bounds(r),
-                source_app: app(pid),
+                source_app: list.apps.entry(pid).or_insert_with(|| app(pid)).clone(),
             });
             list.handles.push(h as usize);
         }

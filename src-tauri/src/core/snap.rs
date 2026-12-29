@@ -62,14 +62,24 @@ pub fn snap_drag(
         let y = mid(moving.y, moving.y + moving.height, r.y, bottom);
         if moving.y <= bottom + 10. && moving.y + moving.height >= r.y - 10. {
             for (edge, inside) in [(r.x, r.x + 0.5), (right, right - 0.5)] {
-                if hit_test_z_order(front, inside, y).is_none() {
+                if !front.iter().any(|candidate| {
+                    candidate.rect.x <= inside
+                        && inside < candidate.rect.x + candidate.rect.width
+                        && candidate.rect.y <= y
+                        && y < candidate.rect.y + candidate.rect.height
+                }) {
                     xs.extend([edge, edge - moving.width]);
                 }
             }
         }
         if moving.x <= right + 10. && moving.x + moving.width >= r.x - 10. {
             for (edge, inside) in [(r.y, r.y + 0.5), (bottom, bottom - 0.5)] {
-                if hit_test_z_order(front, x, inside).is_none() {
+                if !front.iter().any(|candidate| {
+                    candidate.rect.x <= x
+                        && x < candidate.rect.x + candidate.rect.width
+                        && candidate.rect.y <= inside
+                        && inside < candidate.rect.y + candidate.rect.height
+                }) {
                     ys.extend([edge, edge - moving.height]);
                 }
             }

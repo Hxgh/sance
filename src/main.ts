@@ -76,8 +76,9 @@ let { locale, t } = createTranslator(prefs.language);
 let backend: AppSnapshot | null = null;
 let library: LibrarySnapshot | null = null;
 let pendingUpdate: UpdateState | null = null;
-let refreshInFlight = false;
-let refreshQueued = false;
+let libraryQuerySeq = 0;
+let libraryRefreshTimer: number | null = null;
+let lastLibraryBackendKey = "";
 let mainToastTimer: number | null = null;
 
 const stopTooltips = initFlatTooltips();
@@ -95,6 +96,17 @@ const showMainToast = (text: string) => {
   }, 2000);
 };
 
+const libraryBackendKey = (b: AppSnapshot | null): string => {
+  if (!b) return "";
+  return [
+    b.platform,
+    b.permissions?.screen_capture ?? "",
+    b.shortcuts.capture.active,
+    b.shortcuts.pin.active,
+    b.shortcuts.restore.active,
+  ].join("\u001f");
+};
+
 const syncDocumentMeta = (syncBackend: boolean) => {
   const next = createTranslator(prefs.language);
   locale = next.locale;
@@ -110,6 +122,7 @@ const syncDocumentMeta = (syncBackend: boolean) => {
   if (backend) {
     topbar.setCaptureShortcut(backend.shortcuts.capture.active);
     topbar.renderUpdate(backend.update);
+    lastLibraryBackendKey = libraryBackendKey(backend);
     libraryView.render(library, backend);
     settingsDialog.render(backend, prefs, library);
     updateDialog.render(backend.update, backend.current_version);
@@ -136,27 +149,33 @@ const syncDetailFromSnapshot = (snap: LibrarySnapshot) => {
 };
 
 const refreshLibrary = () => {
-  if (refreshInFlight) {
-    refreshQueued = true;
-    return;
+  if (libraryRefreshTimer !== null) {
+    window.clearTimeout(libraryRefreshTimer);
+    libraryRefreshTimer = null;
   }
-  refreshInFlight = true;
-  refreshQueued = false;
+  const seq = ++libraryQuerySeq;
+  const filter = libraryView.getFilter();
+  const search = libraryView.getSearch();
+  const sourceApp = libraryView.getSourceApp();
   void api
-    .listLibrary(libraryView.getFilter(), libraryView.getSearch(), libraryView.getSourceApp())
+    .listLibrary(filter, search, sourceApp)
     .then((snap) => {
+      if (seq !== libraryQuerySeq) return;
       library = snap;
+      lastLibraryBackendKey = libraryBackendKey(backend);
       libraryView.render(library, backend);
       settingsDialog.render(backend, prefs, library);
       syncDetailFromSnapshot(snap);
     })
-    .catch(() => {})
-    .finally(() => {
-      refreshInFlight = false;
-      if (refreshQueued) {
-        refreshLibrary();
-      }
-    });
+    .catch(() => {});
+};
+
+const scheduleLibraryRefresh = () => {
+  if (libraryRefreshTimer !== null) return;
+  libraryRefreshTimer = window.setTimeout(() => {
+    libraryRefreshTimer = null;
+    refreshLibrary();
+  }, 80);
 };
 
 const renderBackend = () => {
@@ -169,7 +188,11 @@ const renderBackend = () => {
   applyHeaderStyle(prefs.header);
   topbar.setCaptureShortcut(backend.shortcuts.capture.active);
   topbar.renderUpdate(backend.update);
-  libraryView.render(library, backend);
+  const nextLibKey = libraryBackendKey(backend);
+  if (nextLibKey !== lastLibraryBackendKey) {
+    lastLibraryBackendKey = nextLibKey;
+    libraryView.render(library, backend);
+  }
   settingsDialog.render(backend, prefs);
   updateDialog.render(backend.update, backend.current_version);
 };
@@ -183,12 +206,14 @@ const applyBackendSnapshot = (next: AppSnapshot) => {
 let permissionCheck = 0;
 const applyPermissions = (next: PermissionState | undefined) => {
   if (!backend || !next) return;
-  if (
-    backend.permissions?.screen_capture === next.screen_capture &&
-    backend.permissions.accessibility === next.accessibility
-  ) return;
+  const prevScreen = backend.permissions?.screen_capture;
+  const prevAcc = backend.permissions?.accessibility;
+  if (prevScreen === next.screen_capture && prevAcc === next.accessibility) return;
   backend.permissions = next;
-  libraryView.render(library, backend);
+  if (prevScreen !== next.screen_capture) {
+    lastLibraryBackendKey = libraryBackendKey(backend);
+    libraryView.render(library, backend);
+  }
   settingsDialog.render(backend, prefs);
 };
 
@@ -305,7 +330,7 @@ const settingsDialog = createSettingsDialog(t, {
       .then((ws) => {
         if (backend) {
           backend.window_size = ws;
-          renderBackend();
+          settingsDialog.render(backend, prefs);
         }
       })
       .catch(() => {});
@@ -412,7 +437,9 @@ const settingsDialog = createSettingsDialog(t, {
       const next = await api.checkUpdate(false);
       if (backend) {
         backend.update = next;
-        renderBackend();
+        topbar.renderUpdate(next);
+        settingsDialog.render(backend, prefs);
+        updateDialog.render(next, backend.current_version);
       }
       return next;
     } catch {
@@ -559,12 +586,12 @@ refreshLibrary();
 const unlistenSize = onWindowSizeChanged((size) => {
   if (backend) {
     backend.window_size = size;
-    renderBackend();
+    settingsDialog.render(backend, prefs);
   }
 });
 
 const unlistenShortcut = onShortcutTrigger(() => {
-  refreshLibrary();
+  scheduleLibraryRefresh();
 });
 
 const onWindowKeyDown = (e: KeyboardEvent) => {
@@ -612,7 +639,7 @@ const unlistenDetail = onOpenDetail((id) => {
     if (entry) detailDialog.open(entry, entries);
   });
 });
-const unlistenLibrary = onLibraryChanged(refreshLibrary);
+const unlistenLibrary = onLibraryChanged(scheduleLibraryRefresh);
 const unlistenTools = onCaptureTools((tools) => {
   if (backend) applyBackendSnapshot({ ...backend, ...tools });
 });
@@ -646,7 +673,9 @@ const stopUpdateLifecycle = startUpdateLifecycle<UpdateState>({
     if (payload.status === "up_to_date") {
       backend.current_version = payload.current;
     }
-    renderBackend();
+    topbar.renderUpdate(payload);
+    settingsDialog.render(backend, prefs);
+    updateDialog.render(payload, backend.current_version);
   },
 });
 
@@ -656,6 +685,7 @@ window.addEventListener(
     window.removeEventListener("keydown", onWindowKeyDown);
     window.removeEventListener("focus", onWindowFocus);
     window.removeEventListener("languagechange", onLangChange);
+    if (libraryRefreshTimer !== null) window.clearTimeout(libraryRefreshTimer);
     if (mainToastTimer !== null) window.clearTimeout(mainToastTimer);
     stopChrome();
     stopHarden();

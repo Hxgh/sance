@@ -13,9 +13,9 @@ test("macOS window filtering, hover depth and Retina redaction", {
     execFileSync("clang", [
       "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-fblocks", "-mmacosx-version-min=15.0",
       "tests/native-overlay.m", "-framework", "AppKit", "-framework", "ScreenCaptureKit",
-      "-framework", "CoreImage", "-framework", "ApplicationServices", "-o", binary,
+      "-framework", "QuartzCore", "-framework", "CoreImage", "-framework", "ApplicationServices", "-o", binary,
     ]);
-    execFileSync(binary, { timeout: 15000 });
+    execFileSync(binary, { stdio: "inherit", timeout: 15000 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -51,7 +51,7 @@ static void writeSyntheticMp4(NSURL *url) {
     [writer addInput:input];
     assert([writer startWriting]);
     [writer startSessionAtSourceTime:kCMTimeZero];
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 450; i++) {
         while (!input.readyForMoreMediaData) usleep(1000);
         CVPixelBufferRef pb = NULL;
         assert(CVPixelBufferCreate(NULL, 128, 96, kCVPixelFormatType_32BGRA, NULL, &pb) == kCVReturnSuccess);
@@ -68,10 +68,10 @@ static void writeSyntheticMp4(NSURL *url) {
             }
         }
         CVPixelBufferUnlockBaseAddress(pb, 0);
-        assert([adaptor appendPixelBuffer:pb withPresentationTime:CMTimeMake(i, 15)]);
+        assert([adaptor appendPixelBuffer:pb withPresentationTime:CMTimeMake(i, 30)]);
         CVPixelBufferRelease(pb);
     }
-    [writer endSessionAtSourceTime:CMTimeMake(6, 15)];
+    [writer endSessionAtSourceTime:CMTimeMake(450, 30)];
     [input markAsFinished];
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(sem); }];
@@ -90,6 +90,7 @@ int main(void) {
 
         // Run off-main-thread on a background GCD queue (matches System.m dispatch).
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
         __block id res = nil;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
@@ -98,7 +99,7 @@ int main(void) {
                     @"dst": gif,
                     @"fps": @15,
                     @"seconds": @15,
-                    @"side": @960,
+                    @"side": @96,
                     @"bytes": @(32ULL * 1024 * 1024)
                 });
             }
@@ -106,8 +107,12 @@ int main(void) {
         });
         assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) == 0);
         assert([res isKindOfClass:NSDictionary.class] && !res[@"error"]);
-        assert([res[@"width"] intValue] == 128 && [res[@"height"] intValue] == 96);
-        assert([res[@"duration_ms"] longLongValue] > 0);
+        assert([res[@"width"] intValue] == 96 && [res[@"height"] intValue] == 72);
+        assert([res[@"duration_ms"] longLongValue] == 15000);
+        printf("15s MP4 128x96 30fps -> GIF 96x72 15fps: %.3fs\\n", NSProcessInfo.processInfo.systemUptime - start);
+        CGImageSourceRef frames = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:gif], NULL);
+        assert(frames && CGImageSourceGetCount(frames) == 225);
+        CFRelease(frames);
         NSString *b64 = res[@"thumb"];
         assert([b64 isKindOfClass:NSString.class] && b64.length > 20);
         NSData *thumb = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
@@ -130,7 +135,7 @@ int main(void) {
       "-framework", "ImageIO", "-framework", "UniformTypeIdentifiers",
       "-o", binary,
     ]);
-    execFileSync(binary, { timeout: 20000 });
+    execFileSync(binary, { stdio: "inherit", timeout: 20000 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

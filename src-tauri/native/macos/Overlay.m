@@ -1,6 +1,7 @@
 #import "SanceNative.h"
 #import <CoreImage/CoreImage.h>
 #import <unistd.h>
+#import <QuartzCore/QuartzCore.h>
 
 static BOOL contains(CGRect r, CGPoint p) {
     return p.x >= CGRectGetMinX(r) && p.y >= CGRectGetMinY(r) && p.x < CGRectGetMaxX(r) &&
@@ -75,7 +76,8 @@ typedef NS_ENUM(NSInteger, SNRedactStyle) {
 @property(strong) NSMutableArray<NSValue *> *points;
 @property(copy) NSString *text;
 @property(strong) NSImage *cachedRedaction;
-@property CGRect cachedBounds, cachedDrawRect;
+@property CGRect cachedDrawRect;
+@property CGFloat cachedScale;
 @end
 @implementation SNAnnotation
 @end
@@ -414,6 +416,8 @@ static const CGFloat kSubH = 34.0;
 
 @interface SNOverlay : NSView <NSTextFieldDelegate>
 @property(weak) SNCaptureSession *capture;
+@property(strong) CALayer *background;
+@property BOOL wasAffected;
 @property(strong) NSImage *image;
 @property(strong) NSData *data;
 @property(copy) NSString *displayID;
@@ -438,6 +442,21 @@ static const CGFloat kSubH = 34.0;
 - (void)cancelTextEditor;
 @end
 
+static SNOverlay *overlayForPanel(NSPanel *panel) {
+    NSView *host = panel.contentView;
+    return (SNOverlay *)([host isKindOfClass:SNOverlay.class] ? host : host.subviews.firstObject);
+}
+
+void SNRefreshOverlays(SNCaptureSession *s) {
+    for (NSPanel *panel in s.panels) {
+        SNOverlay *view = overlayForPanel(panel);
+        BOOL affected = contains(view.screen, s.cursor) || CGRectIntersectsRect(view.screen, s.selection);
+        if (affected || view.wasAffected)
+            view.needsDisplay = YES;
+        view.wasAffected = affected;
+    }
+}
+
 // Average the physical pixels in each cell, including cells straddling a
 // display boundary. Clamps out-of-screen padding cells to the nearest display edge
 // so blurred borders never pull in artificial gray.
@@ -446,7 +465,7 @@ static void sampleCell(SNCaptureSession *session, CGRect cell, uint32_t hash, BO
     uint64_t sum[3] = {0}, count = 0;
     int minLuma = 255, maxLuma = 0;
     for (NSPanel *panel in session.panels) {
-        SNOverlay *v = (SNOverlay *)panel.contentView;
+        SNOverlay *v = overlayForPanel(panel);
         CGRect r = CGRectIntersection(cell, v.screen);
         if (CGRectIsEmpty(r))
             continue;
@@ -475,7 +494,7 @@ static void sampleCell(SNCaptureSession *session, CGRect cell, uint32_t hash, BO
         SNOverlay *best = nil;
         CGFloat bestDist = CGFLOAT_MAX;
         for (NSPanel *panel in session.panels) {
-            SNOverlay *v = (SNOverlay *)panel.contentView;
+            SNOverlay *v = overlayForPanel(panel);
             CGFloat cx = clamp(mid.x, CGRectGetMinX(v.screen), CGRectGetMaxX(v.screen));
             CGFloat cy = clamp(mid.y, CGRectGetMinY(v.screen), CGRectGetMaxY(v.screen));
             CGFloat d = hypot(mid.x - cx, mid.y - cy);
@@ -598,8 +617,7 @@ static NSData *frostedPixels(NSData *grid, CGSize totalCells, NSInteger padCells
     return data;
 }
 
-static NSImage *buildRedaction(SNCaptureSession *session, SNAnnotation *ann, CGRect bounds,
-                               CGRect *drawRectOut) {
+static NSImage *buildRedaction(SNCaptureSession *session, SNAnnotation *ann, CGRect bounds) {
     BOOL frost = ann.redactStyle == SNRedactFrosted;
     CGFloat t = strengthFraction(ann.redactStrength);
     CGFloat cell = frost ? 2.0 : mosaicBlockForStrength(ann.redactStrength);
@@ -610,15 +628,18 @@ static NSImage *buildRedaction(SNCaptureSession *session, SNAnnotation *ann, CGR
     size_t innerCols = (size_t)MAX(1, gx1 - gx0);
     size_t innerRows = (size_t)MAX(1, gy1 - gy0);
     CGRect drawRect = CGRectMake(gx0 * cell, gy0 * cell, innerCols * cell, innerRows * cell);
-    if (drawRectOut)
-        *drawRectOut = drawRect;
 
     CGFloat scale = 1;
     for (NSPanel *panel in session.panels) {
-        SNOverlay *v = (SNOverlay *)panel.contentView;
+        SNOverlay *v = overlayForPanel(panel);
         if (CGRectIntersectsRect(v.screen, bounds))
             scale = MAX(scale, v.pixels.width / v.screen.size.width);
     }
+
+    if (ann.cachedRedaction && CGRectEqualToRect(ann.cachedDrawRect, drawRect) && ann.cachedScale == scale)
+        return ann.cachedRedaction;
+    ann.cachedDrawRect = drawRect;
+    ann.cachedScale = scale;
 
     CGFloat sigmaPt = 8.0 + 22.0 * pow(t, 0.85);
     NSInteger padCells = frost ? (NSInteger)ceil(sigmaPt * 2.0 / cell) : 0;
@@ -715,12 +736,7 @@ static void drawRedaction(SNAnnotation *ann, SNCaptureSession *session, CGPoint 
     CGRect bounds = redactBounds(ann);
     if (CGRectIsEmpty(bounds))
         return;
-    if (!ann.cachedRedaction || !CGRectEqualToRect(ann.cachedBounds, bounds)) {
-        CGRect drawRect = bounds;
-        ann.cachedRedaction = buildRedaction(session, ann, bounds, &drawRect);
-        ann.cachedBounds = bounds;
-        ann.cachedDrawRect = drawRect;
-    }
+    ann.cachedRedaction = buildRedaction(session, ann, bounds);
     [NSGraphicsContext saveGraphicsState];
     [redactClipPath(ann, origin) addClip];
     CGRect dst = CGRectOffset(ann.cachedDrawRect, -origin.x, -origin.y);
@@ -856,8 +872,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     return YES;
 }
 - (void)refresh {
-    for (NSPanel *panel in self.capture.panels)
-        panel.contentView.needsDisplay = YES;
+    SNRefreshOverlays(self.capture);
 }
 - (CGPoint)point:(NSEvent *)e {
     CGPoint p = [self.window convertPointToScreen:e.locationInWindow];
@@ -865,7 +880,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
 }
 - (NSString *)recordDisplay {
     for (NSPanel *panel in self.capture.panels) {
-        SNOverlay *view = (SNOverlay *)panel.contentView;
+        SNOverlay *view = overlayForPanel(panel);
         if (CGRectContainsRect(view.screen, self.capture.selection))
             return view.displayID;
     }
@@ -1248,11 +1263,18 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     // A same-process AX hit would see our own overlay, not the frozen pin/window.
     BOOL ax = s.ax && pid && pid != getpid();
     uint64_t ctx = s.ctx;
+    if (!s.active || s.revision != revision)
+        return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 70 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
       if (!s.active || s.revision != revision)
           return;
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        // revision is atomic; active and all AppKit state stay on the main queue.
+        if (s.revision != revision)
+            return;
         NSArray *chain = ax ? controls(pid, p, limit) : nil;
+        if (s.revision != revision)
+            return;
         CGRect edge = chain.count ? CGRectZero : sn_edge(ctx, p, limit);
         dispatch_async(dispatch_get_main_queue(), ^{
           if (!s.active || s.revision != revision || s.locked || self.down)
@@ -1405,6 +1427,8 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         if (s.activeTool == SNToolRecord && subStyle >= 0) {
             if (!self.recordRestriction) {
                 NSString *fmt = subStyle == 1 ? @"gif" : @"mp4";
+                if (s.windows.count)
+                    s.source = SNResolveSource(s.windows, s.selection);
                 [s finish:@{@"kind":@"record", @"format":fmt, @"rect":SNRect(s.selection),
                             @"display_id":self.recordDisplay, @"source":s.source ?: NSNull.null}];
             }
@@ -1562,7 +1586,6 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         CGPoint clamped = CGPointMake(clamp(p.x, CGRectGetMinX(s.selection), CGRectGetMaxX(s.selection)),
                                       clamp(p.y, CGRectGetMinY(s.selection), CGRectGetMaxY(s.selection)));
         _draft.end = clamped;
-        _draft.cachedRedaction = nil;
         if (_draft.points) {
             CGPoint prev = _draft.points.lastObject.pointValue;
             if (hypot(clamped.x - prev.x, clamped.y - prev.y) >= 2.0)
@@ -1601,7 +1624,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         }
         s.selection = CGRectStandardize(CGRectMake(a.x, a.y, p.x - a.x, p.y - a.y));
     }
-    s.source = SNResolveSource(s.windows, s.selection);
+    s.source = nil;
     s.locked = YES;
     [self refresh];
 }
@@ -1621,6 +1644,8 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         return;
     }
     self.capture.locked = !CGRectIsEmpty(self.capture.selection);
+    if (self.capture.locked && self.capture.windows.count)
+        self.capture.source = SNResolveSource(self.capture.windows, self.capture.selection);
     CGPoint local = [self convertPoint:e.locationInWindow fromView:nil];
     _hoveredAction = [self hitAction:local];
     [self updateCursorForLocal:local global:[self point:e]];
@@ -1694,7 +1719,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         [self selectTool:SNToolText];
     } else if ([k isEqual:@"c"]) {
         for (NSPanel *panel in s.panels.copy) {
-            SNOverlay *v = (SNOverlay *)panel.contentView;
+            SNOverlay *v = overlayForPanel(panel);
             if (!contains(v.screen, s.cursor))
                 continue;
             NSArray *colors = v.colors;
@@ -1758,15 +1783,19 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
 }
 
 - (void)drawRect:(NSRect)dirty {
-    (void)dirty;
     SNCaptureSession *s = self.capture;
     CGRect r = CGRectOffset(s.selection, -_screen.origin.x, -_screen.origin.y);
-    [_image drawInRect:self.bounds
+    if (_background) {
+        NSRectFillUsingOperation(dirty, NSCompositingOperationClear);
+    } else {
+        // Standalone/offscreen rendering has no composited background.
+        [_image drawInRect:self.bounds
               fromRect:NSZeroRect
              operation:NSCompositingOperationCopy
               fraction:1
         respectFlipped:YES
                  hints:nil];
+    }
 
     if (s.translated) SNDrawTranslations(s.translations,r);
     [s.reader draw:r];
@@ -2150,7 +2179,14 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
 @end
 
 void SNReleaseOverlay(NSPanel *panel) {
-    SNOverlay *view = (SNOverlay *)panel.contentView;
+    SNOverlay *view = overlayForPanel(panel);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    view.background.contents = nil;
+    [view.background removeFromSuperlayer];
+    [CATransaction commit];
+    view.background = nil;
+    view.draft = nil;
     view.image = nil;
     view.data = nil;
     panel.contentView = nil;
@@ -2158,7 +2194,7 @@ void SNReleaseOverlay(NSPanel *panel) {
 
 BOOL SNPrepareCommit(SNCaptureSession *self) {
     for (NSPanel *p in self.panels) {
-        SNOverlay *v = (SNOverlay *)p.contentView;
+        SNOverlay *v = overlayForPanel(p);
         [v commitTextEditor];
         [v finishDraft];
     }
@@ -2172,7 +2208,7 @@ BOOL SNPrepareCommit(SNCaptureSession *self) {
     CGRect sel = self.selection;
     CGFloat maxScaleX = 1.0, maxScaleY = 1.0;
     for (NSPanel *p in self.panels) {
-        SNOverlay *v = (SNOverlay *)p.contentView;
+        SNOverlay *v = overlayForPanel(p);
         if (CGRectIntersectsRect(v.screen, sel) && v.screen.size.width > 0 && v.screen.size.height > 0) {
             maxScaleX = MAX(maxScaleX, v.pixels.width / v.screen.size.width);
             maxScaleY = MAX(maxScaleY, v.pixels.height / v.screen.size.height);
@@ -2197,7 +2233,7 @@ BOOL SNPrepareCommit(SNCaptureSession *self) {
     NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:YES];
     NSGraphicsContext.currentContext = ctx;
     for (NSPanel *p in self.panels) {
-        SNOverlay *v = (SNOverlay *)p.contentView;
+        SNOverlay *v = overlayForPanel(p);
         if (!CGRectIntersectsRect(v.screen, sel))
             continue;
         CGRect dst = CGRectOffset(v.screen, -sel.origin.x, -sel.origin.y);
@@ -2223,7 +2259,7 @@ BOOL SNPrepareCommit(SNCaptureSession *self) {
 }
 
 void SNPresent(SNCaptureSession *self, NSDictionary<NSNumber *, NSData *> *frames,
-               NSDictionary<NSNumber *, NSValue *> *sizes) {
+               NSDictionary<NSNumber *, id> *images) {
     SNOverlay *focus = nil;
     CGPoint cursor = SNFlip((CGRect){NSEvent.mouseLocation, CGSizeZero}).origin;
     for (NSScreen *screen in NSScreen.screens) {
@@ -2231,7 +2267,8 @@ void SNPresent(SNCaptureSession *self, NSDictionary<NSNumber *, NSData *> *frame
         NSData *data = frames[key];
         if (!data)
             continue;
-        CGSize size = sizes[key].sizeValue;
+        CGImageRef cg = (__bridge CGImageRef)images[key];
+        CGSize size = CGSizeMake(CGImageGetWidth(cg), CGImageGetHeight(cg));
         SNKeyPanel *panel = [[SNKeyPanel alloc]
             initWithContentRect:screen.frame
                       styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
@@ -2257,16 +2294,19 @@ void SNPresent(SNCaptureSession *self, NSDictionary<NSNumber *, NSData *> *frame
         view.work = SNFlip(screen.visibleFrame);
         view.data = data;
         view.pixels = size;
-        CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
-        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        CGImageRef cg = CGImageCreate(size.width, size.height, 8, 32, size.width * 4, space,
-                                      kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst, provider, NULL,
-                                      false, kCGRenderingIntentDefault);
         view.image = [[NSImage alloc] initWithCGImage:cg size:screen.frame.size];
-        CGImageRelease(cg);
-        CGColorSpaceRelease(space);
-        CGDataProviderRelease(provider);
-        panel.contentView = view;
+        NSView *host = panel.contentView;
+        host.wantsLayer = YES;
+        CALayer *background = [CALayer layer];
+        background.frame = host.bounds;
+        background.opaque = YES;
+        background.contentsGravity = kCAGravityResize;
+        background.contentsScale = size.width / screen.frame.size.width;
+        background.contents = (__bridge id)cg;
+        [host.layer addSublayer:background];
+        view.background = background;
+        view.wantsLayer = YES;
+        [host addSubview:view];
         [panel makeFirstResponder:view];
         [self.panels addObject:panel];
         if (contains(view.screen, cursor))

@@ -95,25 +95,41 @@ fn dimensions(w: u32, h: u32, format: RecordingFormat, limit: u32) -> (u32, u32)
 // BT.601 limited range. Each interleaved UV pair covers a 2x2 luma block.
 fn nv12(src: &[u8], width: usize, out: &mut [u8]) {
     let (y, uv) = out.split_at_mut(src.len() / 4);
-    for (row, rows) in src.chunks_exact(width * 8).enumerate() {
+    for ((rows, luma), chroma) in src
+        .chunks_exact(width * 8)
+        .zip(y.chunks_exact_mut(width * 2))
+        .zip(uv.chunks_exact_mut(width))
+    {
         let (top, bottom) = rows.split_at(width * 4);
-        for x in (0..width).step_by(2) {
-            let (mut r, mut g, mut b) = (0, 0, 0);
-            for (dy, line) in [top, bottom].into_iter().enumerate() {
-                for dx in 0..2 {
-                    let p = &line[(x + dx) * 4..];
-                    let (rr, gg, bb) = (p[2] as i32, p[1] as i32, p[0] as i32);
-                    y[(row * 2 + dy) * width + x + dx] =
-                        (((66 * rr + 129 * gg + 25 * bb + 128) >> 8) + 16) as u8;
+        let (yt, yb) = luma.split_at_mut(width);
+        for ((((a, b), c), d), pair) in top
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(bottom.as_chunks::<8>().0)
+            .zip(yt.as_chunks_mut::<2>().0)
+            .zip(yb.as_chunks_mut::<2>().0)
+            .zip(chroma.as_chunks_mut::<2>().0)
+        {
+            let (mut r, mut g, mut bsum) = (0, 0, 0);
+            for (line, dest) in [(a, c), (b, d)] {
+                for (pixel, value) in line.as_chunks::<4>().0.iter().zip(dest) {
+                    let [bb, gg, rr, _] = pixel.map(i32::from);
+                    *value = (((66 * rr + 129 * gg + 25 * bb + 128) >> 8) + 16) as u8;
                     r += rr;
                     g += gg;
-                    b += bb;
+                    bsum += bb;
                 }
             }
-            uv[row * width + x] = (((-38 * r - 74 * g + 112 * b + 512) >> 10) + 128) as u8;
-            uv[row * width + x + 1] = (((112 * r - 94 * g - 18 * b + 512) >> 10) + 128) as u8;
+            pair[0] = (((-38 * r - 74 * g + 112 * bsum + 512) >> 10) + 128) as u8;
+            pair[1] = (((112 * r - 94 * g - 18 * bsum + 512) >> 10) + 128) as u8;
         }
     }
+}
+
+fn sample_timing(tick: u64, fps: u64) -> (i64, i64) {
+    const SECOND: u64 = 10_000_000;
+    ((tick * SECOND / fps) as i64, (SECOND / fps) as i64)
 }
 
 struct Module(HMODULE);
@@ -143,6 +159,7 @@ impl Drop for Module {
 const UNAVAILABLE: &str = "media_foundation_unavailable";
 type Raw = *mut c_void;
 type Create = unsafe extern "system" fn(*mut Raw) -> HRESULT;
+type Allocator = unsafe extern "system" fn(*const windows_core::GUID, *mut Raw) -> HRESULT;
 type Buffer = unsafe extern "system" fn(u32, *mut Raw) -> HRESULT;
 type Shutdown = unsafe extern "system" fn() -> HRESULT;
 type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
@@ -161,6 +178,7 @@ struct Foundation {
     shutdown: Shutdown,
     sample: Create,
     buffer: Buffer,
+    allocator: Allocator,
     media_type: Create,
     attributes: Attributes,
     writer: Writer,
@@ -193,6 +211,7 @@ impl Foundation {
                 shutdown,
                 sample,
                 buffer,
+                allocator: export!(plat, "MFCreateVideoSampleAllocatorEx", Allocator),
                 media_type,
                 attributes,
                 writer,
@@ -207,10 +226,12 @@ struct Mp4 {
     // Drop the COM writer before shutdown and DLL release.
     writer: IMFSinkWriter,
     stream: u32,
+    fps: u64,
+    pool: Option<IMFVideoSampleAllocator>,
     mf: Foundation,
 }
 impl Mp4 {
-    fn open(mf: Foundation, path: &Path, w: u32, h: u32) -> windows_core::Result<Self> {
+    fn open(mf: Foundation, path: &Path, w: u32, h: u32, fps: u64) -> windows_core::Result<Self> {
         unsafe {
             let mut raw = null_mut();
             (mf.attributes)(&mut raw, 1).ok()?;
@@ -226,7 +247,7 @@ impl Mp4 {
                 t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                 t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
                 t.SetUINT64(&MF_MT_FRAME_SIZE, (u64::from(w) << 32) | u64::from(h))?;
-                t.SetUINT64(&MF_MT_FRAME_RATE, (30 << 32) | 1)?;
+                t.SetUINT64(&MF_MT_FRAME_RATE, (fps << 32) | 1)?;
                 t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1)?;
                 t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
                 Ok(t)
@@ -238,25 +259,55 @@ impl Mp4 {
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, w)?;
             writer.SetInputMediaType(stream, &input, None)?;
             writer.BeginWriting()?;
-            Ok(Self { writer, stream, mf })
+            // The sink may retain samples asynchronously. Only reuse buffers it has released.
+            let pool = (mf.allocator)(&IMFVideoSampleAllocator::IID, &mut raw)
+                .ok()
+                .ok()
+                .and_then(|_| {
+                    let pool = IMFVideoSampleAllocator::from_raw(raw);
+                    pool.InitializeSampleAllocator(4, &input).ok().map(|_| pool)
+                });
+            Ok(Self {
+                writer,
+                stream,
+                fps,
+                pool,
+                mf,
+            })
         }
     }
-    fn write(&self, data: &[u8], width: usize, time: Duration) -> windows_core::Result<()> {
+    fn write(&self, data: &[u8], width: usize, tick: u64) -> windows_core::Result<()> {
         unsafe {
             let size = data.len() / 4 * 3 / 2;
             let mut raw = null_mut();
-            (self.mf.buffer)(size as u32, &mut raw).ok()?;
-            let buffer = IMFMediaBuffer::from_raw(raw);
+            let sample =
+                if let Some(sample) = self.pool.as_ref().and_then(|p| p.AllocateSample().ok()) {
+                    sample
+                } else {
+                    // Fallback for unsupported layouts or a backlog larger than the pool.
+                    (self.mf.buffer)(size as u32, &mut raw).ok()?;
+                    let buffer = IMFMediaBuffer::from_raw(raw);
+                    (self.mf.sample)(&mut raw).ok()?;
+                    let sample = IMFSample::from_raw(raw);
+                    sample.AddBuffer(&buffer)?;
+                    sample
+                };
+            let buffer = sample.GetBufferByIndex(0)?;
             let mut bytes = null_mut();
-            buffer.Lock(&mut bytes, None, None)?;
+            let mut capacity = 0;
+            buffer.Lock(&mut bytes, Some(&mut capacity), None)?;
+            if (capacity as usize) < size {
+                buffer.Unlock()?;
+                return Err(windows_core::Error::from_hresult(windows_core::HRESULT(
+                    0x8007007Au32 as i32,
+                )));
+            }
             nv12(data, width, std::slice::from_raw_parts_mut(bytes, size));
             buffer.Unlock()?;
             buffer.SetCurrentLength(size as u32)?;
-            (self.mf.sample)(&mut raw).ok()?;
-            let sample = IMFSample::from_raw(raw);
-            sample.AddBuffer(&buffer)?;
-            sample.SetSampleTime((time.as_nanos() / 100) as i64)?;
-            sample.SetSampleDuration(10_000_000 / 30)?;
+            let (time, duration) = sample_timing(tick, self.fps);
+            sample.SetSampleTime(time)?;
+            sample.SetSampleDuration(duration)?;
             self.writer.WriteSample(self.stream, &sample)
         }
     }
@@ -267,14 +318,20 @@ fn message(e: impl std::fmt::Display) -> String {
 }
 enum Encoder {
     Mp4(Mp4),
-    Gif(gif::Encoder<BufWriter<File>>),
+    Gif(gif::Encoder<BufWriter<File>>, Vec<u8>),
 }
 impl Encoder {
     fn open(req: &RecordingRequest, w: u32, h: u32) -> Result<Self, String> {
         match req.prefs.format {
-            RecordingFormat::Mp4 => Mp4::open(Foundation::start()?, &req.staged_path, w, h)
-                .map(Self::Mp4)
-                .map_err(|_| UNAVAILABLE.into()),
+            RecordingFormat::Mp4 => Mp4::open(
+                Foundation::start()?,
+                &req.staged_path,
+                w,
+                h,
+                u64::from(req.prefs.fps),
+            )
+            .map(Self::Mp4)
+            .map_err(|_| UNAVAILABLE.into()),
             RecordingFormat::Gif => {
                 // Stable 6x6x6 colour cube plus 40 greys avoids per-frame palette training.
                 let mut palette = Vec::with_capacity(768);
@@ -288,30 +345,28 @@ impl Encoder {
                 let mut gif =
                     gif::Encoder::new(file, w as u16, h as u16, &palette).map_err(message)?;
                 gif.set_repeat(gif::Repeat::Infinite).map_err(message)?;
-                Ok(Self::Gif(gif))
+                Ok(Self::Gif(gif, Vec::with_capacity(w as usize * h as usize)))
             }
         }
     }
-    fn write(&mut self, data: &[u8], w: u32, time: Duration, delay_cs: u16) -> Result<(), String> {
+    fn write(&mut self, data: &[u8], w: u32, tick: u64, delay_cs: u16) -> Result<(), String> {
         match self {
-            Self::Mp4(mp4) => mp4.write(data, w as usize, time).map_err(message),
-            Self::Gif(gif) => {
+            Self::Mp4(mp4) => mp4.write(data, w as usize, tick).map_err(message),
+            Self::Gif(gif, indices) => {
                 let level = |v: u8| ((v as u16 + 25) / 51) as u8;
-                let indices: Vec<u8> = data
-                    .chunks_exact(4)
-                    .map(|p| {
-                        if p[0] == p[1] && p[1] == p[2] {
-                            216 + ((p[0] as u16 * 39 + 127) / 255) as u8
-                        } else {
-                            level(p[2]) * 36 + level(p[1]) * 6 + level(p[0])
-                        }
-                    })
-                    .collect();
+                indices.clear();
+                indices.extend(data.chunks_exact(4).map(|p| {
+                    if p[0] == p[1] && p[1] == p[2] {
+                        216 + ((p[0] as u16 * 39 + 127) / 255) as u8
+                    } else {
+                        level(p[2]) * 36 + level(p[1]) * 6 + level(p[0])
+                    }
+                }));
                 let frame = gif::Frame {
                     width: w as u16,
                     height: (indices.len() / w as usize) as u16,
                     delay: delay_cs,
-                    buffer: indices.into(),
+                    buffer: indices.as_slice().into(),
                     ..Default::default()
                 };
                 gif.write_frame(&frame).map_err(message)
@@ -321,7 +376,7 @@ impl Encoder {
     fn finish(self) -> Result<(), String> {
         match self {
             Self::Mp4(mp4) => unsafe { mp4.writer.Finalize().map_err(message) },
-            Self::Gif(gif) => gif.into_inner().map_err(message)?.flush().map_err(message),
+            Self::Gif(gif, _) => gif.into_inner().map_err(message)?.flush().map_err(message),
         }
     }
 }
@@ -683,7 +738,7 @@ fn run(
             );
             sink(RecordingEvent::Started);
         }
-        encoder.write(pixels, w, elapsed, delay_cs)?;
+        encoder.write(pixels, w, tick, delay_cs)?;
         // Reserve a worst-case GIF frame or space for queued H.264 samples and MP4 tables.
         let reserve = if req.prefs.format == RecordingFormat::Gif {
             u64::from(w) * u64::from(h) * 2 + 16384
@@ -708,6 +763,31 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn requested_frame_rates_use_absolute_ticks() {
+        for (fps, duration) in [(15, 666_666), (24, 416_666), (30, 333_333)] {
+            assert_eq!(sample_timing(0, fps), (0, duration));
+            assert_eq!(sample_timing(1, fps), (duration, duration));
+            assert_eq!(sample_timing(fps * 60, fps), (600_000_000, duration));
+        }
+    }
+    #[test]
+    fn nv12_preserves_block_order() {
+        let mut out = [0; 24];
+        let row = [[0, 0, 255, 255].repeat(2), [255, 0, 0, 255].repeat(2)].concat();
+        nv12(
+            &[row.repeat(2), [0, 0, 0, 0].repeat(8)].concat(),
+            4,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [
+                82, 82, 41, 41, 82, 82, 41, 41, 16, 16, 16, 16, 16, 16, 16, 16, 90, 240, 240, 110,
+                128, 128, 128, 128
+            ]
+        );
+    }
     #[test]
     fn nv12_averages_chroma_and_ignores_alpha() {
         let mut out = [0; 6];
