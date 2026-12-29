@@ -511,11 +511,14 @@ UPDATE entries SET media_kind=CASE source WHEN '"clipboard_text"' THEN 'text' WH
         &self,
         filter: LibraryFilter,
         search: &str,
+        source_app: Option<&str>,
         active: &HashSet<String>,
         through: &HashSet<String>,
         policy: &RetentionPolicy,
     ) -> Result<LibrarySnapshot> {
-        let mut snapshot = self.store()?.query(filter, search, active, through, policy);
+        let mut snapshot = self
+            .store()?
+            .query(filter, search, source_app, active, through, policy);
         snapshot.library_dir = self.root.clone().unwrap_or_default();
         Ok(snapshot)
     }
@@ -806,12 +809,12 @@ PRAGMA user_version=1;",
             db.update_click_through(&id, true).unwrap();
             let active = HashSet::from([id.clone()]);
             let snap = db
-                .query(LibraryFilter::Saved, "missing", &active, &active, &p)
+                .query(LibraryFilter::Saved, "missing", None, &active, &active, &p)
                 .unwrap();
             assert_eq!(snap.click_through_count, 1);
             assert!(snap.entries.is_empty());
             assert_eq!(
-                db.query(LibraryFilter::All, "ÉTÉ", &active, &active, &p)
+                db.query(LibraryFilter::All, "ÉTÉ", None, &active, &active, &p)
                     .unwrap()
                     .entries
                     .len(),

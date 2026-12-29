@@ -12,6 +12,7 @@ import type {
   LibraryFilter,
   LibrarySnapshot,
   ShortcutAction,
+  TranslatePriority,
   UpdateState,
   WindowSizeSnapshot,
 } from "../model/types";
@@ -55,8 +56,8 @@ export const api = {
   setProtectedEntry: (id: string, protectedEntry: boolean) =>
     invoke<void>("set_protected_entry", { id, protected: protectedEntry }),
   triggerCapture: () => invoke<void>("trigger_capture"),
-  listLibrary: (filter: LibraryFilter, search: string) =>
-    invoke<LibrarySnapshot>("list_library", { filter, search }),
+  listLibrary: (filter: LibraryFilter, search: string, sourceApp?: string | null) =>
+    invoke<LibrarySnapshot>("list_library", { filter, search, sourceApp: sourceApp ?? null }),
   setRetention: (days: number | null, maxMb: number) =>
     invoke<AppSnapshot>("set_retention", { days, maxMb }),
   pinEntry: (id: string) => invoke<LibrarySnapshot>("pin_entry", { id }),
@@ -90,6 +91,7 @@ export const api = {
     customEndpoint: string,
     libreEndpoint: string,
     targetLang: string,
+    priority?: TranslatePriority,
   ) =>
     invoke<AppSnapshot>("set_translate_config", {
       freeChainEnabled,
@@ -97,6 +99,7 @@ export const api = {
       customEndpoint,
       libreEndpoint,
       targetLang,
+      priority: priority ?? null,
     }),
   setTranslateApiKey: (apiKey: string) =>
     invoke<AppSnapshot>("set_translate_api_key", { apiKey }),

@@ -17,6 +17,21 @@ pub enum CustomTranslateKind {
     Deepl,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslatePriority {
+    #[default]
+    Auto,
+    PreferMymemory,
+    PreferCustom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TranslateProviderStatus {
+    pub id: String,
+    pub cooldown_secs: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TranslateConfig {
     pub free_chain_enabled: bool,
@@ -26,6 +41,8 @@ pub struct TranslateConfig {
     pub libre_endpoint: String,
     #[serde(default)]
     pub target_lang: String,
+    #[serde(default)]
+    pub priority: TranslatePriority,
     pub has_custom_key: bool,
 }
 
@@ -431,6 +448,65 @@ impl TranslateEngine {
             .map(str::to_owned)
             .ok_or(Failure::Invalid)
     }
+    fn ordered_providers(cfg: &TranslateConfig, has_key: bool) -> Vec<&'static str> {
+        let custom = if has_key {
+            match cfg.custom_kind {
+                CustomTranslateKind::OpenAiCompatible => Some("openai_compatible"),
+                CustomTranslateKind::Deepl => Some("deepl"),
+                CustomTranslateKind::None => None,
+            }
+        } else {
+            None
+        };
+        let mut free = Vec::new();
+        if cfg.free_chain_enabled {
+            match cfg.priority {
+                TranslatePriority::PreferMymemory => {
+                    free.push("mymemory");
+                    free.push("google");
+                }
+                _ => {
+                    free.push("google");
+                    free.push("mymemory");
+                }
+            }
+            if !cfg.libre_endpoint.is_empty() {
+                free.push("libretranslate");
+            }
+        }
+        let mut providers = Vec::new();
+        if cfg.priority == TranslatePriority::PreferCustom {
+            if let Some(c) = custom {
+                providers.push(c);
+            }
+            providers.extend(free);
+        } else {
+            providers.extend(free);
+            if let Some(c) = custom {
+                providers.push(c);
+            }
+        }
+        providers
+    }
+    pub fn chain_status(&self, cfg: &TranslateConfig) -> Vec<TranslateProviderStatus> {
+        let now = Instant::now();
+        let circuits = self.circuits.lock().unwrap_or_else(|e| e.into_inner());
+        Self::ordered_providers(cfg, cfg.has_custom_key)
+            .into_iter()
+            .map(|id| {
+                let cooldown_secs = circuits
+                    .get(id)
+                    .and_then(|s| s.until)
+                    .and_then(|t| t.checked_duration_since(now))
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                TranslateProviderStatus {
+                    id: id.into(),
+                    cooldown_secs,
+                }
+            })
+            .collect()
+    }
     pub async fn translate(
         &self,
         cfg: &TranslateConfig,
@@ -441,21 +517,7 @@ impl TranslateEngine {
         if req.text.trim().is_empty() || req.target_lang.is_empty() {
             return Err("invalid_translation_request".into());
         }
-        let mut providers = Vec::new();
-        if cfg.free_chain_enabled {
-            providers.push("google");
-            providers.push("mymemory");
-            if !cfg.libre_endpoint.is_empty() {
-                providers.push("libretranslate")
-            }
-        }
-        if key.is_some_and(|v| !v.is_empty()) {
-            match cfg.custom_kind {
-                CustomTranslateKind::OpenAiCompatible => providers.push("openai_compatible"),
-                CustomTranslateKind::Deepl => providers.push("deepl"),
-                _ => {}
-            }
-        }
+        let providers = Self::ordered_providers(cfg, key.is_some_and(|v| !v.is_empty()));
         for provider in providers {
             if exclude_providers.iter().any(|s| s == provider) || !self.available(provider) {
                 continue;

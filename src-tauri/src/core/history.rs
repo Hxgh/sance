@@ -192,12 +192,19 @@ pub struct StorageStats {
     pub recording_count: usize,
     pub saved_bytes: u64,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SourceAppCount {
+    pub name: String,
+    pub count: usize,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct LibrarySnapshot {
     #[serde(flatten)]
     pub stats: StorageStats,
     pub library_dir: PathBuf,
     pub retention_policy: RetentionPolicy,
+    pub source_apps: Vec<SourceAppCount>,
     pub entries: Vec<LibraryEntryView>,
     pub total_bytes: u64,
     pub total_count: usize,
@@ -335,15 +342,18 @@ impl HistoryStore {
         &self,
         filter: LibraryFilter,
         search: &str,
+        source_app: Option<&str>,
         active_ids: &HashSet<String>,
         click_through_ids: &HashSet<String>,
         policy: &RetentionPolicy,
     ) -> LibrarySnapshot {
         let needle = search.trim().to_lowercase();
+        let app_filter = source_app.map(str::trim).filter(|s| !s.is_empty());
         let mut entries = Vec::new();
         let mut pinned_count = 0usize;
         let mut saved_count = 0usize;
         let mut total_bytes = 0u64;
+        let mut app_counts: Vec<SourceAppCount> = Vec::new();
         let mut stats = StorageStats {
             image_bytes: 0,
             image_count: 0,
@@ -369,11 +379,47 @@ impl HistoryStore {
             }
             total_bytes = total_bytes.saturating_add(e.file_size);
 
+            if let Some(raw_app) = e.source_app.as_deref() {
+                let mut seen = Vec::new();
+                for part in raw_app
+                    .split(" + ")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if seen.iter().any(|s: &&str| s.eq_ignore_ascii_case(part)) {
+                        continue;
+                    }
+                    seen.push(part);
+                    if let Some(item) = app_counts
+                        .iter_mut()
+                        .find(|a| a.name.eq_ignore_ascii_case(part))
+                    {
+                        item.count += 1;
+                    } else {
+                        app_counts.push(SourceAppCount {
+                            name: part.to_owned(),
+                            count: 1,
+                        });
+                    }
+                }
+            }
+
             match filter {
                 LibraryFilter::All => {}
                 LibraryFilter::Pinned if !is_pinned => continue,
                 LibraryFilter::Saved if !e.is_saved => continue,
                 _ => {}
+            }
+
+            if let Some(target_app) = app_filter {
+                let matched = e.source_app.as_deref().is_some_and(|raw| {
+                    raw.split(" + ")
+                        .map(str::trim)
+                        .any(|part| part.eq_ignore_ascii_case(target_app))
+                });
+                if !matched {
+                    continue;
+                }
             }
 
             if !needle.is_empty() {
@@ -403,6 +449,8 @@ impl HistoryStore {
             });
         }
 
+        app_counts.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+
         LibrarySnapshot {
             entries,
             total_bytes,
@@ -413,6 +461,7 @@ impl HistoryStore {
             stats,
             library_dir: PathBuf::new(),
             retention_policy: policy.clone(),
+            source_apps: app_counts,
             retention_days: policy.images.days,
             max_bytes: policy.images.max_bytes,
         }
@@ -493,7 +542,14 @@ pub(crate) mod tests {
         }
         let active = HashSet::from(["active".to_string()]);
         assert_eq!(store.cleanup(2, &policy, &active), 3);
-        let snap = store.query(LibraryFilter::All, "", &active, &HashSet::new(), &policy);
+        let snap = store.query(
+            LibraryFilter::All,
+            "",
+            None,
+            &active,
+            &HashSet::new(),
+            &policy,
+        );
         assert_eq!(snap.total_count, 4);
         assert_eq!(snap.stats.saved_bytes, 999);
         assert_eq!(snap.stats.image_count, 1);
@@ -565,6 +621,7 @@ pub(crate) mod tests {
         let by_ocr = store.query(
             LibraryFilter::All,
             "world",
+            None,
             &HashSet::new(),
             &HashSet::new(),
             &RetentionPolicy::default(),
@@ -574,11 +631,24 @@ pub(crate) mod tests {
         let by_app = store.query(
             LibraryFilter::All,
             "term",
+            None,
             &HashSet::new(),
             &HashSet::new(),
             &RetentionPolicy::default(),
         );
         assert_eq!(by_app.entries.len(), 1);
+
+        let by_enum = store.query(
+            LibraryFilter::All,
+            "",
+            Some("Terminal"),
+            &HashSet::new(),
+            &HashSet::new(),
+            &RetentionPolicy::default(),
+        );
+        assert_eq!(by_enum.entries.len(), 1);
+        assert_eq!(by_enum.source_apps.len(), 1);
+        assert_eq!(by_enum.source_apps[0].name, "Terminal");
     }
 
     #[test]

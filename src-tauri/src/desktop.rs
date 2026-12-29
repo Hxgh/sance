@@ -7,7 +7,9 @@ use crate::core::overlay_translate::{
 };
 use crate::core::pin_state::PinRegistry;
 use crate::core::recording::*;
-use crate::core::translate::{CustomTranslateKind, TranslateConfig};
+use crate::core::translate::{
+    CustomTranslateKind, TranslateConfig, TranslatePriority, TranslateProviderStatus,
+};
 use crate::core::{
     frame::*,
     history::{HistoryEntry, ItemSource, LibraryEntryView},
@@ -232,7 +234,9 @@ pub struct RetentionSnapshot {
 pub struct AppSnapshot {
     pub recording: RecordingPrefs,
     pub recording_state: RecordingState,
+    pub supports_60fps: bool,
     pub retention_policy: RetentionPolicy,
+    pub translate_chain: Vec<TranslateProviderStatus>,
     pub tray: bool,
     pub auto: bool,
     pub login: bool,
@@ -717,7 +721,9 @@ async fn make_snapshot(app: &AppHandle, ctx: &DesktopCtx) -> Result<AppSnapshot,
     Ok(AppSnapshot {
         recording: prefs.recording,
         recording_state: ctx.recording.lock().unwrap().state(),
+        supports_60fps: ctx.platform.supports_60fps(),
         retention_policy: retention_policy_from(&prefs),
+        translate_chain: ctx.translator.chain_status(&prefs.translate),
         tray: prefs.tray,
         auto: prefs.auto,
         login: prefs.login,
@@ -752,6 +758,7 @@ fn library_snapshot(
     ctx: &DesktopCtx,
     filter: LibraryFilter,
     search: &str,
+    source_app: Option<&str>,
 ) -> Result<LibrarySnapshot, String> {
     let policy = {
         let guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
@@ -762,7 +769,14 @@ fn library_snapshot(
         (pins.active_ids(), pins.click_through_ids())
     };
     let history = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
-    history.query(filter, search, &active_ids, &click_through_ids, &policy)
+    history.query(
+        filter,
+        search,
+        source_app,
+        &active_ids,
+        &click_through_ids,
+        &policy,
+    )
 }
 
 #[tauri::command]
@@ -990,11 +1004,13 @@ pub fn list_library(
     ctx: State<'_, DesktopCtx>,
     filter: Option<LibraryFilter>,
     search: Option<String>,
+    source_app: Option<String>,
 ) -> Result<LibrarySnapshot, String> {
     library_snapshot(
         &ctx,
         filter.unwrap_or_default(),
         search.as_deref().unwrap_or(""),
+        source_app.as_deref(),
     )
 }
 
@@ -2575,7 +2591,7 @@ pub async fn trigger_capture(app: AppHandle) -> Result<(), String> {
 pub async fn pin_entry(app: AppHandle, id: String) -> Result<LibrarySnapshot, String> {
     submit(&app, move |a, c| {
         pin_existing(a, c, &id)?;
-        library_snapshot(c, LibraryFilter::All, "")
+        library_snapshot(c, LibraryFilter::All, "", None)
     })
     .await
 }
@@ -2583,7 +2599,7 @@ pub async fn pin_entry(app: AppHandle, id: String) -> Result<LibrarySnapshot, St
 pub async fn toggle_saved(app: AppHandle, id: String) -> Result<LibrarySnapshot, String> {
     submit(&app, move |a, c| {
         save_flag(a, c, &id, None)?;
-        library_snapshot(c, LibraryFilter::All, "")
+        library_snapshot(c, LibraryFilter::All, "", None)
     })
     .await
 }
@@ -2599,7 +2615,7 @@ pub async fn delete_entry(app: AppHandle, id: String) -> Result<LibrarySnapshot,
         #[cfg(windows)]
         dismiss(c, &id);
         changed(a, c);
-        library_snapshot(c, LibraryFilter::All, "")
+        library_snapshot(c, LibraryFilter::All, "", None)
     })
     .await
 }
@@ -2896,6 +2912,7 @@ pub async fn set_capture_frame_color(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn set_translate_config(
     app: AppHandle,
     ctx: State<'_, DesktopCtx>,
@@ -2904,6 +2921,7 @@ pub async fn set_translate_config(
     custom_endpoint: String,
     libre_endpoint: String,
     target_lang: String,
+    priority: Option<TranslatePriority>,
 ) -> Result<AppSnapshot, String> {
     let custom = endpoint(&custom_endpoint)?;
     let libre = endpoint(&libre_endpoint)?;
@@ -2914,6 +2932,9 @@ pub async fn set_translate_config(
         guard.translate.custom_endpoint = custom;
         guard.translate.libre_endpoint = libre;
         guard.translate.target_lang = target_lang.trim().into();
+        if let Some(p) = priority {
+            guard.translate.priority = p;
+        }
         save_prefs(&ctx.prefs_path, &guard);
     }
     make_snapshot(&app, &ctx).await

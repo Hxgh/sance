@@ -9,6 +9,12 @@ export type ItemSource =
   | "clipboard_color";
 
 export type CustomTranslateKind = "none" | "open_ai_compatible" | "deepl";
+export type TranslatePriority = "auto" | "prefer_mymemory" | "prefer_custom";
+
+export interface TranslateProviderStatus {
+  id: string;
+  cooldown_secs: number;
+}
 
 export interface ShortcutStatus {
   requested: string;
@@ -50,6 +56,7 @@ export interface TranslateConfig {
   custom_endpoint: string;
   libre_endpoint: string;
   target_lang: string;
+  priority: TranslatePriority;
   has_custom_key: boolean;
 }
 
@@ -131,7 +138,9 @@ export interface RecordingPrefs {
 export interface AppSnapshot extends CaptureTools {
   recording: RecordingPrefs;
   recording_state: "idle" | "starting" | "recording" | "paused" | "finalizing" | "discarding";
+  supports_60fps: boolean;
   retention_policy: RetentionPolicy;
+  translate_chain: TranslateProviderStatus[];
   tray: boolean;
   auto: boolean;
   login: boolean;
@@ -193,9 +202,14 @@ export interface StorageStats {
   recording_count: number;
   saved_bytes: number;
 }
+export interface SourceAppCount {
+  name: string;
+  count: number;
+}
 export interface LibrarySnapshot extends StorageStats {
   library_dir: string;
   retention_policy: RetentionPolicy;
+  source_apps: SourceAppCount[];
   entries: LibraryEntryView[];
   total_bytes: number;
   total_count: number;
