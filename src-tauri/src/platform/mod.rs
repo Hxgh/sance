@@ -167,4 +167,15 @@ pub trait RecordingBackend: Send + Sync {
     fn supports_60fps(&self) -> bool {
         false
     }
+    fn convert_mp4_to_gif(
+        &self,
+        _mp4_path: &std::path::Path,
+        _gif_path: &std::path::Path,
+        _max_side: u32,
+        _fps: u16,
+        _max_secs: u64,
+        _max_bytes: u64,
+    ) -> Result<RecordingCompleted, String> {
+        Err("gif_convert_unsupported".into())
+    }
 }

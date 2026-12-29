@@ -102,6 +102,7 @@ fn main() {
             desktop::open_library_dir,
             desktop::copy_entry_file,
             desktop::reveal_entry_file,
+            desktop::convert_entry_to_gif,
             desktop::set_protected_entry,
             desktop::take_pending_detail,
             desktop::toggle_saved,

@@ -340,11 +340,17 @@ unsafe extern "C" fn sn_event(ctx: u64, json: *const c_char) {
                         "record" => {
                             drop(d);
                             drop(baked);
+                            let format = match v["format"].as_str() {
+                                Some("mp4") => Some(crate::core::recording::RecordingFormat::Mp4),
+                                Some("gif") => Some(crate::core::recording::RecordingFormat::Gif),
+                                _ => None,
+                            };
                             NativeEvent::RecordingRequested {
                                 session,
                                 rect: serde_json::from_value(v["rect"].clone()).ok()?,
                                 display_id: v["display_id"].as_str().map(str::to_owned),
                                 source_app: v["source"].as_str().map(str::to_owned),
+                                format,
                             }
                         }
                         "cancel" => NativeEvent::CaptureCancelled { session },
@@ -559,6 +565,47 @@ impl RecordingBackend for MacosPlatform {
     }
     fn supports_60fps(&self) -> bool {
         true
+    }
+    fn convert_mp4_to_gif(
+        &self,
+        mp4_path: &std::path::Path,
+        gif_path: &std::path::Path,
+        max_side: u32,
+        fps: u16,
+        max_secs: u64,
+        max_bytes: u64,
+    ) -> Result<RecordingCompleted, String> {
+        let v = call(
+            json!({
+                "op": "recordConvertGif",
+                "src": mp4_path,
+                "dst": gif_path,
+                "side": max_side,
+                "fps": fps,
+                "seconds": max_secs,
+                "bytes": max_bytes
+            }),
+            &[],
+        )?;
+        let width: u32 = v["width"]
+            .as_u64()
+            .and_then(|n| n.try_into().ok())
+            .ok_or("invalid_gif_result")?;
+        let height: u32 = v["height"]
+            .as_u64()
+            .and_then(|n| n.try_into().ok())
+            .ok_or("invalid_gif_result")?;
+        let duration_ms = v["duration_ms"].as_u64().ok_or("invalid_gif_result")?;
+        let thumb_png = base64::engine::general_purpose::STANDARD
+            .decode(v["thumb"].as_str().ok_or("invalid_gif_result")?)
+            .map_err(|_| "invalid_gif_thumb".to_owned())?;
+        Ok(RecordingCompleted {
+            width,
+            height,
+            duration_ms,
+            has_audio: false,
+            thumb_png,
+        })
     }
 }
 impl MacosPlatform {

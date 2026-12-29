@@ -29,6 +29,22 @@ body {
   z-index: 30;
 }
 
+.sance-tip {
+  position: fixed;
+  z-index: 60;
+  pointer-events: none;
+  max-width: 260px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--kit-edge);
+  background: var(--kit-elevated);
+  color: var(--kit-text);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
 .kit-badge[data-tone="warn"] {
   color: var(--kit-warn);
   border-color: color-mix(in srgb, var(--kit-warn) 42%, transparent);

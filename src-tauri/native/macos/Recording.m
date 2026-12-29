@@ -5,34 +5,55 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <ImageIO/ImageIO.h>
 
+static CGImageRef scaleCGImage(CGImageRef src, CGFloat maxSide) {
+    if (!src)
+        return NULL;
+    CGFloat w = CGImageGetWidth(src), h = CGImageGetHeight(src);
+    if (maxSide <= 0 || MAX(w, h) <= maxSide) {
+        CGImageRetain(src);
+        return src;
+    }
+    CGFloat s = maxSide / MAX(w, h);
+    size_t nw = MAX(2, (size_t)(2 * llround(w * s / 2.0)));
+    size_t nh = MAX(2, (size_t)(2 * llround(h * s / 2.0)));
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, nw, nh, 8, 0, space, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+    CGColorSpaceRelease(space);
+    if (!ctx) {
+        CGImageRetain(src);
+        return src;
+    }
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, nw, nh), src);
+    CGImageRef dst = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return dst;
+}
+
+static NSData *thumbnailFromImage(CGImageRef frame) {
+    if (!frame)
+        return nil;
+    CGImageRef small = scaleCGImage(frame, 320);
+    if (!small)
+        return nil;
+    NSMutableData *data = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)data, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
+    if (dest)
+        CGImageDestinationAddImage(dest, small, NULL);
+    BOOL ok = dest && CGImageDestinationFinalize(dest);
+    if (dest) CFRelease(dest);
+    CGImageRelease(small);
+    return ok ? data : nil;
+}
+
 static NSData *thumbnail(CVPixelBufferRef buffer) {
     CGImageRef frame = NULL;
     if (VTCreateCGImageFromCVPixelBuffer(buffer, NULL, &frame) != noErr)
         return nil;
-    CGFloat w = CGImageGetWidth(frame), h = CGImageGetHeight(frame);
-    CGFloat scale = MIN(1, 320 / MAX(w, h));
-    w = MAX(1, round(w * scale));
-    h = MAX(1, round(h * scale));
-    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, space, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
-    CGColorSpaceRelease(space);
-    if (!ctx) {
-        CGImageRelease(frame);
-        return nil;
-    }
-    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), frame);
+    NSData *data = thumbnailFromImage(frame);
     CGImageRelease(frame);
-    CGImageRef small = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    NSMutableData *data = [NSMutableData data];
-    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
-        (__bridge CFMutableDataRef)data, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
-    if (dest && small)
-        CGImageDestinationAddImage(dest, small, NULL);
-    BOOL ok = dest && small && CGImageDestinationFinalize(dest);
-    if (dest) CFRelease(dest);
-    CGImageRelease(small);
-    return ok ? data : nil;
+    return data;
 }
 
 static uint64_t fileBytes(NSURL *url) {
@@ -41,7 +62,8 @@ static uint64_t fileBytes(NSURL *url) {
 
 // ScreenCaptureKit omits unchanged frames. Sample the decoded timeline at
 // fixed intervals, holding only the current image and one look-ahead sample.
-static BOOL writeGIF(AVAsset *asset, AVAssetTrack *track, NSURL *url, int count, int fps) {
+static BOOL writeGIF(AVAsset *asset, AVAssetTrack *track, NSURL *url, int count, int fps,
+                     CGFloat maxSide, CGSize *outSize, NSData **outThumb) {
     AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:nil];
     AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track
         outputSettings:@{(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA)}];
@@ -67,14 +89,26 @@ static BOOL writeGIF(AVAsset *asset, AVAssetTrack *track, NSURL *url, int count,
                                                      CMTimeMake(i, fps)) <= 0)) {
                 CGImageRelease(image);
                 image = NULL;
+                CGImageRef raw = NULL;
                 OSStatus status = VTCreateCGImageFromCVPixelBuffer(
-                    CMSampleBufferGetImageBuffer(next), NULL, &image);
+                    CMSampleBufferGetImageBuffer(next), NULL, &raw);
                 CFRelease(next);
+                if (status == noErr && raw) {
+                    image = scaleCGImage(raw, maxSide);
+                    CGImageRelease(raw);
+                }
                 next = status == noErr ? [output copyNextSampleBuffer] : NULL;
             }
             ok = image && reader.status != AVAssetReaderStatusFailed;
-            if (ok)
+            if (ok) {
+                if (i == 0) {
+                    if (outSize)
+                        *outSize = CGSizeMake(CGImageGetWidth(image), CGImageGetHeight(image));
+                    if (outThumb && !*outThumb)
+                        *outThumb = thumbnailFromImage(image);
+                }
                 CGImageDestinationAddImage(dest, image, (__bridge CFDictionaryRef)delay);
+            }
         }
     }
     if (next) CFRelease(next);
@@ -112,8 +146,12 @@ static NSPanel *recordPanel(CGRect frame) {
 @end
 
 // AppKit coordinates, with the origin at bottom left.
+static const CGFloat kRecBarW = 178.0;
+static const CGFloat kRecBarH = 34.0;
+static const CGFloat kRecBarCell = 30.0;
+
 static CGRect barFrame(CGRect area, CGRect work) {
-    CGFloat w = 172, h = 32;
+    CGFloat w = kRecBarW, h = kRecBarH;
     CGFloat x = MAX(NSMinX(work), MIN(NSMaxX(area) - w, NSMaxX(work) - w));
     CGFloat y = MAX(NSMinY(work), MIN(NSMinY(area), NSMaxY(work) - h));
     CGRect candidates[] = {CGRectMake(x, NSMinY(area) - h - 6, w, h),
@@ -126,15 +164,71 @@ static CGRect barFrame(CGRect area, CGRect work) {
     return CGRectZero;
 }
 
+static void drawSymbolRec(NSString *name, CGRect box, CGFloat pt, NSColor *tint) {
+    NSImage *base = SNSymbol(name, pt, NSFontWeightMedium);
+    if (!base)
+        return;
+    NSImage *tinted = [base copy];
+    tinted.template = NO;
+    [tinted lockFocus];
+    [tint set];
+    NSRectFillUsingOperation(NSMakeRect(0, 0, tinted.size.width, tinted.size.height),
+                             NSCompositingOperationSourceAtop);
+    [tinted unlockFocus];
+    CGSize sz = tinted.size;
+    CGRect dst = NSMakeRect(round(NSMidX(box) - sz.width / 2), round(NSMidY(box) - sz.height / 2),
+                            sz.width, sz.height);
+    [tinted drawInRect:dst
+              fromRect:NSZeroRect
+             operation:NSCompositingOperationSourceOver
+              fraction:1
+        respectFlipped:YES
+                 hints:nil];
+}
+
+@interface SNRecordTipView : NSView
+@property(copy) NSString *text;
+@end
+@implementation SNRecordTipView
+- (BOOL)isFlipped { return YES; }
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    if (!_text.length) return;
+    CGRect r = self.bounds;
+    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(r, 0.5, 0.5)
+                                                         xRadius:6 yRadius:6];
+    [[NSColor colorWithWhite:0.09 alpha:0.95] setFill];
+    [pill fill];
+    [[NSColor colorWithWhite:1.0 alpha:0.16] setStroke];
+    pill.lineWidth = 1;
+    [pill stroke];
+    NSDictionary *attrs = @{
+        NSFontAttributeName : [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName : NSColor.whiteColor
+    };
+    CGSize sz = [_text sizeWithAttributes:attrs];
+    [_text drawAtPoint:NSMakePoint(round((NSWidth(r) - sz.width) / 2), round((NSHeight(r) - sz.height) / 2))
+        withAttributes:attrs];
+}
+@end
+
 @class SNRecorder;
 static SNRecorder *activeRecording; // main thread only
+
+@interface SNRecordBarView : NSView
+@property(weak) SNRecorder *recorder;
+@property(copy) NSString *timeText;
+@property BOOL paused, confirmDiscard, english;
+@property NSInteger hoveredBtn;
+@property(strong) NSTrackingArea *tracking;
+@end
 
 @interface SNRecorder : NSObject <SCStreamOutput, SCStreamDelegate> {
     // AppKit state is main-thread only. All stream/writer transitions and
     // sample callbacks are serialized on _queue, including asynchronous replies.
-    NSPanel *_border, *_bar;
-    NSTextField *_timerLabel;
-    NSButton *_pause, *_cancel;
+    NSPanel *_border, *_bar, *_tipPanel;
+    SNRecordBarView *_barView;
+    SNRecordTipView *_tipView;
     NSTimer *_timer;
     BOOL _english;
     double _confirmUntil;
@@ -152,6 +246,125 @@ static SNRecorder *activeRecording; // main thread only
 @property uint64_t session;
 - (id)start:(NSDictionary *)args;
 - (void)command:(NSString *)op;
+- (void)barButtonPressed:(NSInteger)index;
+- (void)showTip:(NSString *)text forButtonRect:(CGRect)btnRect;
+- (void)hideTip;
+@end
+
+@implementation SNRecordBarView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _hoveredBtn = -1;
+        _timeText = @"00:00";
+    }
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_tracking) [self removeTrackingArea:_tracking];
+    _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved |
+                NSTrackingActiveAlways | NSTrackingInVisibleRect
+        owner:self userInfo:nil];
+    [self addTrackingArea:_tracking];
+}
+- (CGRect)buttonRect:(NSInteger)index {
+    return CGRectMake(84.0 + index * kRecBarCell, 3.0, kRecBarCell, kRecBarH - 6.0);
+}
+- (NSInteger)hitButton:(CGPoint)p {
+    for (NSInteger i = 0; i < 3; i++)
+        if (NSPointInRect(p, [self buttonRect:i]))
+            return i;
+    return -1;
+}
+- (NSString *)tipForButton:(NSInteger)i {
+    if (i == 0)
+        return _paused ? (_english ? @"Resume" : @"继续录制") : (_english ? @"Pause" : @"暂停录制");
+    if (i == 1)
+        return _english ? @"Stop & save" : @"停止并保存";
+    if (_confirmDiscard)
+        return _english ? @"Click again to discard" : @"再次点击放弃录制";
+    return _english ? @"Discard" : @"取消录制";
+}
+- (void)mouseMoved:(NSEvent *)e {
+    CGPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    NSInteger idx = [self hitButton:p];
+    if (idx != _hoveredBtn) {
+        _hoveredBtn = idx;
+        self.needsDisplay = YES;
+        if (idx >= 0)
+            [_recorder showTip:[self tipForButton:idx] forButtonRect:[self buttonRect:idx]];
+        else
+            [_recorder hideTip];
+    }
+    if (idx >= 0) [NSCursor.pointingHandCursor set];
+    else [NSCursor.arrowCursor set];
+}
+- (void)mouseExited:(NSEvent *)e {
+    (void)e;
+    _hoveredBtn = -1;
+    [_recorder hideTip];
+    self.needsDisplay = YES;
+}
+- (void)mouseDown:(NSEvent *)e {
+    CGPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    NSInteger idx = [self hitButton:p];
+    if (idx < 0) return;
+    [_recorder barButtonPressed:idx];
+    if (_hoveredBtn == idx)
+        [_recorder showTip:[self tipForButton:idx] forButtonRect:[self buttonRect:idx]];
+}
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    CGRect r = self.bounds;
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(r, 0.5, 0.5) xRadius:8 yRadius:8];
+    [[NSColor colorWithWhite:0.09 alpha:0.95] setFill];
+    [bg fill];
+    [[NSColor colorWithWhite:1.0 alpha:0.16] setStroke];
+    bg.lineWidth = 1.0;
+    [bg stroke];
+
+    // Status dot / pause glyph centered vertically at y = 17.
+    if (_paused) {
+        [[NSColor colorWithWhite:1.0 alpha:0.62] setFill];
+        NSRectFill(NSMakeRect(12.0, 12.5, 2.5, 9.0));
+        NSRectFill(NSMakeRect(16.5, 12.5, 2.5, 9.0));
+    } else {
+        [NSColor.systemRedColor setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12.0, 13.5, 7.0, 7.0)] fill];
+    }
+    NSDictionary *timeAttrs = @{
+        NSFontAttributeName : [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName : [NSColor colorWithWhite:1.0 alpha:0.94]
+    };
+    CGSize tsz = [_timeText sizeWithAttributes:timeAttrs];
+    [_timeText drawAtPoint:NSMakePoint(25.0, round((kRecBarH - tsz.height) / 2.0)) withAttributes:timeAttrs];
+
+    // Hairline divider between timer and controls.
+    [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
+    NSRectFill(NSMakeRect(79.0, 8.0, 1.0, kRecBarH - 16.0));
+
+    NSArray<NSString *> *icons = @[
+        _paused ? @"play.fill" : @"pause.fill",
+        @"stop.fill",
+        _confirmDiscard ? @"trash.fill" : @"xmark"
+    ];
+    for (NSInteger i = 0; i < 3; i++) {
+        CGRect btn = [self buttonRect:i];
+        if (_hoveredBtn == i) {
+            NSColor *hi = (i == 2) ? [NSColor colorWithSRGBRed:0.86 green:0.26 blue:0.26 alpha:0.32]
+                                   : [NSColor colorWithWhite:1.0 alpha:0.16];
+            [hi setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:btn xRadius:5 yRadius:5] fill];
+        }
+        NSColor *tint = NSColor.whiteColor;
+        if (i == 2 && (_confirmDiscard || _hoveredBtn == 2))
+            tint = [NSColor colorWithSRGBRed:1.0 green:0.48 blue:0.48 alpha:1.0];
+        drawSymbolRec(icons[i], btn, 12.5, tint);
+    }
+}
 @end
 
 @implementation SNRecorder
@@ -159,41 +372,55 @@ static SNRecorder *activeRecording; // main thread only
     if (CGRectIsEmpty(frame))
         return;
     _bar = recordPanel(frame);
-    NSView *view = _bar.contentView;
-    view.wantsLayer = YES;
-    view.layer.backgroundColor = [NSColor colorWithWhite:0.09 alpha:0.94].CGColor;
-    view.layer.borderWidth = 1 / _bar.backingScaleFactor;
-    view.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.22].CGColor;
-    _timerLabel = [NSTextField labelWithString:@"● 00:00"];
-    _timerLabel.frame = NSMakeRect(9, 8, 70, 17);
-    _timerLabel.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
-    _timerLabel.textColor = NSColor.systemRedColor;
-    [view addSubview:_timerLabel];
-    NSArray *icons = @[@"pause.fill", @"stop.fill", @"xmark"];
-    NSArray *tips = _english ? @[@"Pause", @"Stop and save", @"Discard"]
-                             : @[@"暂停", @"停止并保存", @"取消录制"];
-    for (int i = 0; i < 3; i++) {
-        NSButton *button = [NSButton buttonWithImage:SNSymbol(icons[i], 12, NSFontWeightMedium)
-                                              target:self action:@selector(pressed:)];
-        button.bordered = NO;
-        button.contentTintColor = NSColor.whiteColor;
-        button.frame = NSMakeRect(78 + i * 30, 1, 30, 30);
-        button.toolTip = tips[i];
-        [view addSubview:button];
-        if (i == 0) _pause = button;
-        if (i == 2) _cancel = button;
-    }
+    SNRecordBarView *v = [[SNRecordBarView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+    v.recorder = self;
+    v.english = _english;
+    _bar.contentView = v;
+    _barView = v;
     [_bar orderFrontRegardless];
 }
-- (void)pressed:(NSButton *)button {
-    if (button == _cancel && NSProcessInfo.processInfo.systemUptime >= _confirmUntil) {
+- (void)showTip:(NSString *)text forButtonRect:(CGRect)btnRect {
+    if (!text.length || !_bar || !_bar.isVisible)
+        return;
+    if (!_tipPanel) {
+        _tipPanel = recordPanel(NSMakeRect(0, 0, 72, 22));
+        _tipPanel.ignoresMouseEvents = YES;
+        _tipPanel.level = NSScreenSaverWindowLevel + 1;
+        _tipView = [[SNRecordTipView alloc] initWithFrame:NSMakeRect(0, 0, 72, 22)];
+        _tipPanel.contentView = _tipView;
+    }
+    NSDictionary *attrs = @{
+        NSFontAttributeName : [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium]
+    };
+    CGFloat pw = ceil([text sizeWithAttributes:attrs].width) + 16.0;
+    CGFloat ph = 22.0;
+    CGRect bf = _bar.frame;
+    NSScreen *scr = _bar.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    CGRect work = scr ? scr.visibleFrame : CGRectMake(0, 0, 1440, 900);
+    CGFloat anchorX = bf.origin.x + NSMidX(btnRect);
+    CGFloat x = MAX(NSMinX(work) + 4, MIN(anchorX - pw / 2.0, NSMaxX(work) - pw - 4));
+    CGFloat y = NSMaxY(bf) + 4.0;
+    if (y + ph > NSMaxY(work) - 2.0)
+        y = NSMinY(bf) - ph - 4.0;
+    y = MAX(NSMinY(work) + 4, MIN(y, NSMaxY(work) - ph - 2));
+    _tipView.text = text;
+    [_tipPanel setFrame:NSMakeRect(round(x), round(y), pw, ph) display:NO];
+    _tipView.needsDisplay = YES;
+    if (!_tipPanel.isVisible)
+        [_tipPanel orderFrontRegardless];
+}
+- (void)hideTip {
+    [_tipPanel orderOut:nil];
+}
+- (void)barButtonPressed:(NSInteger)index {
+    if (index == 2 && NSProcessInfo.processInfo.systemUptime >= _confirmUntil) {
         _confirmUntil = NSProcessInfo.processInfo.systemUptime + 3;
-        _cancel.image = SNSymbol(@"trash.fill", 12, NSFontWeightMedium);
-        _cancel.contentTintColor = NSColor.systemRedColor;
-        _cancel.toolTip = _english ? @"Click again to discard" : @"再次点击放弃录制";
+        _barView.confirmDiscard = YES;
+        _barView.needsDisplay = YES;
         return;
     }
-    [self command:button == _pause ? @"toggle" : button == _cancel ? @"recordCancel" : @"recordStop"];
+    [self hideTip];
+    [self command:index == 0 ? @"toggle" : index == 2 ? @"recordCancel" : @"recordStop"];
 }
 
 static double now(void) {
@@ -205,9 +432,8 @@ static double now(void) {
 - (void)tick {
     if (_confirmUntil && NSProcessInfo.processInfo.systemUptime >= _confirmUntil) {
         _confirmUntil = 0;
-        _cancel.image = SNSymbol(@"xmark", 12, NSFontWeightMedium);
-        _cancel.contentTintColor = NSColor.whiteColor;
-        _cancel.toolTip = _english ? @"Discard" : @"取消录制";
+        _barView.confirmDiscard = NO;
+        _barView.needsDisplay = YES;
     }
     dispatch_async(_queue, ^{
         if (self->_ending)
@@ -229,8 +455,9 @@ static double now(void) {
         int seconds = MAX(0, (int)elapsed);
         BOOL paused = self->_paused;
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_timerLabel.stringValue = [NSString stringWithFormat:@"%@ %02d:%02d",
-                paused ? @"Ⅱ" : @"●", seconds / 60, seconds % 60];
+            self->_barView.paused = paused;
+            self->_barView.timeText = [NSString stringWithFormat:@"%02d:%02d", seconds / 60, seconds % 60];
+            self->_barView.needsDisplay = YES;
         });
     });
 }
@@ -252,9 +479,8 @@ static double now(void) {
             self->_offset += now() - self->_pauseAt;
         SNEmit(self.session, @{@"kind":pause ? @"record.paused" : @"record.resumed"});
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_pause.image = SNSymbol(pause ? @"play.fill" : @"pause.fill", 12, NSFontWeightMedium);
-            self->_pause.toolTip = pause ? (self->_english ? @"Resume" : @"继续")
-                                         : (self->_english ? @"Pause" : @"暂停");
+            self->_barView.paused = pause;
+            self->_barView.needsDisplay = YES;
             [self tick];
         });
     });
@@ -448,7 +674,7 @@ static double now(void) {
             int count = MAX(1, (int)round(duration * self->_fps));
             while (tracks.count && count > 0) {
                 @autoreleasepool {
-                    if (!writeGIF(asset, tracks.firstObject, self->_path, count, self->_fps))
+                    if (!writeGIF(asset, tracks.firstObject, self->_path, count, self->_fps, 0, NULL, NULL))
                         break;
                     uint64_t bytes = fileBytes(self->_path);
                     if (bytes <= self->_maxBytes) {
@@ -474,9 +700,12 @@ static double now(void) {
         [NSNotificationCenter.defaultCenter removeObserver:self];
         [self->_timer invalidate];
         self->_timer = nil;
+        [self->_tipPanel orderOut:nil];
         [self->_border orderOut:nil];
         [self->_bar orderOut:nil];
-        self->_border = self->_bar = nil;
+        self->_tipPanel = self->_border = self->_bar = nil;
+        self->_barView = nil;
+        self->_tipView = nil;
     });
     [_stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:nil];
     [_stream stopCaptureWithCompletionHandler:nil];
@@ -501,6 +730,69 @@ static double now(void) {
     }];
 }
 @end
+
+id SNConvertMp4ToGif(NSDictionary *args) {
+    NSString *srcPath = SNValue(args[@"src"]);
+    NSString *dstPath = SNValue(args[@"dst"]);
+    if (!srcPath.length || !dstPath.length)
+        return SNError(@"invalid_gif_paths");
+    NSURL *srcUrl = [NSURL fileURLWithPath:srcPath];
+    NSURL *dstUrl = [NSURL fileURLWithPath:dstPath];
+    int fps = MAX(1, [args[@"fps"] intValue] ?: 15);
+    double maxSecs = MAX(1.0, [args[@"seconds"] doubleValue] ?: 15.0);
+    CGFloat maxSide = MAX(64.0, [args[@"side"] doubleValue] ?: 960.0);
+    uint64_t maxBytes = [args[@"bytes"] unsignedLongLongValue] ?: (32ULL * 1024 * 1024);
+
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:srcUrl options:nil];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block AVAssetTrack *track = nil;
+    __block double totalSecs = 0;
+    [asset loadTracksWithMediaType:AVMediaTypeVideo completionHandler:^(NSArray<AVAssetTrack *> *tracks,
+                                                                       NSError *err) {
+        (void)err;
+        track = tracks.firstObject;
+        if (track) {
+            [asset loadValuesAsynchronouslyForKeys:@[@"duration"] completionHandler:^{
+                totalSecs = CMTimeGetSeconds(asset.duration);
+                dispatch_semaphore_signal(sem);
+            }];
+        } else {
+            dispatch_semaphore_signal(sem);
+        }
+    }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+    if (!track || !isfinite(totalSecs) || totalSecs <= 0)
+        return SNError(@"gif_source_invalid");
+
+    double clipped = MIN(totalSecs, maxSecs);
+    int count = MAX(1, (int)round(clipped * fps));
+    CGSize outSize = CGSizeZero;
+    NSData *thumb = nil;
+    while (count > 0) {
+        @autoreleasepool {
+            [NSFileManager.defaultManager removeItemAtURL:dstUrl error:nil];
+            if (!writeGIF(asset, track, dstUrl, count, fps, maxSide, &outSize, &thumb))
+                break;
+            uint64_t bytes = fileBytes(dstUrl);
+            if (bytes > 0 && bytes <= maxBytes && thumb.length && outSize.width >= 2 && outSize.height >= 2) {
+                return @{
+                    @"width" : @((int)outSize.width),
+                    @"height" : @((int)outSize.height),
+                    @"duration_ms" : @(llround(((double)count / fps) * 1000.0)),
+                    @"thumb" : [thumb base64EncodedStringWithOptions:0]
+                };
+            }
+            [NSFileManager.defaultManager removeItemAtURL:dstUrl error:nil];
+            if (!bytes)
+                break;
+            int next = (int)(count * maxBytes * 0.94 / bytes);
+            if (next >= count)
+                next = count - 1;
+            count = next;
+        }
+    }
+    return SNError(@"gif_convert_failed");
+}
 
 id SNRecording(NSDictionary *args) {
     NSString *op = args[@"op"];

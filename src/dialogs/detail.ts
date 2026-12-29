@@ -78,6 +78,7 @@ export function createDetailDialog(
   let ocrRanEmpty = false;
   let transBusy = false;
   let transError: string | null = null;
+  let gifBusy = false;
   let toastTimer: number | null = null;
   let confirmDelete = false;
   let confirmTimer: number | null = null;
@@ -118,6 +119,7 @@ export function createDetailDialog(
   const resetPerItemState = () => {
     ocrBusy = false;
     transBusy = false;
+    gifBusy = false;
     ocrError = null;
     ocrRanEmpty = false;
     transError = null;
@@ -641,6 +643,39 @@ export function createDetailDialog(
       saveBtn.onclick = () => void handlers.onToggleSaved(entry.id);
 
       leftActions.append(copyFileBtn, saveAsBtn, revealBtn, saveBtn);
+      if (entry.media_kind === "mp4") {
+        const gifBtn = el(
+          "button",
+          `kit-btn sance-detail-primary${gifBusy ? " is-spinning" : ""}`,
+          svgIcon(gifBusy ? [...ICONS.refresh] : [...ICONS.clock]),
+          gifBusy ? t("detailConvertingGif") : t("detailConvertGif"),
+        );
+        gifBtn.type = "button";
+        gifBtn.disabled = gifBusy;
+        gifBtn.title = t("detailConvertGifTip");
+        gifBtn.setAttribute("aria-label", t("detailConvertGifTip"));
+        gifBtn.onclick = () => {
+          if (gifBusy || !current) return;
+          const srcId = current.id;
+          gifBusy = true;
+          redraw();
+          void api.convertEntryToGif(srcId).then(
+            (created) => {
+              gifBusy = false;
+              entries = [created, ...entries.filter((e) => e.id !== created.id)];
+              current = created;
+              redraw();
+              showToast(t("detailConvertedGif"));
+            },
+            (err) => {
+              gifBusy = false;
+              redraw();
+              showToast(t("actionFailed", { msg: String(err) }));
+            },
+          );
+        };
+        leftActions.append(gifBtn);
+      }
     } else {
       const primaryLabel =
         entry.is_pinned && entry.click_through

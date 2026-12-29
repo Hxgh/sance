@@ -504,6 +504,7 @@ fn message(h: HWND, m: u32, w: usize, i: usize) -> Option<isize> {
                         rect,
                         display_id: Some(frame.display_id.clone()),
                         source_app: resolve_source_app(&o.desktop.frozen.candidates, rect),
+                        format: None,
                     };
                     let sink = o.sink.clone();
                     recording::ENGLISH.set(o.english);

@@ -271,6 +271,7 @@ pub enum NativeEvent {
         rect: LogicalRect,
         display_id: Option<String>,
         source_app: Option<String>,
+        format: Option<super::recording::RecordingFormat>,
     },
     #[allow(dead_code)]
     TextCopied {

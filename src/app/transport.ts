@@ -53,6 +53,7 @@ export const api = {
   openLibraryDir: () => invoke<void>("open_library_dir"),
   copyEntryFile: (id: string) => invoke<void>("copy_entry_file", { id }),
   revealEntryFile: (id: string) => invoke<void>("reveal_entry_file", { id }),
+  convertEntryToGif: (id: string) => invoke<LibraryEntryView>("convert_entry_to_gif", { id }),
   setProtectedEntry: (id: string, protectedEntry: boolean) =>
     invoke<void>("set_protected_entry", { id, protected: protectedEntry }),
   triggerCapture: () => invoke<void>("trigger_capture"),

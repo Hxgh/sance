@@ -257,7 +257,15 @@ int main(void) {
         [view mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
             location:[view convertPoint:point toView:nil] modifierFlags:0 timestamp:0
             windowNumber:panel.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+        assert(current && current.activeTool == SNToolRecord);
+        CGFloat subW = kBarPad * 2 + 58 * 2 + kBarGap;
+        view.subBar = CGRectMake(0, kBarH + 6, subW, kSubH);
+        CGPoint gifPt = NSMakePoint(kBarPad + 58 + kBarGap + 29, kBarH + 6 + kSubH / 2);
+        [view mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+            location:[view convertPoint:gifPt toView:nil] modifierFlags:0 timestamp:0
+            windowNumber:panel.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
         assert(!current && !panel.visible && !view.data && !view.image);
+        assert([lastEvent[@"kind"] isEqual:@"record"] && [lastEvent[@"format"] isEqual:@"gif"]);
         assert([lastEvent[@"kind"] isEqual:@"record"] && [lastEvent[@"display_id"] isEqual:@"42"]);
         assert([lastEvent[@"source"] isEqual:@"Terminal"] && CGRectEqualToRect(SNBounds(lastEvent[@"rect"]), view.screen));
     }

@@ -56,6 +56,7 @@ typedef NS_ENUM(NSInteger, SNTool) {
     SNToolPen = 3,
     SNToolMosaic = 4,
     SNToolText = 5,
+    SNToolRecord = 6,
 };
 
 typedef NS_ENUM(NSInteger, SNRedactStyle) {
@@ -915,6 +916,21 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
 
     SNCaptureSession *s = self.capture;
     BOOL en = s.english;
+    if (s.activeTool == SNToolRecord) {
+        CGFloat x = self.subBar.origin.x + kBarPad;
+        NSArray *tips = en ? @[ @"Record MP4 (up to 5m)", @"Record GIF (15fps · up to 15s)" ]
+                           : @[ @"录制 MP4 视频（最长 5 分钟）", @"录制 GIF 动图（15fps · 最长 15 秒）" ];
+        for (NSInteger i = 0; i < 2; i++) {
+            CGRect cell = CGRectMake(x + i * (58 + kBarGap), self.subBar.origin.y + 3, 58, kSubH - 6);
+            if (contains(cell, local)) {
+                if (styleOut) *styleOut = i;
+                if (tipOut) *tipOut = tips[i];
+                if (rectOut) *rectOut = cell;
+                return YES;
+            }
+        }
+        return NO;
+    }
     if (s.activeTool == SNToolMosaic) {
         CGFloat x = self.subBar.origin.x + kBarPad;
         NSArray *styleTips = en ? @[ @"Mosaic", @"Frosted blur", @"Solid mask" ]
@@ -1386,6 +1402,14 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     NSInteger subStyle = -1, subBrush = -1, subSize = -1, subColor = -1;
     if ([self hitSubBar:local styleOut:&subStyle brushOut:&subBrush sizeOut:&subSize colorOut:&subColor
                  tipOut:NULL rectOut:NULL]) {
+        if (s.activeTool == SNToolRecord && subStyle >= 0) {
+            if (!self.recordRestriction) {
+                NSString *fmt = subStyle == 1 ? @"gif" : @"mp4";
+                [s finish:@{@"kind":@"record", @"format":fmt, @"rect":SNRect(s.selection),
+                            @"display_id":self.recordDisplay, @"source":s.source ?: NSNull.null}];
+            }
+            return;
+        }
         if (subStyle >= 0)
             s.mosaicStyle = subStyle;
         if (subBrush >= 0)
@@ -1414,9 +1438,9 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         } else if (action == 7 || action == 8) {
             [self preview:action == 8];
         } else if (action == 12) {
-            if (!self.recordRestriction)
-                [s finish:@{@"kind":@"record", @"rect":SNRect(s.selection),
-                            @"display_id":self.recordDisplay, @"source":s.source ?: NSNull.null}];
+            if (!self.recordRestriction) {
+                [self selectTool:SNToolRecord];
+            }
         } else if (action == 13) {
             [self cancel];
         } else {
@@ -1450,7 +1474,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         return;
     }
 
-    if (s.locked && s.activeTool != SNToolNone && contains(s.selection, p) &&
+    if (s.locked && s.activeTool != SNToolNone && s.activeTool != SNToolRecord && contains(s.selection, p) &&
         [self hitHandle:p rect:s.selection] < 0) {
         if (s.activeTool == SNToolText) {
             [self startTextAtGlobal:p];
@@ -1844,7 +1868,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
             ];
             for (NSInteger i = 0; i < kBarCount; i++) {
                 CGRect btn = [self barButtonRect:i];
-                BOOL activeTool = (i <= 4 && s.activeTool == i + 1) || (i == 7 && s.reader) || (i == 8 && (s.translated || s.translating));
+                BOOL activeTool = (i <= 4 && s.activeTool == i + 1) || (i == 7 && s.reader) || (i == 8 && (s.translated || s.translating)) || (i == 12 && s.activeTool == SNToolRecord);
                 BOOL disabled = (i == 5 && s.annotations.count == 0 && !_textEditor) || (i == 6 && !s.redoStack.count) ||
                                 (i == 12 && self.recordRestriction);
                 if (activeTool) {
@@ -1868,7 +1892,31 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
                 CGFloat subY = placedBelow ? NSMaxY(self.bar) + 6 : NSMinY(self.bar) - kSubH - 6;
                 subY = clamp(subY, NSMinY(work), NSMaxY(work) - kSubH);
 
-                if (s.activeTool == SNToolMosaic) {
+                if (s.activeTool == SNToolRecord) {
+                    CGFloat subW = kBarPad * 2 + 58 * 2 + kBarGap;
+                    CGFloat subX = clamp(NSMaxX(self.bar) - subW, NSMinX(work), NSMaxX(work) - subW);
+                    self.subBar = CGRectMake(subX, subY, subW, kSubH);
+                    plate(self.subBar, 8);
+                    CGFloat x = subX + kBarPad;
+                    NSArray<NSString *> *labels = @[ @"MP4", @"GIF" ];
+                    for (NSInteger i = 0; i < 2; i++) {
+                        CGRect cell = CGRectMake(x + i * (58 + kBarGap), subY + 3, 58, kSubH - 6);
+                        BOOL hover = !CGRectIsEmpty(_hoveredSubRect) && CGRectEqualToRect(_hoveredSubRect, cell);
+                        if (hover) {
+                            [accent setFill];
+                            [[NSBezierPath bezierPathWithRoundedRect:cell xRadius:5 yRadius:5] fill];
+                        }
+                        NSColor *fg = (hover && accent.brightnessComponent > 0.65) ? NSColor.blackColor : NSColor.whiteColor;
+                        NSColor *dot = (i == 0) ? NSColor.systemRedColor : accent;
+                        if (hover) dot = fg;
+                        [dot setFill];
+                        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cell.origin.x + 8, subY + 13.5, 6, 6)] fill];
+                        drawText(labels[i], CGRectMake(cell.origin.x + 14, cell.origin.y, cell.size.width - 14, cell.size.height),
+                                 pillAttrs(YES, 11.5, fg));
+                    }
+                    [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
+                    NSRectFill(NSMakeRect(round(x + 58 + kBarGap / 2), subY + 7, 1, kSubH - 14));
+                } else if (s.activeTool == SNToolMosaic) {
                     NSString *pct = [NSString stringWithFormat:@"%ld%%", (long)lround(s.redactStrength * 100.0)];
                     NSDictionary *pctAttrs = pillAttrs(YES, 10.5, [NSColor colorWithWhite:1.0 alpha:0.84]);
                     CGFloat pctW = MAX(28.0, ceil([pct sizeWithAttributes:pctAttrs].width) + 6.0);

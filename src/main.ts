@@ -35,7 +35,7 @@ import { createDetailDialog } from "./dialogs/detail";
 import { createSettingsDialog } from "./dialogs/settings";
 import { createUpdateDialog } from "./dialogs/update";
 import type { AppSnapshot, LibrarySnapshot, PermissionState, UpdateState } from "./model/types";
-import { el, isImageSource } from "./ui/dom";
+import { el, initFlatTooltips, isImageSource } from "./ui/dom";
 import { createLibraryView } from "./views/library";
 import { createTopbar } from "./views/topbar";
 
@@ -80,6 +80,10 @@ let refreshInFlight = false;
 let refreshQueued = false;
 let mainToastTimer: number | null = null;
 
+const stopTooltips = initFlatTooltips();
+window.addEventListener("beforeunload", () => {
+  stopTooltips();
+});
 const mainToast = el("div", "kit-toast sance-main-toast");
 mainToast.hidden = true;
 const showMainToast = (text: string) => {

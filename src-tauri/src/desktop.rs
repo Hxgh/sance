@@ -1595,8 +1595,13 @@ fn begin_recording(
     rect: LogicalRect,
     display_id: Option<String>,
     source_app: Option<String>,
+    format_override: Option<RecordingFormat>,
 ) -> Result<(), String> {
-    let prefs = c.prefs.lock().unwrap().recording;
+    let mut prefs = c.prefs.lock().unwrap().recording;
+    if let Some(fmt) = format_override {
+        prefs.format = fmt;
+    }
+    prefs.normalize(c.platform.supports_60fps());
     let id = new_entry_id();
     let ext = match prefs.format {
         RecordingFormat::Mp4 => "mp4",
@@ -1823,9 +1828,10 @@ fn handle_native_event(app: &AppHandle, c: &DesktopCtx, event: NativeEvent) -> R
             rect,
             display_id,
             source_app,
+            format,
         } => {
             if finish_capture(c, session) {
-                begin_recording(app, c, session, rect, display_id, source_app)?
+                begin_recording(app, c, session, rect, display_id, source_app, format)?
             }
         }
         NativeEvent::TextCopied {
@@ -2561,6 +2567,68 @@ pub async fn reveal_entry_file(app: AppHandle, id: String) -> Result<(), String>
         c.platform.reveal_in_file_manager(&entry_path(c, &id)?)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn convert_entry_to_gif(
+    app: AppHandle,
+    ctx: State<'_, DesktopCtx>,
+    id: String,
+) -> Result<LibraryEntryView, String> {
+    let mp4_path = entry_path(&ctx, &id)?;
+    let (source_app, new_id, staged_path) = {
+        let db = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = db.get_entry(&id)?.ok_or("entry_not_found")?;
+        if entry.media_kind != MediaKind::Mp4 {
+            return Err("not_mp4".into());
+        }
+        let new_id = new_entry_id();
+        let staged = db.staging_path(&new_id, "gif")?;
+        (entry.source_app, new_id, staged)
+    };
+    let platform = ctx.platform.clone();
+    let (max_secs, max_bytes, max_side) = RecordingFormat::Gif.limits();
+    let fps = crate::core::recording::GIF_FPS;
+    let dst = staged_path.clone();
+    let completed = tauri::async_runtime::spawn_blocking(move || {
+        platform.convert_mp4_to_gif(&mp4_path, &dst, max_side, fps, max_secs, max_bytes)
+    })
+    .await
+    .map_err(|_| "gif_convert_failed".to_owned())??;
+
+    let now = now_epoch_secs();
+    let file_size = std::fs::metadata(&staged_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let policy = policy(&ctx);
+    let entry = HistoryEntry {
+        media_kind: MediaKind::Gif,
+        duration_ms: Some(completed.duration_ms),
+        fps: Some(fps),
+        has_audio: false,
+        id: new_id.clone(),
+        created_at: now,
+        closed_at: Some(now),
+        expires_at: policy.recordings.expires_at_from(now),
+        is_saved: false,
+        source: ItemSource::Capture,
+        source_app,
+        file_size,
+        width: completed.width,
+        height: completed.height,
+        opacity: 1.,
+        ..Default::default()
+    };
+    {
+        let db = ctx.history.lock().unwrap_or_else(|e| e.into_inner());
+        db.commit_recording(&entry, &staged_path, &completed.thumb_png)?;
+    }
+    let _ = cleanup(&ctx, false);
+    changed(&app, &ctx);
+    Ok(LibraryEntryView {
+        entry,
+        is_pinned: false,
+    })
 }
 #[tauri::command]
 pub fn take_pending_detail(ctx: State<'_, DesktopCtx>) -> Option<String> {

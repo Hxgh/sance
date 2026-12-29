@@ -187,6 +187,8 @@ char *sn_call(const char *json, const uint8_t *bytes, size_t count) {
               NSString *op = args[@"op"];
               if ([op isEqual:@"recognize"])
                   result = SNRecognize(args, data);
+              else if ([op isEqual:@"recordConvertGif"])
+                  result = SNConvertMp4ToGif(args);
               else if ([op isEqual:@"secret"])
                   result = secret(args);
               else if ([op isEqual:@"screen"])

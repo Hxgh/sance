@@ -171,7 +171,7 @@ export function createLibraryView(
       sourceApp = null;
       window.setTimeout(() => emitQuery(), 0);
     }
-    const shouldShow = apps.length > 1 || Boolean(sourceApp);
+    const shouldShow = apps.length > 0 || Boolean(sourceApp);
     appFilterWrap.hidden = !shouldShow;
     const allOpt = el("option", "", t("allApps"));
     allOpt.value = "";

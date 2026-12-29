@@ -160,3 +160,130 @@ export function renderKeycaps(
     container.append(el("kbd", kbdClass, part));
   }
 }
+
+/**
+ * Lightweight flat tooltip manager for WKWebView / WebView2 where native HTML
+ * `title` tooltips are slow or suppressed inside borderless desktop windows.
+ */
+export function initFlatTooltips(): () => void {
+  const tip = el("div", "sance-tip");
+  tip.setAttribute("role", "tooltip");
+  tip.hidden = true;
+
+  let activeTarget: HTMLElement | null = null;
+  let showTimer: number | null = null;
+  let warmUntil = 0;
+
+  const hide = () => {
+    if (showTimer !== null) {
+      window.clearTimeout(showTimer);
+      showTimer = null;
+    }
+    activeTarget = null;
+    tip.hidden = true;
+  };
+
+  const resolveHost = (target: HTMLElement): HTMLElement => {
+    const dlg = target.closest("dialog[open]");
+    return (dlg as HTMLElement) || document.body;
+  };
+
+  const showFor = (target: HTMLElement) => {
+    const text = (target.getAttribute("data-tip") || target.getAttribute("title") || "").trim();
+    if (!text) {
+      hide();
+      return;
+    }
+    if (target.hasAttribute("title")) {
+      target.setAttribute("data-tip", text);
+      target.removeAttribute("title");
+    }
+    const host = resolveHost(target);
+    if (tip.parentElement !== host) {
+      host.append(tip);
+    }
+    tip.textContent = text;
+    tip.hidden = false;
+
+    const r = target.getBoundingClientRect();
+    const tr = tip.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = r.left + (r.width - tr.width) / 2;
+    left = Math.max(8, Math.min(left, vw - tr.width - 8));
+    let top = r.top - tr.height - 6;
+    if (top < 8) {
+      top = r.bottom + 6;
+    }
+    if (top + tr.height > vh - 8) {
+      top = Math.max(8, r.top - tr.height - 6);
+    }
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+    warmUntil = Date.now() + 450;
+  };
+
+  const findTipTarget = (node: EventTarget | null): HTMLElement | null => {
+    if (!(node instanceof Element)) return null;
+    const match = node.closest("[title],[data-tip]");
+    if (!(match instanceof HTMLElement)) return null;
+    if (match.tagName === "SELECT" || match.tagName === "INPUT") return null;
+    return match;
+  };
+
+  const onOver = (e: PointerEvent) => {
+    const target = findTipTarget(e.target);
+    if (!target) {
+      if (activeTarget) hide();
+      return;
+    }
+    if (target === activeTarget) return;
+    if (showTimer !== null) {
+      window.clearTimeout(showTimer);
+      showTimer = null;
+    }
+    activeTarget = target;
+    // Sync dynamic title updates if JS reassigned `.title`.
+    const freshTitle = target.getAttribute("title");
+    if (freshTitle) {
+      target.setAttribute("data-tip", freshTitle);
+      target.removeAttribute("title");
+    }
+    const delay = Date.now() < warmUntil ? 0 : 140;
+    if (delay === 0) {
+      showFor(target);
+    } else {
+      showTimer = window.setTimeout(() => {
+        showTimer = null;
+        if (activeTarget === target && target.isConnected) {
+          showFor(target);
+        }
+      }, delay);
+    }
+  };
+
+  const onOut = (e: PointerEvent) => {
+    if (!activeTarget) return;
+    const rel = e.relatedTarget;
+    if (rel instanceof Node && activeTarget.contains(rel)) return;
+    hide();
+  };
+
+  document.addEventListener("pointerover", onOver, true);
+  document.addEventListener("pointerout", onOut, true);
+  document.addEventListener("pointerdown", hide, true);
+  document.addEventListener("scroll", hide, true);
+  window.addEventListener("keydown", hide, true);
+  window.addEventListener("blur", hide);
+
+  return () => {
+    hide();
+    tip.remove();
+    document.removeEventListener("pointerover", onOver, true);
+    document.removeEventListener("pointerout", onOut, true);
+    document.removeEventListener("pointerdown", hide, true);
+    document.removeEventListener("scroll", hide, true);
+    window.removeEventListener("keydown", hide, true);
+    window.removeEventListener("blur", hide);
+  };
+}
