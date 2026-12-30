@@ -214,6 +214,44 @@ int main(void) {
                 assert(stops[i].doubleValue >= stops[i - 1].doubleValue);
         }
         printf("Vision OCR bilingual test passed: %s\\n", text.UTF8String);
+
+        // Also test realistic 1x small 12pt dark-mode UI text (typical 1x monitor screenshot).
+        const int SW = 560, SH = 120;
+        CGColorSpaceRef cs2 = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef cg2 = CGBitmapContextCreate(NULL, SW, SH, 8, SW * 4, cs2,
+                                                 kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+        CGColorSpaceRelease(cs2);
+        assert(cg2);
+        CGContextTranslateCTM(cg2, 0, SH);
+        CGContextScaleCTM(cg2, 1, -1);
+        NSGraphicsContext *prev2 = NSGraphicsContext.currentContext;
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:cg2 flipped:YES];
+        [[NSColor colorWithSRGBRed:0.08 green:0.08 blue:0.09 alpha:1.0] setFill];
+        NSRectFill(NSMakeRect(0, 0, SW, SH));
+        NSDictionary *smallAttrs = @{
+            NSFontAttributeName : [NSFont systemFontOfSize:13 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName : [NSColor colorWithSRGBRed:0.86 green:0.87 blue:0.89 alpha:1.0],
+        };
+        [@"自动过期周期 · 录制完成后开始计时" drawAtPoint:NSMakePoint(20, 26) withAttributes:smallAttrs];
+        [@"搜索 OCR 文字或来源应用 · 300 条" drawAtPoint:NSMakePoint(20, 68) withAttributes:smallAttrs];
+        NSGraphicsContext.currentContext = prev2;
+        CGImageRef smallImg = CGBitmapContextCreateImage(cg2);
+        CGContextRelease(cg2);
+        assert(smallImg);
+        NSDictionary *smallRes = SNRecognizeImage(smallImg, nil);
+        CGImageRelease(smallImg);
+        assert([smallRes isKindOfClass:NSDictionary.class] && !smallRes[@"error"]);
+        NSString *smallText = smallRes[@"text"];
+        assert([smallText containsString:@"自动过期周期"]);
+        assert([smallText containsString:@"录制完成后"]);
+        assert([smallText containsString:@"搜索"]);
+        assert([smallText containsString:@"OCR"]);
+        // Verify zero Cyrillic hallucination characters (U+0400..U+04FF).
+        for (NSUInteger i = 0; i < smallText.length; i++) {
+            unichar ch = [smallText characterAtIndex:i];
+            assert(!(ch >= 0x0400 && ch <= 0x04FF));
+        }
+        printf("Vision OCR 1x small dark-mode test passed: %s\\n", smallText.UTF8String);
     }
     return 0;
 }
@@ -222,7 +260,7 @@ int main(void) {
     execFileSync("clang", [
       "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-fblocks", "-mmacosx-version-min=15.0",
       harness, "-I", "src-tauri/native/macos",
-      "-framework", "AppKit", "-framework", "Vision", "-framework", "CoreGraphics",
+      "-framework", "AppKit", "-framework", "CoreImage", "-framework", "Vision", "-framework", "CoreGraphics",
       "-o", binary,
     ]);
     execFileSync(binary, { stdio: "inherit", timeout: 90000 });

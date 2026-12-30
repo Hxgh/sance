@@ -1,4 +1,5 @@
 #import "SanceNative.h"
+#import <CoreImage/CoreImage.h>
 #import <Vision/Vision.h>
 
 static BOOL isCJKChar(unichar ch) {
@@ -103,34 +104,133 @@ id SNRecognize(NSDictionary *args, NSData *bytes) {
     return result;
 }
 
+static NSArray<NSString *> *resolveRecognitionLanguages(NSArray<NSString *> *supported, NSArray *requested) {
+    NSMutableArray<NSString *> *preferred = [NSMutableArray array];
+    if (requested.count) {
+        [preferred addObjectsFromArray:requested];
+    } else {
+        // Explicit Simplified Chinese + English baseline avoids Vision's cross-script hallucinations
+        // (e.g. random Cyrillic/Japanese glyphs on crisp 1x UI text). Only append additional CJK
+        // locales when the user's macOS preferred language list actually includes them.
+        [preferred addObjectsFromArray:@[ @"zh-Hans", @"en-US" ]];
+        NSString *primary = NSLocale.preferredLanguages.firstObject.lowercaseString;
+        if ([primary hasPrefix:@"zh-hant"] || [primary hasPrefix:@"zh-tw"] || [primary hasPrefix:@"zh-hk"])
+            [preferred addObject:@"zh-Hant"];
+        else if ([primary hasPrefix:@"ja"])
+            [preferred addObject:@"ja-JP"];
+        else if ([primary hasPrefix:@"ko"])
+            [preferred addObject:@"ko-KR"];
+    }
+    NSMutableArray<NSString *> *filtered = [NSMutableArray array];
+    for (NSString *language in preferred)
+        if ([supported containsObject:language] && ![filtered containsObject:language])
+            [filtered addObject:language];
+    return filtered;
+}
+
+static CGImageRef prepareImageForOcr(CGImageRef src, BOOL *didUpscale) {
+    size_t w = CGImageGetWidth(src), h = CGImageGetHeight(src);
+    size_t longSide = MAX(w, h);
+    double pixels = (double)w * (double)h;
+    CGFloat scale = 1.0;
+    // 1x non-Retina desktop captures (~11-14px physical UI text) gain substantial accuracy when
+    // upscaled to Retina-equivalent glyph height with ring-free CoreGraphics interpolation.
+    if (longSide <= 1600 && pixels <= 2000000.0)
+        scale = 2.0;
+    else if (longSide <= 2400 && pixels <= 4000000.0)
+        scale = 1.5;
+
+    if (scale > 1.01) {
+        CGFloat maxBySide = 3840.0 / (CGFloat)MAX((size_t)1, longSide);
+        CGFloat maxByArea = sqrt(12000000.0 / MAX(1.0, pixels));
+        scale = MIN(scale, MIN(maxBySide, maxByArea));
+    }
+    if (scale <= 1.05) {
+        if (didUpscale)
+            *didUpscale = NO;
+        return CGImageRetain(src);
+    }
+
+    size_t outW = (size_t)llround((double)w * scale);
+    size_t outH = (size_t)llround((double)h * scale);
+    if (!outW || !outH) {
+        if (didUpscale)
+            *didUpscale = NO;
+        return CGImageRetain(src);
+    }
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef cg = CGBitmapContextCreate(NULL, outW, outH, 8, outW * 4, cs,
+                                            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGColorSpaceRelease(cs);
+    if (!cg) {
+        if (didUpscale)
+            *didUpscale = NO;
+        return CGImageRetain(src);
+    }
+    CGContextSetInterpolationQuality(cg, kCGInterpolationHigh);
+    CGContextDrawImage(cg, CGRectMake(0, 0, (CGFloat)outW, (CGFloat)outH), src);
+    CGImageRef scaled = CGBitmapContextCreateImage(cg);
+    CGContextRelease(cg);
+    if (!scaled) {
+        if (didUpscale)
+            *didUpscale = NO;
+        return CGImageRetain(src);
+    }
+    if (didUpscale)
+        *didUpscale = YES;
+
+    // Gentle symmetric contrast + tiny brightness lift separates subtle inline code pill boxes
+    // from surrounding backgrounds on both dark and light themes without crushing muted UI text.
+    static CIContext *ciCtx = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ciCtx = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer : @NO}];
+    });
+    CIImage *ci = [CIImage imageWithCGImage:scaled];
+    CIFilter *controls = [CIFilter filterWithName:@"CIColorControls"];
+    if (ci && controls && ciCtx) {
+        [controls setValue:ci forKey:kCIInputImageKey];
+        [controls setValue:@1.12 forKey:kCIInputContrastKey];
+        [controls setValue:@0.015 forKey:kCIInputBrightnessKey];
+        CIImage *adjusted = controls.outputImage;
+        if (adjusted) {
+            CGImageRef enhanced = [ciCtx createCGImage:adjusted fromRect:adjusted.extent];
+            if (enhanced) {
+                CGImageRelease(scaled);
+                return enhanced;
+            }
+        }
+    }
+    return scaled;
+}
+
 id SNRecognizeImage(CGImageRef image, NSArray *languages) {
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+    CGFloat origH = (CGFloat)CGImageGetHeight(image);
+    BOOL scaledUp = NO;
+    CGImageRef ocrImage = prepareImageForOcr(image, &scaledUp);
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:ocrImage options:@{}];
     VNRecognizeTextRequest *text = [VNRecognizeTextRequest new];
     text.revision = VNRecognizeTextRequestRevision3;
     text.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
     text.usesLanguageCorrection = YES;
-    text.automaticallyDetectsLanguage = YES;
+    text.automaticallyDetectsLanguage = NO;
     // Do not drop crisp 11-13pt UI text in large screenshots.
     text.minimumTextHeight = 0.0f;
 
     NSError *error = nil;
     NSArray<NSString *> *supported = [text supportedRecognitionLanguagesAndReturnError:&error];
     if (supported.count) {
-        // Explicit bilingual CJK + English priority prevents Vision from defaulting to en-US only.
-        NSArray<NSString *> *preferred = languages.count
-                                             ? languages
-                                             : @[ @"zh-Hans", @"en-US", @"zh-Hant", @"ja-JP", @"ko-KR" ];
-        NSMutableArray<NSString *> *filtered = [NSMutableArray array];
-        for (NSString *language in preferred)
-            if ([supported containsObject:language] && ![filtered containsObject:language])
-                [filtered addObject:language];
+        NSArray<NSString *> *filtered = resolveRecognitionLanguages(supported, languages);
         if (filtered.count)
             text.recognitionLanguages = filtered;
     }
 
     VNDetectBarcodesRequest *qr = [VNDetectBarcodesRequest new];
     qr.symbologies = @[ VNBarcodeSymbologyQR ];
-    if (![handler performRequests:@[ text, qr ] error:&error])
+    BOOL ok = [handler performRequests:@[ text, qr ] error:&error];
+    CGImageRelease(ocrImage);
+    if (!ok)
         return SNError(error.localizedDescription);
 
     // Collect raw text blocks in top-left normalized [0..1] coordinates.
@@ -141,6 +241,13 @@ id SNRecognizeImage(CGImageRef image, NSArray *languages) {
         if (!line.length)
             continue;
         CGRect bb = row.boundingBox;
+        // When upscaling multi-line screenshots, reject unreadable micro-thumbnail/icon dust
+        // (< 8.5 original px tall, or < 9.5 px with low confidence) that becomes false text at 2x.
+        if (scaledUp && origH >= 120.0) {
+            double pxH = bb.size.height * origH;
+            if (pxH < 8.5 || (pxH < 9.5 && cand.confidence <= 0.35f))
+                continue;
+        }
         double top = 1.0 - bb.origin.y - bb.size.height;
         [raw addObject:[@{
             @"text" : line,

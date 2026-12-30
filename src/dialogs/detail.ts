@@ -171,6 +171,7 @@ export function createDetailDialog(
     releaseVideo();
     protect(null);
     delete bodyEl.dataset.recording;
+    delete bodyEl.dataset.previewKey;
     bodyEl.classList.remove("sance-detail-body--single");
     bodyEl.replaceChildren();
     resetPerItemState();
@@ -420,7 +421,7 @@ export function createDetailDialog(
 
     return el(
       "section",
-      "sance-detail-panel",
+      "sance-detail-panel sance-detail-panel--qr",
       el("div", "sance-detail-panel-head", el("h3", "", t("detailQrTitle"))),
       list,
     );
@@ -480,7 +481,7 @@ export function createDetailDialog(
     btnGroup.append(copyBtn);
 
     const head = el("div", "sance-detail-panel-head", el("h3", "", t("detailOcrTitle")), btnGroup);
-    const panel = el("section", "sance-detail-panel", head);
+    const panel = el("section", "sance-detail-panel sance-detail-panel--grow", head);
 
     if (ocrError) {
       const errEl = el("div", "kit-notice", ocrError);
@@ -565,7 +566,7 @@ export function createDetailDialog(
     btnGroup.append(copyBtn);
 
     const head = el("div", "sance-detail-panel-head", titleWrap, btnGroup);
-    const panel = el("section", "sance-detail-panel", head);
+    const panel = el("section", "sance-detail-panel sance-detail-panel--grow", head);
 
     if (transError) {
       const errEl = el("div", "kit-notice", transError);
@@ -620,6 +621,7 @@ export function createDetailDialog(
     badgesEl.append(expiryBadge);
 
     if (recording) {
+      delete bodyEl.dataset.previewKey;
       bodyEl.classList.add("sance-detail-body--single");
       if (bodyEl.dataset.recording !== entry.id) {
         releaseVideo();
@@ -646,7 +648,27 @@ export function createDetailDialog(
       if (qrPanel) rightCol.append(qrPanel);
       rightCol.append(renderOcrPanel(entry), renderTranslatePanel(entry));
 
-      bodyEl.replaceChildren(renderPreviewCol(entry), rightCol);
+      const previewKey = [
+        entry.id,
+        entry.source,
+        entry.media_kind,
+        entry.transform.rotation,
+        entry.transform.flip_x ? 1 : 0,
+        entry.transform.flip_y ? 1 : 0,
+        isImg ? "" : entry.payload ?? entry.ocr_text ?? "",
+      ].join("|");
+      const existingLeft = bodyEl.querySelector<HTMLElement>(".sance-detail-col-left");
+      const existingRight = bodyEl.querySelector<HTMLElement>(".sance-detail-col-right");
+      if (existingLeft && existingRight && bodyEl.dataset.previewKey === previewKey) {
+        const meta = existingLeft.querySelector<HTMLElement>(".sance-detail-meta");
+        if (meta) meta.textContent = buildMetaText(entry);
+        const fallback = existingLeft.querySelector<HTMLElement>(".lib-card-fallback");
+        if (fallback) fallback.textContent = t("previewUnavailable");
+        existingRight.replaceWith(rightCol);
+      } else {
+        bodyEl.dataset.previewKey = previewKey;
+        bodyEl.replaceChildren(renderPreviewCol(entry), rightCol);
+      }
     }
 
     leftActions.replaceChildren();

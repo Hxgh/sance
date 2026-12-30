@@ -736,7 +736,7 @@ body {
 /* Flat Detail Modal */
 .sance-detail {
   width: min(860px, calc(100vw - 32px));
-  max-height: min(680px, calc(100dvh - 32px));
+  height: min(640px, calc(100dvh - 32px));
   background: var(--kit-card);
   border: 1px solid var(--kit-edge);
   position: relative;
@@ -750,16 +750,18 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-height: 53px;
   padding: 12px 18px;
   border-bottom: 1px solid var(--kit-border);
   background: var(--kit-card);
 }
 .sance-detail-head {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  overflow: hidden;
 }
 .sance-detail-title {
   font-size: 14px;
@@ -770,9 +772,10 @@ body {
 }
 .sance-detail-badges {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 5px;
+  flex: none;
 }
 .sance-detail-close {
   width: 28px;
@@ -786,7 +789,8 @@ body {
   grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
   gap: 16px;
   padding: 16px 18px;
-  overflow: auto;
+  min-height: 0;
+  overflow: hidden;
   overscroll-behavior: contain;
   background: var(--kit-bg);
 }
@@ -798,11 +802,12 @@ body {
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+  min-height: 0;
+  height: 100%;
 }
 .sance-detail-stage {
   flex: 1;
-  min-height: 220px;
-  max-height: 440px;
+  min-height: 0;
   container-type: size;
   display: flex;
   align-items: center;
@@ -814,15 +819,14 @@ body {
   padding: 12px;
 }
 .sance-detail-body--single .sance-detail-stage {
-  min-height: 280px;
-  max-height: min(500px, 64dvh);
   padding: 8px;
 }
 .sance-detail-video {
   display: block;
   width: 100%;
+  height: 100%;
   max-width: 100%;
-  max-height: min(480px, 60dvh);
+  max-height: 100%;
   object-fit: contain;
   border-radius: 6px;
   background: var(--kit-bg);
@@ -873,7 +877,6 @@ body {
   margin: 0;
   width: 100%;
   height: 100%;
-  max-height: 400px;
   overflow: auto;
   font-size: 12px;
   line-height: 1.55;
@@ -883,6 +886,7 @@ body {
   user-select: text;
 }
 .sance-detail-meta {
+  flex: none;
   font-size: 11px;
   color: var(--kit-muted);
   overflow-wrap: anywhere;
@@ -893,6 +897,9 @@ body {
   flex-direction: column;
   gap: 12px;
   min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
 }
 .sance-detail-panel {
   display: flex;
@@ -902,6 +909,15 @@ body {
   border-radius: 9px;
   border: 1px solid var(--kit-border);
   background: var(--kit-card);
+  min-height: 0;
+}
+.sance-detail-panel--grow {
+  flex: 1 1 0;
+  min-height: 0;
+}
+.sance-detail-panel--qr {
+  flex: 0 0 auto;
+  max-height: 126px;
 }
 .sance-detail-panel-head {
   display: flex;
@@ -909,6 +925,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 6px 8px;
+  flex: none;
 }
 .sance-panel-title-wrap {
   display: flex;
@@ -928,6 +945,8 @@ body {
   gap: 4px;
 }
 .sance-detail-copybox {
+  flex: 1 1 0;
+  min-height: 0;
   margin: 0;
   padding: 9px 10px;
   border-radius: 7px;
@@ -937,12 +956,21 @@ body {
   font: 12px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 170px;
   overflow: auto;
   user-select: text;
 }
 .sance-detail-placeholder {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
   margin: 0;
+  padding: 12px 14px;
+  border-radius: 7px;
+  border: 1px solid var(--kit-border);
+  background: var(--kit-subtle);
   font-size: 11.5px;
   color: var(--kit-muted);
 }
@@ -951,6 +979,8 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  overflow-y: auto;
+  min-height: 0;
 }
 .sance-qr-item {
   display: flex;
@@ -985,6 +1015,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 57px;
   padding: 12px 18px;
   border-top: 1px solid var(--kit-border);
   background: var(--kit-card);
@@ -995,6 +1026,27 @@ body {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+/* Stable Update Modal height across checking/available/downloading/ready/error states */
+#updateModal {
+  height: min(360px, calc(100dvh - 32px));
+}
+#updateModal .kit-modal-head {
+  min-height: 36px;
+  justify-content: center;
+}
+#updateModal .kit-modal-body {
+  min-height: 0;
+  align-content: stretch;
+}
+#updateModal .kit-notes {
+  height: 100%;
+  max-height: none;
+}
+#updateModal .kit-progress-box,
+#updateModal .kit-notice {
+  align-self: center;
 }
 
 /* Settings Extensions */
@@ -1310,12 +1362,34 @@ body {
 }
 
 @media (max-width: 720px) {
+  .sance-detail-head {
+    flex-wrap: wrap;
+  }
+  .sance-detail-badges {
+    flex-wrap: wrap;
+  }
   .sance-detail-body {
     grid-template-columns: minmax(0, 1fr);
+    overflow: auto;
+  }
+  .sance-detail-col-left,
+  .sance-detail-col-right {
+    height: auto;
+    overflow: visible;
   }
   .sance-detail-stage {
-    min-height: 180px;
-    max-height: 280px;
+    flex: none;
+    height: 240px;
+  }
+  .sance-detail-body--single .sance-detail-stage {
+    height: 300px;
+  }
+  .sance-detail-panel--grow {
+    flex: none;
+    min-height: 150px;
+  }
+  .sance-detail-copybox {
+    max-height: 180px;
   }
 }
 
