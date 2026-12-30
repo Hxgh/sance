@@ -20,8 +20,8 @@ use windows_core::{HRESULT, Interface};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 
-thread_local! { pub(super) static ENGLISH:Cell<bool> = const { Cell::new(false) }; }
 enum Command {
     Pause,
     Resume,
@@ -38,6 +38,7 @@ fn send(id: u64, cmd: Command) -> Result<(), String> {
         .ok_or("recording_inactive")?;
     tx.send(cmd).map_err(|_| "recording_inactive".into())
 }
+
 impl RecordingBackend for WindowsPlatform {
     fn start_recording(
         &self,
@@ -59,11 +60,18 @@ impl RecordingBackend for WindowsPlatform {
                         .unwrap_or_else(|_| Err("recording_failed".into()));
                 ACTIVE.lock().unwrap().take();
                 let event = result.unwrap_or_else(RecordingEvent::Failed);
+                let en = record_english();
                 match &event {
-                    RecordingEvent::Failed(_) => WindowsPlatform.show_record_notice("录制失败"),
-                    RecordingEvent::Completed(_) => {
-                        WindowsPlatform.show_record_notice("录制已完成")
-                    }
+                    RecordingEvent::Failed(_) => WindowsPlatform.show_record_notice(if en {
+                        "Recording failed"
+                    } else {
+                        "录制失败"
+                    }),
+                    RecordingEvent::Completed(_) => WindowsPlatform.show_record_notice(if en {
+                        "Recording saved"
+                    } else {
+                        "录制已完成"
+                    }),
                     _ => {}
                 }
                 sink(event);
@@ -86,6 +94,17 @@ impl RecordingBackend for WindowsPlatform {
     }
     fn supports_60fps(&self) -> bool {
         false
+    }
+    fn convert_mp4_to_gif(
+        &self,
+        mp4_path: &Path,
+        gif_path: &Path,
+        max_side: u32,
+        fps: u16,
+        max_secs: u64,
+        max_bytes: u64,
+    ) -> Result<RecordingCompleted, String> {
+        convert_mp4_to_gif_impl(mp4_path, gif_path, max_side, fps, max_secs, max_bytes)
     }
 }
 
@@ -144,6 +163,87 @@ fn sample_timing(tick: u64, fps: u64) -> (i64, i64) {
     ((tick * SECOND / fps) as i64, (SECOND / fps) as i64)
 }
 
+// 4x4 Bayer ordered dithering eliminates gradient banding without frame-to-frame shimmer.
+const BAYER_4X4: [[i16; 4]; 4] = [
+    [-15, 1, -11, 5],
+    [9, -7, 13, -3],
+    [-9, 7, -13, 3],
+    [15, -1, 11, -5],
+];
+
+fn gif_palette() -> Vec<u8> {
+    let mut palette = Vec::with_capacity(768);
+    for i in 0..216 {
+        palette.extend([i / 36 * 51, i / 6 % 6 * 51, i % 6 * 51]);
+    }
+    for i in 0..40 {
+        palette.extend([(i * 255 / 39) as u8; 3]);
+    }
+    palette
+}
+
+fn quantize_bgra_dither(bgra: &[u8], w: usize, out: &mut Vec<u8>) {
+    let level = |v: i16| ((v.clamp(0, 255) as u16 + 25) / 51).min(5) as u8;
+    out.clear();
+    let h = bgra.len() / (w * 4);
+    out.reserve(w * h);
+    for y in 0..h {
+        let row = &bgra[y * w * 4..(y + 1) * w * 4];
+        let bayer_row = &BAYER_4X4[y & 3];
+        for (x, p) in row.chunks_exact(4).enumerate() {
+            let b = p[0] as i16;
+            let g = p[1] as i16;
+            let r = p[2] as i16;
+            if p[0] == p[1] && p[1] == p[2] {
+                let d = bayer_row[x & 3] / 5;
+                let v = (r + d).clamp(0, 255) as u16;
+                out.push(216 + ((v * 39 + 127) / 255) as u8);
+            } else {
+                let d = bayer_row[x & 3];
+                out.push(level(r + d) * 36 + level(g + d) * 6 + level(b + d));
+            }
+        }
+    }
+}
+
+fn downscale_bgra(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        let mut copy = src[..sw * sh * 4].to_vec();
+        for p in copy.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        return copy;
+    }
+    let mut dst = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        let y0 = y * sh / dh;
+        let y1 = ((y + 1) * sh / dh).max(y0 + 1).min(sh);
+        for x in 0..dw {
+            let x0 = x * sw / dw;
+            let x1 = ((x + 1) * sw / dw).max(x0 + 1).min(sw);
+            let mut sums = [0u32; 3];
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                let row = sy * sw * 4;
+                for sx in x0..x1 {
+                    let i = row + sx * 4;
+                    sums[0] += u32::from(src[i]);
+                    sums[1] += u32::from(src[i + 1]);
+                    sums[2] += u32::from(src[i + 2]);
+                    count += 1;
+                }
+            }
+            let o = (y * dw + x) * 4;
+            let n = count.max(1);
+            dst[o] = (sums[0] / n) as u8;
+            dst[o + 1] = (sums[1] / n) as u8;
+            dst[o + 2] = (sums[2] / n) as u8;
+            dst[o + 3] = 255;
+        }
+    }
+    dst
+}
+
 struct Module(HMODULE);
 impl Module {
     fn load(name: &str) -> Result<Self, String> {
@@ -177,6 +277,7 @@ type Shutdown = unsafe extern "system" fn() -> HRESULT;
 type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
 type Attributes = unsafe extern "system" fn(*mut Raw, u32) -> HRESULT;
 type Writer = unsafe extern "system" fn(*const u16, Raw, Raw, *mut Raw) -> HRESULT;
+type Reader = unsafe extern "system" fn(*const u16, Raw, *mut Raw) -> HRESULT;
 
 // Resolve all MF entry points lazily: importing even MFStartup would prevent
 // the executable from loading on N/KN editions without the Media Feature Pack.
@@ -194,6 +295,7 @@ struct Foundation {
     media_type: Create,
     attributes: Attributes,
     writer: Writer,
+    source_reader: Reader,
     _rw: Module,
     _plat: Module,
 }
@@ -216,6 +318,7 @@ impl Foundation {
             let media_type = export!(plat, "MFCreateMediaType", Create);
             let attributes = export!(plat, "MFCreateAttributes", Attributes);
             let writer = export!(rw, "MFCreateSinkWriterFromURL", Writer);
+            let source_reader = export!(rw, "MFCreateSourceReaderFromURL", Reader);
             startup(MF_VERSION, MFSTARTUP_FULL)
                 .ok()
                 .map_err(|_| UNAVAILABLE)?;
@@ -227,6 +330,7 @@ impl Foundation {
                 media_type,
                 attributes,
                 writer,
+                source_reader,
                 _rw: rw,
                 _plat: plat,
             })
@@ -296,7 +400,6 @@ impl Mp4 {
                 if let Some(sample) = self.pool.as_ref().and_then(|p| p.AllocateSample().ok()) {
                     sample
                 } else {
-                    // Fallback for unsupported layouts or a backlog larger than the pool.
                     (self.mf.buffer)(size as u32, &mut raw).ok()?;
                     let buffer = IMFMediaBuffer::from_raw(raw);
                     (self.mf.sample)(&mut raw).ok()?;
@@ -325,6 +428,196 @@ impl Mp4 {
     }
 }
 
+fn convert_mp4_to_gif_impl(
+    mp4_path: &Path,
+    gif_path: &Path,
+    max_side: u32,
+    fps: u16,
+    max_secs: u64,
+    max_bytes: u64,
+) -> Result<RecordingCompleted, String> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(message)?;
+    }
+    let _com = Com;
+    let mf = Foundation::start()?;
+    let result = (|| -> Result<RecordingCompleted, String> {
+        let reader: IMFSourceReader = unsafe {
+            let mut raw = null_mut();
+            (mf.attributes)(&mut raw, 1).ok().map_err(message)?;
+            let attrs = IMFAttributes::from_raw(raw);
+            attrs
+                .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+                .map_err(message)?;
+            let url: Vec<u16> = mp4_path.as_os_str().encode_wide().chain([0]).collect();
+            (mf.source_reader)(url.as_ptr(), attrs.as_raw(), &mut raw)
+                .ok()
+                .map_err(message)?;
+            IMFSourceReader::from_raw(raw)
+        };
+
+        let first_stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        unsafe {
+            let mut raw = null_mut();
+            (mf.media_type)(&mut raw).ok().map_err(message)?;
+            let target = IMFMediaType::from_raw(raw);
+            target
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(message)?;
+            target
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+                .map_err(message)?;
+            reader
+                .SetCurrentMediaType(first_stream, None, &target)
+                .map_err(message)?;
+        }
+
+        let current = unsafe { reader.GetCurrentMediaType(first_stream).map_err(message)? };
+        let frame_size = unsafe { current.GetUINT64(&MF_MT_FRAME_SIZE).map_err(message)? };
+        let src_w = (frame_size >> 32) as u32;
+        let src_h = (frame_size & 0xFFFF_FFFF) as u32;
+        if src_w == 0 || src_h == 0 {
+            return Err("gif_source_invalid".into());
+        }
+        let stride_raw = unsafe {
+            current
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map(|v| v as i32)
+                .unwrap_or((src_w as i32) * 4)
+        };
+        let bottom_up = stride_raw < 0;
+        let abs_stride = stride_raw.unsigned_abs().max(src_w * 4) as usize;
+
+        let (dst_w, dst_h) = dimensions(src_w, src_h, RecordingFormat::Gif, max_side.max(64));
+        let fps = u64::from(fps.clamp(1, 30));
+        let step_100ns = (10_000_000u64 / fps) as i64;
+        let max_100ns = (max_secs.max(1) * 10_000_000) as i64;
+        let delay_cs = ((100u64 + fps / 2) / fps).max(2) as u16;
+        let reserve = u64::from(dst_w) * u64::from(dst_h) * 2 + 16_384;
+
+        let palette = gif_palette();
+        let file = BufWriter::new(File::create_new(gif_path).map_err(message)?);
+        let mut encoder =
+            gif::Encoder::new(file, dst_w as u16, dst_h as u16, &palette).map_err(message)?;
+        encoder.set_repeat(gif::Repeat::Infinite).map_err(message)?;
+
+        let mut next_ts: i64 = 0;
+        let mut count: u64 = 0;
+        let mut thumb_png: Option<Vec<u8>> = None;
+        let mut indices = Vec::with_capacity(dst_w as usize * dst_h as usize);
+        let mut unpack = vec![0u8; src_w as usize * src_h as usize * 4];
+
+        loop {
+            let mut flags = 0u32;
+            let mut ts = 0i64;
+            let mut sample_opt: Option<IMFSample> = None;
+            unsafe {
+                reader
+                    .ReadSample(
+                        first_stream,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut ts),
+                        Some(&mut sample_opt),
+                    )
+                    .map_err(message)?;
+            }
+            if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                break;
+            }
+            let Some(sample) = sample_opt else {
+                continue;
+            };
+            if ts >= max_100ns {
+                break;
+            }
+            if count > 0 && ts < next_ts {
+                continue;
+            }
+            let buf = unsafe { sample.ConvertToContiguousBuffer().map_err(message)? };
+            let mut ptr = null_mut();
+            let mut len = 0u32;
+            unsafe {
+                buf.Lock(&mut ptr, None, Some(&mut len)).map_err(message)?;
+            }
+            let src_slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            let row_bytes = src_w as usize * 4;
+            let ok_len = abs_stride.saturating_mul(src_h.saturating_sub(1) as usize) + row_bytes
+                <= src_slice.len();
+            if ok_len {
+                for y in 0..src_h as usize {
+                    let sy = if bottom_up { src_h as usize - 1 - y } else { y };
+                    let src_row = &src_slice[sy * abs_stride..sy * abs_stride + row_bytes];
+                    let dst_row = &mut unpack[y * row_bytes..(y + 1) * row_bytes];
+                    dst_row.copy_from_slice(src_row);
+                }
+            }
+            unsafe {
+                let _ = buf.Unlock();
+            }
+            if !ok_len {
+                return Err("gif_source_invalid".into());
+            }
+
+            let scaled = downscale_bgra(
+                &unpack,
+                src_w as usize,
+                src_h as usize,
+                dst_w as usize,
+                dst_h as usize,
+            );
+            if thumb_png.is_none() {
+                thumb_png = Some(
+                    Raster {
+                        width: dst_w,
+                        height: dst_h,
+                        stride: dst_w as usize * 4,
+                        bgra: Arc::from(scaled.as_slice()),
+                    }
+                    .make_thumbnail_png(320)?,
+                );
+            }
+            quantize_bgra_dither(&scaled, dst_w as usize, &mut indices);
+            let frame = gif::Frame {
+                width: dst_w as u16,
+                height: dst_h as u16,
+                delay: delay_cs,
+                buffer: indices.as_slice().into(),
+                ..Default::default()
+            };
+            encoder.write_frame(&frame).map_err(message)?;
+            count += 1;
+            next_ts = ts + step_100ns;
+            if let Ok(meta) = std::fs::metadata(gif_path)
+                && meta.len() + reserve >= max_bytes
+            {
+                break;
+            }
+        }
+        encoder
+            .into_inner()
+            .map_err(message)?
+            .flush()
+            .map_err(message)?;
+        let Some(thumb_png) = thumb_png else {
+            return Err("gif_source_invalid".into());
+        };
+        let duration_ms = ((count * 1000) / fps).max(1);
+        Ok(RecordingCompleted {
+            width: dst_w,
+            height: dst_h,
+            duration_ms,
+            has_audio: false,
+            thumb_png,
+        })
+    })();
+    drop(mf);
+    result
+}
+
 fn message(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -345,14 +638,7 @@ impl Encoder {
             .map(Self::Mp4)
             .map_err(message),
             RecordingFormat::Gif => {
-                // Stable 6x6x6 colour cube plus 40 greys avoids per-frame palette training.
-                let mut palette = Vec::with_capacity(768);
-                for i in 0..216 {
-                    palette.extend([i / 36 * 51, i / 6 % 6 * 51, i % 6 * 51]);
-                }
-                for i in 0..40 {
-                    palette.extend([(i * 255 / 39) as u8; 3]);
-                }
+                let palette = gif_palette();
                 let file = BufWriter::new(File::create_new(&req.staged_path).map_err(message)?);
                 let mut gif =
                     gif::Encoder::new(file, w as u16, h as u16, &palette).map_err(message)?;
@@ -365,15 +651,7 @@ impl Encoder {
         match self {
             Self::Mp4(mp4) => mp4.write(data, w as usize, tick).map_err(message),
             Self::Gif(gif, indices) => {
-                let level = |v: u8| ((v as u16 + 25) / 51) as u8;
-                indices.clear();
-                indices.extend(data.chunks_exact(4).map(|p| {
-                    if p[0] == p[1] && p[1] == p[2] {
-                        216 + ((p[0] as u16 * 39 + 127) / 255) as u8
-                    } else {
-                        level(p[2]) * 36 + level(p[1]) * 6 + level(p[0])
-                    }
-                }));
+                quantize_bgra_dither(data, w as usize, indices);
                 let frame = gif::Frame {
                     width: w as u16,
                     height: (indices.len() / w as usize) as u16,
@@ -445,20 +723,28 @@ fn capture_frame(surface: &mut capture::Surface, r: RECT, show_cursor: bool) -> 
     Ok(())
 }
 
-const BAR: i32 = 320;
-fn placement(r: RECT, b: RECT) -> RECT {
-    let x = (r.right - BAR).clamp(b.left, (b.right - BAR).max(b.left));
-    let y = r.top.clamp(b.top, (b.bottom - 32).max(b.top));
-    if r.bottom + 38 <= b.bottom {
-        rect(x, r.bottom + 6, BAR, 32)
-    } else if r.top - 38 >= b.top {
-        rect(x, r.top - 38, BAR, 32)
-    } else if r.right + 6 + BAR <= b.right {
-        rect(r.right + 6, y, BAR, 32)
-    } else if r.left - 6 - BAR >= b.left {
-        rect(r.left - 6 - BAR, y, BAR, 32)
+fn bar_size(scale: f32) -> (i32, i32) {
+    (
+        (228.0 * scale).round() as i32,
+        (36.0 * scale).round() as i32,
+    )
+}
+
+fn placement_scaled(r: RECT, b: RECT, scale: f32) -> RECT {
+    let (bw, bh) = bar_size(scale);
+    let gap = (8.0 * scale).round() as i32;
+    let x = (r.right - bw).clamp(b.left, (b.right - bw).max(b.left));
+    let y = r.top.clamp(b.top, (b.bottom - bh).max(b.top));
+    if r.bottom + gap + bh <= b.bottom {
+        rect(x, r.bottom + gap, bw, bh)
+    } else if r.top - gap - bh >= b.top {
+        rect(x, r.top - gap - bh, bw, bh)
+    } else if r.right + gap + bw <= b.right {
+        rect(r.right + gap, y, bw, bh)
+    } else if r.left - gap - bw >= b.left {
+        rect(r.left - gap - bw, y, bw, bh)
     } else {
-        rect(x, b.bottom - 38, BAR, 32)
+        rect(x, b.bottom - gap - bh, bw, bh)
     }
 }
 
@@ -466,12 +752,19 @@ fn placement(r: RECT, b: RECT) -> RECT {
 struct Status {
     seconds: u64,
     paused: bool,
+    hover: Option<usize>, // 0: pause, 1: stop, 2: cancel
+    confirm_discard: bool,
+    blink_on: bool,
 }
+
 struct Controls {
     border: usize,
     bar: usize,
+    bar_rect: RECT,
+    scale: f32,
     status: Arc<Mutex<Status>>,
 }
+
 impl Drop for Controls {
     fn drop(&mut self) {
         let (border, bar) = (self.border, self.bar);
@@ -484,15 +777,148 @@ impl Drop for Controls {
         });
     }
 }
+
+fn bar_btn_rect(
+    idx: usize,
+    scale: f32,
+) -> ::windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+    let x = (86.0 + idx as f32 * 44.0) * scale;
+    ui::rect_f(x, 4.0 * scale, 40.0 * scale, 28.0 * scale)
+}
+
+fn paint_bar(hwnd: HWND, bar_rect: RECT, scale: f32, st: &Status, en: bool) {
+    let bw = bar_rect.right - bar_rect.left;
+    let bh = bar_rect.bottom - bar_rect.top;
+    let Ok(mut surface) = capture::Surface::new(bw, bh) else {
+        return;
+    };
+    surface.bytes().fill(0);
+    ui::paint(surface.dc, bw, bh, |ctx| {
+        let plate = ui::rect_f(0.5, 0.5, bw as f32 - 1.0, bh as f32 - 1.0);
+        ctx.fill_round_rect(plate, 9.0 * scale, ui::rgba(20, 22, 26, 0.94));
+        ctx.stroke_round_rect(
+            plate,
+            9.0 * scale,
+            ui::rgba(255, 255, 255, 0.16),
+            (1.0 * scale).max(1.0),
+        );
+
+        let dot_color = if st.paused {
+            ui::rgba(234, 179, 8, 0.95)
+        } else if st.blink_on {
+            ui::rgba(239, 68, 68, 1.0)
+        } else {
+            ui::rgba(239, 68, 68, 0.42)
+        };
+        ctx.fill_ellipse(
+            16.0 * scale,
+            bh as f32 * 0.5,
+            4.2 * scale,
+            4.2 * scale,
+            dot_color,
+        );
+
+        let timer = format!("{:02}:{:02}", st.seconds / 60, st.seconds % 60);
+        ctx.draw_text(
+            &timer,
+            ui::rect_f(26.0 * scale, 0.0, 54.0 * scale, bh as f32),
+            12.5 * scale,
+            ui::font_weight_semibold(),
+            ui::rgba(248, 250, 252, 0.96),
+            false,
+            true,
+            false,
+            true,
+        );
+
+        ctx.fill_rect(
+            ui::rect_f(
+                80.0 * scale,
+                8.0 * scale,
+                (1.0 * scale).max(1.0),
+                bh as f32 - 16.0 * scale,
+            ),
+            ui::rgba(255, 255, 255, 0.16),
+        );
+
+        let icons = [if st.paused { "play" } else { "pause" }, "stop", "close"];
+        for (i, icon) in icons.iter().enumerate() {
+            let r = bar_btn_rect(i, scale);
+            let is_hover = st.hover == Some(i);
+            let is_confirm = i == 2 && st.confirm_discard;
+            if is_confirm {
+                ctx.fill_round_rect(r, 6.0 * scale, ui::rgba(220, 38, 38, 0.88));
+            } else if i == 1 {
+                ctx.fill_round_rect(
+                    r,
+                    6.0 * scale,
+                    if is_hover {
+                        ui::rgba(239, 68, 68, 0.92)
+                    } else {
+                        ui::rgba(239, 68, 68, 0.72)
+                    },
+                );
+            } else if is_hover {
+                ctx.fill_round_rect(r, 6.0 * scale, ui::rgba(255, 255, 255, 0.16));
+            }
+
+            if is_confirm {
+                ctx.draw_text(
+                    if en { "Del?" } else { "丢弃" },
+                    r,
+                    11.0 * scale,
+                    ui::font_weight_semibold(),
+                    ui::rgba(255, 255, 255, 1.0),
+                    true,
+                    true,
+                    false,
+                    false,
+                );
+            } else {
+                let tint = if i == 2 && is_hover {
+                    ui::rgba(255, 150, 150, 1.0)
+                } else {
+                    ui::rgba(248, 250, 252, 0.96)
+                };
+                ctx.draw_icon(icon, r, 13.0 * scale, tint);
+            }
+        }
+    });
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    unsafe {
+        UpdateLayeredWindow(
+            hwnd,
+            null_mut(),
+            &POINT {
+                x: bar_rect.left,
+                y: bar_rect.top,
+            },
+            &SIZE { cx: bw, cy: bh },
+            surface.dc,
+            &POINT::default(),
+            0,
+            &blend,
+            ULW_ALPHA,
+        );
+    }
+}
+
 impl Controls {
-    fn open(id: u64, r: RECT, b: RECT) -> Result<Self, String> {
+    fn open(id: u64, r: RECT, b: RECT, scale: f32) -> Result<Self, String> {
+        let en = record_english();
         ui(move |_| unsafe {
             let ex = WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-            let (w, h) = (r.right - r.left + 4, r.bottom - r.top + 4);
+            let thick = (2.0 * scale).round().max(2.0) as i32;
+            let (w, h) = (r.right - r.left + thick * 2, r.bottom - r.top + thick * 2);
             let border = window(
                 ex | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 WS_POPUP,
-                rect(r.left - 2, r.top - 2, w, h),
+                rect(r.left - thick, r.top - thick, w, h),
                 null_mut(),
                 Rc::new(|hwnd, m, _, _| {
                     if m == WM_CLOSE {
@@ -503,7 +929,7 @@ impl Controls {
                     }
                     let mut ps = PAINTSTRUCT::default();
                     let dc = BeginPaint(hwnd, &mut ps);
-                    SetDCBrushColor(dc, 0x3838ef);
+                    SetDCBrushColor(dc, 0x4444ef);
                     FillRect(dc, &ps.rcPaint, GetStockObject(DC_BRUSH));
                     EndPaint(hwnd, &ps);
                     Some(0)
@@ -512,10 +938,15 @@ impl Controls {
             let mut controls = Self {
                 border: border as usize,
                 bar: 0,
-                status: Arc::default(),
+                bar_rect: placement_scaled(r, b, scale),
+                scale,
+                status: Arc::new(Mutex::new(Status {
+                    blink_on: true,
+                    ..Default::default()
+                })),
             };
             let outer = CreateRectRgn(0, 0, w, h);
-            let inner = CreateRectRgn(2, 2, w - 2, h - 2);
+            let inner = CreateRectRgn(thick, thick, w - thick, h - thick);
             let ok = !outer.is_null()
                 && !inner.is_null()
                 && CombineRgn(outer, outer, inner, RGN_DIFF) != 0;
@@ -528,16 +959,17 @@ impl Controls {
                 }
                 return Err("recording_border".into());
             }
-            if SetLayeredWindowAttributes(border, 0, 255, LWA_ALPHA) == 0 {
+            if SetLayeredWindowAttributes(border, 0, 235, LWA_ALPHA) == 0 {
                 return Err(error());
             }
             let status = controls.status.clone();
+            let bar_rect = controls.bar_rect;
             let confirm = Cell::new(None::<Instant>);
-            let en = ENGLISH.get();
+            let tick = Cell::new(0u32);
             let bar = window(
-                ex,
+                ex | WS_EX_LAYERED,
                 WS_POPUP,
-                placement(r, b),
+                bar_rect,
                 null_mut(),
                 Rc::new(move |hwnd, m, _, l| {
                     let armed = confirm
@@ -546,53 +978,119 @@ impl Controls {
                     match m {
                         WM_CLOSE | WM_ERASEBKGND => return Some(1),
                         WM_TIMER => {
+                            let next_tick = tick.get().wrapping_add(1);
+                            tick.set(next_tick);
+                            let mut st = status.lock().unwrap();
+                            let prev_confirm = st.confirm_discard;
+                            let prev_blink = st.blink_on;
                             if !armed && confirm.take().is_some() {
-                                InvalidateRect(hwnd, null(), 0);
+                                st.confirm_discard = false;
+                            }
+                            if next_tick.is_multiple_of(2) {
+                                st.blink_on = !st.blink_on;
+                            }
+                            if prev_confirm != st.confirm_discard || prev_blink != st.blink_on {
+                                let snap = Status {
+                                    seconds: st.seconds,
+                                    paused: st.paused,
+                                    hover: st.hover,
+                                    confirm_discard: st.confirm_discard,
+                                    blink_on: st.blink_on,
+                                };
+                                drop(st);
+                                paint_bar(hwnd, bar_rect, scale, &snap, en);
                             }
                         }
-                        WM_PAINT => {
-                            let mut ps = PAINTSTRUCT::default();
-                            let dc = BeginPaint(hwnd, &mut ps);
-                            let state = status.lock().unwrap();
-                            let secs = state.seconds;
-                            let timer = format!("{:02}:{:02}", secs / 60, secs % 60);
-                            let pause = match (en, state.paused) {
-                                (true, true) => "Resume",
-                                (true, false) => "Pause",
-                                (false, true) => "继续",
-                                (false, false) => "暂停",
-                            };
-                            let stop = if en { "Stop" } else { "停止" };
-                            let cancel = match (en, armed) {
-                                (true, true) => "Discard?",
-                                (true, false) => "Cancel",
-                                (false, true) => "确认取消",
-                                (false, false) => "取消",
-                            };
-                            for (i, text) in [timer.as_str(), pause, stop, cancel]
-                                .into_iter()
-                                .enumerate()
-                            {
-                                label(dc, rect(i as i32 * 80, 0, 80, 32), text);
+                        WM_MOUSEMOVE => {
+                            let mx = (l as i16) as f32;
+                            let my = ((l >> 16) as i16) as f32;
+                            let hit =
+                                (0..3).find(|&i| ui::contains_f(bar_btn_rect(i, scale), mx, my));
+                            let mut st = status.lock().unwrap();
+                            let was_none = st.hover.is_none();
+                            if st.hover != hit {
+                                st.hover = hit;
+                                let snap = Status {
+                                    seconds: st.seconds,
+                                    paused: st.paused,
+                                    hover: st.hover,
+                                    confirm_discard: st.confirm_discard,
+                                    blink_on: st.blink_on,
+                                };
+                                drop(st);
+                                if was_none {
+                                    TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                        dwFlags: TME_LEAVE,
+                                        hwndTrack: hwnd,
+                                        dwHoverTime: 0,
+                                    });
+                                }
+                                paint_bar(hwnd, bar_rect, scale, &snap, en);
                             }
-                            EndPaint(hwnd, &ps);
+                        }
+                        WM_MOUSELEAVE => {
+                            let mut st = status.lock().unwrap();
+                            if st.hover.take().is_some() {
+                                let snap = Status {
+                                    seconds: st.seconds,
+                                    paused: st.paused,
+                                    hover: None,
+                                    confirm_discard: st.confirm_discard,
+                                    blink_on: st.blink_on,
+                                };
+                                drop(st);
+                                paint_bar(hwnd, bar_rect, scale, &snap, en);
+                            }
                         }
                         WM_LBUTTONDOWN => {
-                            let action = match (l & 0xffff) / 80 {
-                                1 if status.lock().unwrap().paused => Command::Resume,
-                                1 => Command::Pause,
-                                2 => Command::Stop,
-                                3 if armed => Command::Cancel,
-                                3 => {
+                            let mx = (l as i16) as f32;
+                            let my = ((l >> 16) as i16) as f32;
+                            let Some(idx) =
+                                (0..3).find(|&i| ui::contains_f(bar_btn_rect(i, scale), mx, my))
+                            else {
+                                return Some(0);
+                            };
+                            let action = match idx {
+                                0 => {
+                                    if status.lock().unwrap().paused {
+                                        Command::Resume
+                                    } else {
+                                        Command::Pause
+                                    }
+                                }
+                                1 => Command::Stop,
+                                2 if armed => Command::Cancel,
+                                2 => {
                                     confirm.set(Some(Instant::now()));
-                                    InvalidateRect(hwnd, null(), 0);
+                                    let mut st = status.lock().unwrap();
+                                    st.confirm_discard = true;
+                                    let snap = Status {
+                                        seconds: st.seconds,
+                                        paused: st.paused,
+                                        hover: st.hover,
+                                        confirm_discard: true,
+                                        blink_on: st.blink_on,
+                                    };
+                                    drop(st);
+                                    paint_bar(hwnd, bar_rect, scale, &snap, en);
                                     return Some(0);
                                 }
                                 _ => return Some(0),
                             };
                             confirm.set(None);
+                            let mut st = status.lock().unwrap();
+                            st.confirm_discard = false;
+                            let snap = Status {
+                                seconds: st.seconds,
+                                paused: st.paused,
+                                hover: st.hover,
+                                confirm_discard: false,
+                                blink_on: st.blink_on,
+                            };
+                            drop(st);
                             let _ = send(id, action);
-                            InvalidateRect(hwnd, null(), 0);
+                            paint_bar(hwnd, bar_rect, scale, &snap, en);
                         }
                         _ => return None,
                     }
@@ -600,6 +1098,11 @@ impl Controls {
                 }),
             )?;
             controls.bar = bar as usize;
+            let snap = Status {
+                blink_on: true,
+                ..Default::default()
+            };
+            paint_bar(bar, bar_rect, scale, &snap, en);
             SetTimer(bar, 1, 250, None);
             for hwnd in [border, bar] {
                 SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -608,14 +1111,30 @@ impl Controls {
             Ok(controls)
         })
     }
+
     fn update(&self, seconds: u64, paused: bool) {
-        let mut status = self.status.lock().unwrap();
-        if status.seconds != seconds || status.paused != paused {
-            *status = Status { seconds, paused };
-            drop(status);
-            unsafe {
-                InvalidateRect(self.bar as HWND, null(), 0);
-            }
+        let mut st = self.status.lock().unwrap();
+        if st.seconds != seconds || st.paused != paused {
+            st.seconds = seconds;
+            st.paused = paused;
+            let snap = Status {
+                seconds: st.seconds,
+                paused: st.paused,
+                hover: st.hover,
+                confirm_discard: st.confirm_discard,
+                blink_on: st.blink_on,
+            };
+            drop(st);
+            let bar = self.bar;
+            let bar_rect = self.bar_rect;
+            let scale = self.scale;
+            let en = record_english();
+            let _ = ui(move |_| {
+                if bar != 0 {
+                    paint_bar(bar as HWND, bar_rect, scale, &snap, en);
+                }
+                Ok(())
+            });
         }
     }
 }
@@ -644,11 +1163,20 @@ fn run(
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    let hmon = unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL) };
     unsafe {
-        if GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONULL), &mut info) == 0 {
+        if GetMonitorInfoW(hmon, &mut info) == 0 {
             return Err("recording_display".into());
         }
     }
+    let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+    let scale = unsafe {
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0 && dpi_x > 0 {
+            dpi_x.max(96) as f32 / 96.0
+        } else {
+            1.0
+        }
+    };
     let monitor = info.rcMonitor;
     let work = info.rcWork;
     let (sw, sh) = (r.right - r.left, r.bottom - r.top);
@@ -673,7 +1201,7 @@ fn run(
         None
     };
     let mut encoder = Encoder::open(req, w, h)?;
-    let controls = Controls::open(req.session, r, work)?;
+    let controls = Controls::open(req.session, r, work, scale)?;
     let (seconds, bytes, _) = req.prefs.format.limits();
     let fps = req.prefs.fps as u64;
     let limit = Duration::from_secs(seconds);
@@ -752,7 +1280,6 @@ fn run(
             sink(RecordingEvent::Started);
         }
         encoder.write(pixels, w, tick, delay_cs)?;
-        // Reserve a worst-case GIF frame or space for queued H.264 samples and MP4 tables.
         let reserve = if req.prefs.format == RecordingFormat::Gif {
             u64::from(w) * u64::from(h) * 2 + 16384
         } else {
@@ -837,8 +1364,31 @@ mod tests {
     #[test]
     fn bar_uses_free_space_on_negative_origin_monitor() {
         let b = rect(-1920, 0, 1920, 1080);
-        assert_eq!(placement(rect(-650, 0, 640, 480), b).top, 486);
-        assert_eq!(placement(rect(-650, 600, 640, 480), b).bottom, 594);
-        assert_eq!(placement(rect(-1920, 0, 640, 1080), b).left, -1274);
+        assert_eq!(placement_scaled(rect(-650, 0, 640, 480), b, 1.0).top, 488);
+        assert_eq!(
+            placement_scaled(rect(-650, 600, 640, 480), b, 1.0).bottom,
+            592
+        );
+        assert_eq!(
+            placement_scaled(rect(-1920, 0, 640, 1080), b, 1.0).left,
+            -1272
+        );
+    }
+    #[test]
+    fn dither_preserves_dimensions_and_pure_white_black() {
+        let mut out = Vec::new();
+        let px = [
+            0u8, 0, 0, 255, 255, 255, 255, 255, 128, 64, 200, 255, 100, 100, 100, 255,
+        ];
+        quantize_bgra_dither(&px, 2, &mut out);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0], 216);
+        assert_eq!(out[1], 255);
+    }
+    #[test]
+    fn downscale_bgra_averages_and_sets_opaque_alpha() {
+        let src = [0u8, 0, 100, 0, 0, 0, 200, 0, 0, 0, 100, 0, 0, 0, 200, 0];
+        let out = downscale_bgra(&src, 2, 2, 1, 1);
+        assert_eq!(out, vec![0, 0, 150, 255]);
     }
 }

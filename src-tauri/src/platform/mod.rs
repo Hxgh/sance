@@ -44,7 +44,6 @@ pub struct OcrBlock {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OcrResult {
-    #[cfg(target_os = "macos")]
     #[serde(default)]
     pub codes: Vec<OcrBlock>,
     pub text: String,

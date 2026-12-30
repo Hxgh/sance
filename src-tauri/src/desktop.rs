@@ -51,7 +51,6 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::image::Image;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 const UPDATE_PUBKEY: &str = include_str!("../update.key.pub");
@@ -273,7 +272,6 @@ struct PinOverlayState {
 pub struct DesktopCtx {
     prefs_path: PathBuf,
     prefs: Mutex<StoredPrefs>,
-    tray_icon: Image<'static>,
     autostart_allowed: bool,
     shell: Arc<ShellState>,
     capture_hotkey: Arc<ShortcutRuntime>,
@@ -541,14 +539,8 @@ pub fn setup(
     );
     shell.with_compact_header(prefs.header == "compact");
 
-    let tray_icon = Image::from_bytes(include_bytes!("../icons/tray-template.png"))?;
-    shell.setup_tray(
-        app,
-        tray_icon.clone(),
-        prefs.tray,
-        Some(show_txt),
-        Some(quit_txt),
-    )?;
+    let tray_icon = crate::tray_icon::render()?;
+    shell.setup_tray(app, tray_icon, prefs.tray, Some(show_txt), Some(quit_txt))?;
 
     if let Ok(dir) = update::updates_dir(app) {
         update::cleanup_updates_dir(&dir, &app.package_info().version.to_string());
@@ -599,6 +591,23 @@ pub fn setup(
 
     let platform = Arc::new(NativePlatform);
     platform.cleanup_temp_drag_files();
+    #[cfg(windows)]
+    {
+        platform.set_language(&prefs.language);
+        platform.set_pin_theme(&prefs.capture_frame_color);
+        let app_for_tray = app.clone();
+        crate::platform::windows::set_tray_refresh(Arc::new(move || {
+            let handle = app_for_tray.clone();
+            let _ = app_for_tray.run_on_main_thread(move || {
+                if let Some(tray) = handle.tray_by_id("main")
+                    && let Ok(icon) = crate::tray_icon::render()
+                {
+                    let _ = tray.set_icon_with_as_template(Some(icon), false);
+                }
+            });
+        }));
+        crate::platform::windows::ensure_listener_started();
+    }
     prefs.translate.has_custom_key = platform
         .read_secret(SECRET_KEY_ACCOUNT)
         .ok()
@@ -608,7 +617,6 @@ pub fn setup(
     app.manage(DesktopCtx {
         prefs_path,
         prefs: Mutex::new(prefs.clone()),
-        tray_icon,
         autostart_allowed,
         shell: shell.clone(),
         capture_hotkey: ShortcutRuntime::new(),
@@ -825,14 +833,9 @@ pub async fn set_tray(
         let guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
         localized_tray_labels(&guard.language)
     };
+    let tray_icon = crate::tray_icon::render().map_err(|e| e.to_string())?;
     ctx.shell
-        .setup_tray(
-            &app,
-            ctx.tray_icon.clone(),
-            enabled,
-            Some(show_txt),
-            Some(quit_txt),
-        )
+        .setup_tray(&app, tray_icon, enabled, Some(show_txt), Some(quit_txt))
         .map_err(|e| e.to_string())?;
     {
         let mut guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
@@ -882,9 +885,11 @@ pub async fn set_language(
     let (show_txt, quit_txt, tip_txt) = localized_tray_labels(&language);
     {
         let mut guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.language = language;
+        guard.language = language.clone();
         save_prefs(&ctx.prefs_path, &guard);
     }
+    #[cfg(windows)]
+    ctx.platform.set_language(&language);
     ctx.shell
         .update_tray_labels(&app, show_txt, quit_txt, Some(tip_txt));
     refresh_tray(&app, &ctx);
@@ -1844,14 +1849,12 @@ fn end_recording(app: &AppHandle, c: &DesktopCtx, cancel: bool) -> Result<(), St
 }
 fn handle_native_event(app: &AppHandle, c: &DesktopCtx, event: NativeEvent) -> Result<(), String> {
     match event {
-        #[cfg(target_os = "macos")]
         NativeEvent::CapturePreview {
             desktop,
             rect,
             token,
             translate,
         } => preview_capture(app.clone(), desktop, rect, token, translate),
-        #[cfg(target_os = "macos")]
         NativeEvent::CaptureTools(mut tools) => {
             let mut p = c.prefs.lock().unwrap();
             if p.tools.remember_capture_tools && tools.remember_capture_tools {
@@ -2059,6 +2062,56 @@ fn pin_event(
             toggle_pin_overlay_translation(app, c, &e, g, anchor)?;
         }
         #[cfg(windows)]
+        PinEvent::Ocr
+            if g > 0 && matches!(e.source, ItemSource::Capture | ItemSource::ClipboardImage) =>
+        {
+            let app = app.clone();
+            let id = id.to_owned();
+            let transform = e.transform;
+            tauri::async_runtime::spawn(async move {
+                let worker = app.clone();
+                let id_for_ocr = id.clone();
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    let c = worker.state::<DesktopCtx>();
+                    let image = original(&c, &id_for_ocr)?.apply_transform(transform);
+                    c.platform.recognize(&image, &[])
+                })
+                .await
+                .map_err(|_| "ocr_failed".to_owned())
+                .and_then(|r| r);
+                let c = app.state::<DesktopCtx>();
+                if generation(&c, &id) != Some(g) {
+                    return;
+                }
+                match result {
+                    Ok(res) => {
+                        if let Ok(key) = serde_json::to_string(&transform) {
+                            let db = c.history.lock().unwrap();
+                            if db
+                                .get_entry(&id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|cur| cur.transform == transform)
+                            {
+                                let _ = db.update_ocr(&id, &res.text, &res.qr_payloads, &key);
+                            }
+                        }
+                        emit_library_changed(&app, &c);
+                        let _ = c.platform.set_pin_reader(&id, g, Some(res));
+                    }
+                    Err(_) => {
+                        let _ = c.platform.set_pin_reader(&id, g, None);
+                        let zh = c.prefs.lock().unwrap().language.starts_with("zh");
+                        c.platform.show_record_notice(if zh {
+                            "识别失败"
+                        } else {
+                            "Recognition failed"
+                        });
+                    }
+                }
+            });
+        }
+        #[cfg(windows)]
         PinEvent::Ocr | PinEvent::Translate | PinEvent::RetryTranslation => {
             let p = pin.unwrap_or_else(|| record(&PinRegistry::default(), &e));
             let (w, h) = base(&e);
@@ -2214,7 +2267,6 @@ async fn translate_blocks(
     Ok(Some((overlay_blocks, translation)))
 }
 
-#[cfg(target_os = "macos")]
 fn preview_capture(
     app: AppHandle,
     desktop: Arc<FrozenDesktop>,
@@ -3033,8 +3085,9 @@ pub async fn reset_all_settings(
         ctx.platform.write_secret(SECRET_KEY_ACCOUNT, None)?;
     }
     let (show, quit, tip) = localized_tray_labels(&p.language);
+    let tray_icon = crate::tray_icon::render().map_err(|e| e.to_string())?;
     ctx.shell
-        .setup_tray(&app, ctx.tray_icon.clone(), p.tray, Some(show), Some(quit))
+        .setup_tray(&app, tray_icon, p.tray, Some(show), Some(quit))
         .map_err(|e| e.to_string())?;
     ctx.shell.update_tray_labels(&app, show, quit, Some(tip));
     ctx.shell
@@ -3063,7 +3116,9 @@ pub async fn reset_all_settings(
         *guard = p;
         save_prefs(&ctx.prefs_path, &guard);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(windows)]
+    ctx.platform
+        .set_language(&ctx.prefs.lock().unwrap().language);
     ctx.platform.set_pin_theme(&default_capture_frame_color());
     refresh_tray(&app, &ctx);
     make_snapshot(&app, &ctx).await
@@ -3083,7 +3138,6 @@ pub async fn set_capture_frame_color(
         guard.tools.normalize();
         save_prefs(&ctx.prefs_path, &guard);
     }
-    #[cfg(target_os = "macos")]
     ctx.platform.set_pin_theme(&normalized);
     make_snapshot(&app, &ctx).await
 }

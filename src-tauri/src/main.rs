@@ -17,6 +17,7 @@ mod kit {
 }
 #[allow(dead_code)]
 mod platform;
+mod tray_icon;
 
 const SINGLE_INSTANCE_MAGIC: &str = "sance-desktop-focus";
 

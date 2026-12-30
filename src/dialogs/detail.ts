@@ -715,7 +715,7 @@ export function createDetailDialog(
       saveBtn.onclick = () => void handlers.onToggleSaved(entry.id);
 
       leftActions.append(copyFileBtn, saveAsBtn, revealBtn, saveBtn);
-      if (entry.media_kind === "mp4" && isMacPlatform()) {
+      if (entry.media_kind === "mp4") {
         const isConverting = convertingIds.has(entry.id);
         const gifTip = t("detailConvertGifTip", { fps: handlers.getGifFps?.() ?? 15 });
         const gifBtn = el(

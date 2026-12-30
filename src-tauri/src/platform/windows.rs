@@ -3,14 +3,18 @@ use super::{
     InspectorPayload, OcrProvider, OcrResult, PermissionService, PermissionState, PinWindowBackend,
     SecretStore,
 };
-use crate::core::{frame::*, snap::LogicalRect};
+use crate::core::{frame::*, overlay_translate::OverlayBlock, snap::LogicalRect};
 use ::windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use std::os::windows::process::CommandExt;
 use std::{
     cell::{Cell, RefCell},
     ptr::{null, null_mut},
     rc::Rc,
-    sync::{Arc, OnceLock, mpsc},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
 };
 use windows_sys::Win32::{
@@ -28,9 +32,36 @@ mod pin;
 mod recognition;
 mod recording;
 mod system;
+mod ui;
 
 #[derive(Default)]
 pub struct WindowsPlatform;
+
+static TRAY_REFRESH: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+static THEME_COLOR: OnceLock<Mutex<String>> = OnceLock::new();
+static RECORD_ENGLISH: AtomicBool = AtomicBool::new(false);
+
+pub fn set_tray_refresh(cb: Arc<dyn Fn() + Send + Sync>) {
+    let _ = TRAY_REFRESH.set(cb);
+}
+
+fn trigger_tray_refresh() {
+    if let Some(cb) = TRAY_REFRESH.get() {
+        cb();
+    }
+}
+
+pub(super) fn theme_color() -> String {
+    THEME_COLOR
+        .get_or_init(|| Mutex::new("#C7A96B".to_owned()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub(super) fn record_english() -> bool {
+    RECORD_ENGLISH.load(Ordering::Relaxed)
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -59,18 +90,37 @@ fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
 fn contains(r: RECT, p: POINT) -> bool {
     p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
 }
-fn label(dc: HDC, mut r: RECT, s: &str) {
+fn monitor_scale_at(p: POINT) -> f64 {
     unsafe {
-        FillRect(dc, &r, GetStockObject(BLACK_BRUSH));
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, 0xffffff);
-        DrawTextW(
-            dc,
-            wide(s).as_ptr(),
-            -1,
-            &mut r,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
+        let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0 {
+            dx.max(96) as f64 / 96.0
+        } else {
+            1.0
+        }
+    }
+}
+fn monitor_scale_for_hwnd(h: HWND) -> f64 {
+    let dpi = unsafe { GetDpiForWindow(h) };
+    if dpi > 0 {
+        dpi.max(96) as f64 / 96.0
+    } else {
+        1.0
+    }
+}
+fn is_immersive_color_change(l: LPARAM) -> bool {
+    if l == 0 {
+        return true;
+    }
+    let mut len = 0usize;
+    let ptr = l as *const u16;
+    unsafe {
+        while len < 64 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        s.eq_ignore_ascii_case("ImmersiveColorSet")
     }
 }
 
@@ -170,6 +220,30 @@ fn pump(ready: mpsc::Sender<Result<Dispatcher, String>>) {
                 }),
             )
         };
+        // Hidden top-level window receives broadcast WM_SETTINGCHANGE & WM_DISPLAYCHANGE.
+        let _listener = if result.is_ok() {
+            window(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_POPUP,
+                rect(0, 0, 0, 0),
+                null_mut(),
+                Rc::new(|_, m, _, l| {
+                    match m {
+                        WM_SETTINGCHANGE if is_immersive_color_change(l) => {
+                            trigger_tray_refresh();
+                        }
+                        WM_DISPLAYCHANGE => {
+                            trigger_tray_refresh();
+                        }
+                        _ => {}
+                    }
+                    None
+                }),
+            )
+            .ok()
+        } else {
+            None
+        };
         let ok = result.is_ok();
         let _ = ready.send(result.map(|h| {
             OWNER.set(h);
@@ -216,6 +290,9 @@ fn ui<T: Send + 'static>(
     }
     rx.recv().map_err(|e| e.to_string())?
 }
+pub fn ensure_listener_started() {
+    let _ = ui(|_| Ok(()));
+}
 // Keep application callbacks out of Win32 reentrant message handling.
 fn emit(sink: &EventSink, event: NativeEvent) {
     static EVENTS: OnceLock<mpsc::Sender<(EventSink, NativeEvent)>> = OnceLock::new();
@@ -238,6 +315,7 @@ impl CaptureBackend for WindowsPlatform {
         options: CaptureOptions,
         sink: EventSink,
     ) -> Result<(), String> {
+        RECORD_ENGLISH.store(options.language.starts_with("en"), Ordering::Relaxed);
         ui(move |_| overlay::start(session, options, sink))
     }
     fn cancel_capture(&self, session: u64) -> Result<(), String> {
@@ -280,6 +358,29 @@ impl WindowsPlatform {
     pub fn new() -> Self {
         Self
     }
+    pub fn set_language(&self, lang: &str) {
+        RECORD_ENGLISH.store(lang.starts_with("en"), Ordering::Relaxed);
+    }
+    pub fn set_pin_theme(&self, frame_color: &str) {
+        let color = frame_color.to_owned();
+        if let Ok(mut guard) = THEME_COLOR
+            .get_or_init(|| Mutex::new("#C7A96B".to_owned()))
+            .lock()
+        {
+            *guard = color.clone();
+        }
+        let _ = ui(move |_| {
+            overlay::set_theme(&color);
+            pin::set_theme(&color);
+            Ok(())
+        });
+    }
+    pub fn capture_overlay(&self, session: u64, token: u64, result: serde_json::Value) {
+        let _ = ui(move |_| {
+            overlay::apply_preview(session, token, result);
+            Ok(())
+        });
+    }
     pub fn commit_active_capture_as_pin(&self, session: u64) -> bool {
         ui(move |_| Ok(overlay::finish(session, Some(CaptureAction::PinAndCopy)))).unwrap_or(false)
     }
@@ -288,13 +389,22 @@ impl WindowsPlatform {
     }
     pub fn set_pin_overlay(
         &self,
-        _id: &str,
-        _generation: u64,
-        _active: bool,
-        _loading: bool,
-        _blocks: Option<&[crate::core::overlay_translate::OverlayBlock]>,
+        id: &str,
+        generation: u64,
+        active: bool,
+        loading: bool,
+        blocks: Option<&[OverlayBlock]>,
     ) -> Result<(), String> {
-        Ok(())
+        let owned = blocks.map(|b| b.to_vec());
+        pin::with(id, generation, move |p| p.overlay(active, loading, owned))
+    }
+    pub fn set_pin_reader(
+        &self,
+        id: &str,
+        generation: u64,
+        result: Option<OcrResult>,
+    ) -> Result<(), String> {
+        pin::with(id, generation, move |p| p.set_reader(result))
     }
     pub fn update_pin_image(
         &self,
@@ -334,7 +444,9 @@ impl WindowsPlatform {
     pub fn show_record_notice(&self, text: &str) {
         let text = text.to_owned();
         let _ = ui(move |_| {
-            let monitor = unsafe { MonitorFromPoint(cursor(), MONITOR_DEFAULTTONEAREST) };
+            let pt = cursor();
+            let scale = monitor_scale_at(pt) as f32;
+            let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -342,39 +454,61 @@ impl WindowsPlatform {
             unsafe {
                 GetMonitorInfoW(monitor, &mut info);
             }
-            let width = 360;
-            let height = 34;
             let b = info.rcWork;
-            let r = rect(
-                (b.left + b.right - width) / 2,
-                b.bottom - height - 24,
-                width,
-                height,
-            );
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1800);
+            let max_w = ((b.right - b.left) as f32 - 32.0 * scale).max(160.0 * scale);
+            let h_px = (34.0 * scale).round() as i32;
+            let mut w_px = (260.0 * scale).round() as i32;
+            let mut surface = capture::Surface::new(max_w.ceil() as i32, h_px)?;
+            if let Some(measured) = ui::paint(surface.dc, max_w.ceil() as i32, h_px, |ctx| {
+                let (tw, _) = ctx.measure_text(
+                    &text,
+                    12.5 * scale,
+                    ui::font_weight_medium(),
+                    false,
+                    max_w - 28.0 * scale,
+                    false,
+                );
+                (tw + 28.0 * scale).clamp(120.0 * scale, max_w)
+            }) {
+                w_px = measured.ceil() as i32;
+            }
+            drop(surface);
+            surface = capture::Surface::new(w_px, h_px)?;
+            surface.bytes().fill(0);
+            ui::paint(surface.dc, w_px, h_px, |ctx| {
+                let r = ui::rect_f(0.5, 0.5, w_px as f32 - 1.0, h_px as f32 - 1.0);
+                ctx.fill_round_rect(r, 8.0 * scale, ui::rgba(17, 19, 21, 0.92));
+                ctx.stroke_round_rect(
+                    r,
+                    8.0 * scale,
+                    ui::rgba(255, 255, 255, 0.16),
+                    (1.0 * scale).max(1.0),
+                );
+                ctx.draw_text(
+                    &text,
+                    r,
+                    12.5 * scale,
+                    ui::font_weight_medium(),
+                    ui::rgba(248, 250, 252, 0.98),
+                    true,
+                    true,
+                    false,
+                    false,
+                );
+            });
+            let x = (b.left + b.right - w_px) / 2;
+            let y = b.bottom - h_px - (28.0 * scale).round() as i32;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1900);
             let h = window(
-                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_LAYERED
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_TRANSPARENT,
                 WS_POPUP,
-                r,
+                rect(x, y, w_px, h_px),
                 null_mut(),
                 Rc::new(move |hwnd, msg, _, _| match msg {
-                    WM_PAINT => unsafe {
-                        let mut ps = PAINTSTRUCT::default();
-                        let dc = BeginPaint(hwnd, &mut ps);
-                        FillRect(dc, &ps.rcPaint, GetStockObject(BLACK_BRUSH));
-                        SetBkMode(dc, TRANSPARENT as i32);
-                        SetTextColor(dc, 0xffffff);
-                        let mut area = rect(8, 0, width - 16, height);
-                        DrawTextW(
-                            dc,
-                            wide(&text).as_ptr(),
-                            -1,
-                            &mut area,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                        EndPaint(hwnd, &ps);
-                        Some(0)
-                    },
                     WM_TIMER if std::time::Instant::now() >= deadline => unsafe {
                         DestroyWindow(hwnd);
                         Some(0)
@@ -383,7 +517,25 @@ impl WindowsPlatform {
                     _ => None,
                 }),
             )?;
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
             unsafe {
+                SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+                UpdateLayeredWindow(
+                    h,
+                    null_mut(),
+                    &POINT { x, y },
+                    &SIZE { cx: w_px, cy: h_px },
+                    surface.dc,
+                    &POINT::default(),
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                );
                 SetTimer(h, 1, 100, None);
                 ShowWindow(h, SW_SHOWNOACTIVATE);
             }

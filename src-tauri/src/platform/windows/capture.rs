@@ -114,9 +114,16 @@ fn app(pid: u32) -> Option<String> {
         if ok == 0 {
             return None;
         }
-        std::path::Path::new(&String::from_utf16_lossy(&buf[..len as usize]))
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
+        let name = std::path::Path::new(&String::from_utf16_lossy(&buf[..len as usize]))
+            .file_name()?
+            .to_string_lossy()
+            .into_owned();
+        let trimmed = if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+            name[..name.len() - 4].to_owned()
+        } else {
+            name
+        };
+        (!trimmed.is_empty()).then_some(trimmed)
     }
 }
 #[derive(Default)]
@@ -138,8 +145,8 @@ fn helper_window(class: &str, ex: u32, style: u32, own: bool) -> bool {
         || (own
             && class == "SanceNative"
             && ex & WS_EX_TOOLWINDOW != 0
-            && ex & WS_EX_LAYERED == 0
-            && style & WS_CAPTION == 0)
+            && style & WS_CAPTION == 0
+            && (ex & WS_EX_LAYERED == 0 || ex & WS_EX_NOACTIVATE != 0))
 }
 
 unsafe extern "system" fn candidate(h: HWND, l: LPARAM) -> i32 {

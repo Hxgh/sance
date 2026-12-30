@@ -313,14 +313,12 @@ pub enum NativeEvent {
         text: String,
         source_app: Option<String>,
     },
-    #[cfg(target_os = "macos")]
     CapturePreview {
         desktop: Arc<FrozenDesktop>,
         rect: LogicalRect,
         token: u64,
         translate: bool,
     },
-    #[cfg(target_os = "macos")]
     CaptureTools(CaptureTools),
     Frozen(Arc<FrozenDesktop>),
     CaptureCommitted {
@@ -357,7 +355,7 @@ pub enum NativeEvent {
         message: String,
     },
 }
-pub fn decode_qr_codes(raster: &Raster) -> Vec<String> {
+pub fn decode_qr_codes_with_boxes(raster: &Raster) -> Vec<(String, LogicalRect)> {
     let w = raster.width as usize;
     let h = raster.height as usize;
     if w < 21 || h < 21 {
@@ -365,15 +363,40 @@ pub fn decode_qr_codes(raster: &Raster) -> Vec<String> {
     }
     let luma = raster.to_luma();
     let mut img = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| luma[y * w + x]);
-    let mut found = Vec::new();
+    let mut found: Vec<(String, LogicalRect)> = Vec::new();
+    let fw = w as f64;
+    let fh = h as f64;
     for grid in img.detect_grids() {
+        let bounds = grid.bounds;
         if let Ok((_, text)) = grid.decode()
-            && !found.contains(&text)
+            && !found.iter().any(|(existing, _)| existing == &text)
         {
-            found.push(text)
+            let min_x = bounds.iter().map(|p| p.x).min().unwrap_or(0) as f64;
+            let max_x = bounds.iter().map(|p| p.x).max().unwrap_or(0) as f64;
+            let min_y = bounds.iter().map(|p| p.y).min().unwrap_or(0) as f64;
+            let max_y = bounds.iter().map(|p| p.y).max().unwrap_or(0) as f64;
+            let x = (min_x / fw).clamp(0.0, 1.0);
+            let y = (min_y / fh).clamp(0.0, 1.0);
+            let width = ((max_x - min_x) / fw).clamp(0.0, 1.0 - x);
+            let height = ((max_y - min_y) / fh).clamp(0.0, 1.0 - y);
+            found.push((
+                text,
+                LogicalRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            ));
         }
     }
     found
+}
+pub fn decode_qr_codes(raster: &Raster) -> Vec<String> {
+    decode_qr_codes_with_boxes(raster)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
 }
 pub fn parse_clipboard_color(text: &str) -> Option<[u8; 4]> {
     let s = text.trim();
