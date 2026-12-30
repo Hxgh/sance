@@ -1,6 +1,6 @@
 {
   "name": "sance",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "相存（Sance）— 面向 macOS 与 Windows 的轻量截图、置顶贴图与自动过期图库工具（Rust + Tauri v2）。",
   "license": "MIT",
   "homepage": "https://github.com/Hxgh/sance",
