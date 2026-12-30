@@ -267,136 +267,648 @@ static CGRect textBox(NSDictionary *line, CGRect r) {
                       b.size.width * r.size.width, b.size.height * r.size.height);
 }
 
+static BOOL isCJKOverlayChar(unichar ch) {
+    return (ch >= 0x4E00 && ch <= 0x9FFF) || (ch >= 0x3400 && ch <= 0x4DBF) ||
+           (ch >= 0x3000 && ch <= 0x30FF) || (ch >= 0xAC00 && ch <= 0xD7AF) ||
+           (ch >= 0xFF00 && ch <= 0xFFEF);
+}
+
+static double fallbackOverlayCharWeight(unichar ch) {
+    if (isCJKOverlayChar(ch))
+        return 1.9;
+    if (ch == ' ' || ch == 'i' || ch == 'l' || ch == 'I' || ch == '.' || ch == ',' || ch == ':' ||
+        ch == ';' || ch == '\'' || ch == '!' || ch == '|')
+        return 0.55;
+    if (ch == 'm' || ch == 'w' || ch == 'M' || ch == 'W')
+        return 1.3;
+    return 1.0;
+}
+
+static void drawReaderSymbol(NSString *name, CGRect box, CGFloat pt, NSColor *tint) {
+    NSImage *base = SNSymbol(name, pt, NSFontWeightMedium);
+    if (!base)
+        return;
+    NSImage *tinted = [base copy];
+    tinted.template = NO;
+    [tinted lockFocus];
+    [tint set];
+    NSRectFillUsingOperation(NSMakeRect(0, 0, tinted.size.width, tinted.size.height),
+                             NSCompositingOperationSourceAtop);
+    [tinted unlockFocus];
+    CGSize sz = tinted.size;
+    CGRect dst = NSMakeRect(round(NSMidX(box) - sz.width / 2), round(NSMidY(box) - sz.height / 2),
+                            sz.width, sz.height);
+    [tinted drawInRect:dst
+              fromRect:NSZeroRect
+             operation:NSCompositingOperationSourceOver
+              fraction:1
+        respectFlipped:YES
+                 hints:nil];
+}
+
 @interface SNTextSelection ()
 @property(weak) SNCaptureSession *capture;
+@property NSUInteger copyToken;
 @end
 
 @implementation SNTextSelection
 - (instancetype)init {
-    if ((self = [super init]))
-        _anchor = _focus = -1;
+    if ((self = [super init])) {
+        _anchor = _focus = _hoverLine = _hoverButton = -1;
+        _avoidRect = CGRectZero;
+    }
     return self;
 }
+- (NSInteger)rowOfLine:(NSInteger)i {
+    if (i < 0 || i >= (NSInteger)_lines.count)
+        return -1;
+    NSNumber *row = _lines[i][@"row"];
+    return row ? row.integerValue : i;
+}
+- (NSColor *)selectionTintWithAlpha:(CGFloat)alpha {
+    NSColor *c = [_accentColor colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    BOOL useBlue = !c || (c.saturationComponent < 0.14 && c.brightnessComponent > 0.72) ||
+                   c.brightnessComponent < 0.15;
+    if (useBlue)
+        return [NSColor colorWithSRGBRed:0.22 green:0.55 blue:1.0 alpha:alpha];
+    return [c colorWithAlphaComponent:alpha];
+}
+- (CGFloat)stopAtChar:(NSUInteger)idx line:(NSInteger)i {
+    if (i < 0 || i >= (NSInteger)_lines.count)
+        return 0.0;
+    NSString *text = _lines[i][@"text"];
+    NSUInteger len = text.length;
+    if (!len || idx == 0)
+        return 0.0;
+    if (idx >= len)
+        return 1.0;
+    NSArray *stops = _lines[i][@"stops"];
+    if ([stops isKindOfClass:NSArray.class] && stops.count == len + 1)
+        return clamp([stops[idx] doubleValue], 0.0, 1.0);
+    double total = 0.0, acc = 0.0;
+    for (NSUInteger k = 0; k < len; k++) {
+        double w = fallbackOverlayCharWeight([text characterAtIndex:k]);
+        total += w;
+        if (k < idx)
+            acc += w;
+    }
+    return total > 0.0 ? clamp(acc / total, 0.0, 1.0) : (CGFloat)idx / (CGFloat)len;
+}
 - (NSInteger)lineAt:(CGPoint)p rect:(CGRect)r nearest:(BOOL)nearest {
+    if (!_lines.count)
+        return -1;
+    if (!nearest) {
+        CGFloat best = CGFLOAT_MAX;
+        NSInteger hit = -1;
+        for (NSUInteger i = 0; i < _lines.count; i++) {
+            CGRect b = textBox(_lines[i], r);
+            if (!CGRectContainsPoint(CGRectInset(b, -4.0, -3.0), p))
+                continue;
+            CGFloat d = hypot(p.y - CGRectGetMidY(b), p.x - clamp(p.x, CGRectGetMinX(b), CGRectGetMaxX(b)));
+            if (d < best) {
+                hit = (NSInteger)i;
+                best = d;
+            }
+        }
+        return hit;
+    }
+    // Prefer blocks whose vertical band contains p.y so horizontal drags stay on the active row.
+    CGFloat bestRowScore = CGFLOAT_MAX;
+    NSInteger rowHit = -1;
+    CGFloat topY = CGFLOAT_MAX, bottomY = -CGFLOAT_MAX;
+    for (NSUInteger i = 0; i < _lines.count; i++) {
+        CGRect b = textBox(_lines[i], r);
+        topY = MIN(topY, NSMinY(b));
+        bottomY = MAX(bottomY, NSMaxY(b));
+        if (p.y >= NSMinY(b) - 4.0 && p.y <= NSMaxY(b) + 4.0) {
+            CGFloat dx = fabs(p.x - clamp(p.x, NSMinX(b), NSMaxX(b)));
+            CGFloat dy = fabs(p.y - CGRectGetMidY(b));
+            CGFloat score = dx * 2.0 + dy;
+            if (score < bestRowScore) {
+                bestRowScore = score;
+                rowHit = (NSInteger)i;
+            }
+        }
+    }
+    if (rowHit >= 0)
+        return rowHit;
+    if (p.y < topY)
+        return 0;
+    if (p.y > bottomY)
+        return (NSInteger)_lines.count - 1;
     CGFloat best = CGFLOAT_MAX;
     NSInteger hit = -1;
     for (NSUInteger i = 0; i < _lines.count; i++) {
         CGRect b = textBox(_lines[i], r);
-        if (!nearest && !CGRectContainsPoint(CGRectInset(b, -3, -3), p))
-            continue;
-        CGFloat d = hypot(p.y - CGRectGetMidY(b), p.x - clamp(p.x, CGRectGetMinX(b), CGRectGetMaxX(b)));
-        if (d < best) {
-            hit = i;
-            best = d;
+        CGFloat dy = fabs(p.y - clamp(p.y, NSMinY(b), NSMaxY(b)));
+        CGFloat dx = fabs(p.x - clamp(p.x, NSMinX(b), NSMaxX(b)));
+        CGFloat score = dy * 4.0 + dx;
+        if (score < best) {
+            best = score;
+            hit = (NSInteger)i;
         }
     }
     return hit;
 }
 - (NSRange)rangeForLine:(NSInteger)i {
+    if (i < 0 || i >= (NSInteger)_lines.count)
+        return NSMakeRange(0, 0);
     NSString *text = _lines[i][@"text"];
-    if (_anchor < 0 || i < MIN(_anchor, _focus) || i > MAX(_anchor, _focus))
+    NSUInteger len = text.length;
+    if (!len || _anchor < 0 || _focus < 0 || i < MIN(_anchor, _focus) || i > MAX(_anchor, _focus))
         return NSMakeRange(0, 0);
     if (!_dragged)
-        return NSMakeRange(0, text.length);
+        return NSMakeRange(0, len);
     BOOL forward = _anchor < _focus || (_anchor == _focus && _start.x <= _end.x);
-    CGFloat left = i == MIN(_anchor, _focus) ? (forward ? _start.x : _end.x) : 0;
-    CGFloat right = i == MAX(_anchor, _focus) ? (forward ? _end.x : _start.x) : 1;
-    NSUInteger a = floor(left * text.length), b = ceil(right * text.length);
-    return b > a ? [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(a, b-a)] : NSMakeRange(0,0);
+    CGFloat left = i == MIN(_anchor, _focus) ? (forward ? _start.x : _end.x) : 0.0;
+    CGFloat right = i == MAX(_anchor, _focus) ? (forward ? _end.x : _start.x) : 1.0;
+    if (right <= left + 1e-4)
+        return NSMakeRange(0, 0);
+    NSUInteger a = 0;
+    while (a < len) {
+        CGFloat mid = 0.5 * ([self stopAtChar:a line:i] + [self stopAtChar:a + 1 line:i]);
+        if (mid >= left - 1e-4)
+            break;
+        a++;
+    }
+    NSUInteger b = len;
+    while (b > a) {
+        CGFloat mid = 0.5 * ([self stopAtChar:b - 1 line:i] + [self stopAtChar:b line:i]);
+        if (mid <= right + 1e-4)
+            break;
+        b--;
+    }
+    return b > a ? [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(a, b - a)]
+                 : NSMakeRange(0, 0);
+}
+- (NSString *)joinSelected:(BOOL)all {
+    NSMutableString *out = [NSMutableString string];
+    NSInteger lastRow = -1;
+    for (NSInteger i = 0; i < (NSInteger)_lines.count; i++) {
+        NSString *text = _lines[i][@"text"];
+        if (!text.length)
+            continue;
+        NSString *seg = nil;
+        if (all) {
+            seg = text;
+        } else {
+            NSRange range = [self rangeForLine:i];
+            if (!range.length)
+                continue;
+            seg = [text substringWithRange:range];
+        }
+        if (!seg.length)
+            continue;
+        NSInteger row = [self rowOfLine:i];
+        if (out.length) {
+            if (row == lastRow) {
+                unichar prev = [out characterAtIndex:out.length - 1];
+                unichar next = [seg characterAtIndex:0];
+                if (prev != ' ' && next != ' ' && !(isCJKOverlayChar(prev) && isCJKOverlayChar(next)))
+                    [out appendString:@" "];
+            } else {
+                [out appendString:@"\n"];
+            }
+        }
+        [out appendString:seg];
+        lastRow = row;
+    }
+    return out;
 }
 - (NSString *)selectedText {
-    NSMutableArray *parts = [NSMutableArray array];
-    for (NSInteger i = 0; i < (NSInteger)_lines.count; i++) {
-        NSRange range = [self rangeForLine:i];
-        if (range.length)
-            [parts addObject:[_lines[i][@"text"] substringWithRange:range]];
+    return [self joinSelected:NO];
+}
+- (NSString *)allText {
+    return [self joinSelected:YES];
+}
+- (BOOL)hasSelection {
+    if (_anchor < 0 || _focus < 0 || !_lines.count)
+        return NO;
+    NSInteger lo = MAX(0, MIN(_anchor, _focus));
+    NSInteger hi = MIN((NSInteger)_lines.count - 1, MAX(_anchor, _focus));
+    for (NSInteger i = lo; i <= hi; i++) {
+        if ([self rangeForLine:i].length > 0)
+            return YES;
     }
-    return [parts componentsJoinedByString:@"\n"];
+    return NO;
+}
+- (BOOL)isAllSelected {
+    return _lines.count > 0 && !_dragged && _anchor == 0 && _focus == (NSInteger)_lines.count - 1;
+}
+- (void)selectAll:(NSView *)view {
+    if (!_lines.count)
+        return;
+    _anchor = 0;
+    _focus = (NSInteger)_lines.count - 1;
+    _dragged = NO;
+    _selecting = NO;
+    view.needsDisplay = YES;
+}
+- (void)clearSelection:(NSView *)view {
+    _anchor = _focus = -1;
+    _dragged = NO;
+    _selecting = NO;
+    view.needsDisplay = YES;
+}
+- (void)releaseDrag {
+    _selecting = NO;
 }
 - (void)copy:(NSString *)text view:(NSView *)view {
-    if (!text.length) return;
+    if (!text.length)
+        return;
     NSPasteboard *pb = NSPasteboard.generalPasteboard;
     [pb clearContents];
-    if (![pb setString:text forType:NSPasteboardTypeString]) return;
+    if (![pb setString:text forType:NSPasteboardTypeString])
+        return;
     _copied = text;
+    NSUInteger token = ++_copyToken;
     SNCaptureSession *capture = self.capture;
     if (capture)
-        SNEmit(capture.ctx, @{@"kind": @"text_copied", @"text": text, @"source": capture.source ?: NSNull.null});
+        SNEmit(capture.ctx, @{@"kind" : @"text_copied", @"text" : text, @"source" : capture.source ?: NSNull.null});
+    if (self.onCopied)
+        self.onCopied(text);
     view.needsDisplay = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 650 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        self.copied = nil;
-        view.needsDisplay = YES;
+    __weak SNTextSelection *weakSelf = self;
+    __weak NSView *weakView = view;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 900 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        SNTextSelection *strong = weakSelf;
+        if (!strong || strong.copyToken != token)
+            return;
+        strong.copied = nil;
+        weakView.needsDisplay = YES;
     });
 }
 - (void)copySelection:(NSView *)view {
     [self copy:self.selectedText view:view];
 }
-- (NSArray *)buttons:(CGRect)r {
+- (void)copyAll:(NSView *)view {
+    [self copy:self.allText view:view];
+}
+- (CGRect)selectedRectForLine:(NSInteger)i inRect:(CGRect)r {
+    NSRange range = [self rangeForLine:i];
+    if (!range.length)
+        return CGRectZero;
+    CGRect b = textBox(_lines[i], r);
+    CGFloat x0 = NSMinX(b) + [self stopAtChar:range.location line:i] * NSWidth(b);
+    CGFloat x1 = NSMinX(b) + [self stopAtChar:NSMaxRange(range) line:i] * NSWidth(b);
+    return CGRectMake(x0, NSMinY(b), MAX(4.0, x1 - x0), NSHeight(b));
+}
+- (CGFloat)measurePillSegmentLabel:(NSString *)label hasIcon:(BOOL)hasIcon {
+    if (!label.length)
+        return 28.0;
+    NSDictionary *attrs = @{NSFontAttributeName : [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium]};
+    CGFloat textW = ceil([label sizeWithAttributes:attrs].width);
+    return (hasIcon ? 15.0 : 0.0) + textW + 16.0;
+}
+- (CGRect)placePillSize:(CGSize)sz
+              preferred:(CGPoint)pref
+              alternate:(CGPoint)alt
+                 bounds:(CGRect)bounds {
+    CGFloat pad = 4.0;
+    CGFloat minX = NSMinX(bounds) + pad;
+    CGFloat maxX = MAX(minX, NSMaxX(bounds) - sz.width - pad);
+    CGFloat minY = NSMinY(bounds) + pad;
+    CGFloat maxY = MAX(minY, NSMaxY(bounds) - sz.height - pad);
+    CGRect avoid = CGRectIsEmpty(_avoidRect) ? CGRectZero : CGRectInset(_avoidRect, -4.0, -4.0);
+    CGRect cand = CGRectMake(clamp(pref.x, minX, maxX), pref.y, sz.width, sz.height);
+    BOOL prefFits = cand.origin.y >= minY && cand.origin.y <= maxY &&
+                    (CGRectIsEmpty(avoid) || !CGRectIntersectsRect(cand, avoid));
+    if (prefFits)
+        return cand;
+    CGRect altCand = CGRectMake(clamp(alt.x, minX, maxX), alt.y, sz.width, sz.height);
+    BOOL altFits = altCand.origin.y >= minY && altCand.origin.y <= maxY &&
+                   (CGRectIsEmpty(avoid) || !CGRectIntersectsRect(altCand, avoid));
+    if (altFits)
+        return altCand;
+    cand.origin.y = clamp(cand.origin.y, minY, maxY);
+    if (!CGRectIsEmpty(avoid) && CGRectIntersectsRect(cand, avoid)) {
+        CGFloat above = NSMinY(avoid) - sz.height - 4.0;
+        CGFloat below = NSMaxY(avoid) + 4.0;
+        if (above >= minY)
+            cand.origin.y = above;
+        else if (below <= maxY)
+            cand.origin.y = below;
+    }
+    return cand;
+}
+- (NSArray *)buttons:(CGRect)r bounds:(CGRect)bounds {
+    if (_selecting)
+        return @[];
+    if (CGRectIsEmpty(bounds))
+        bounds = r;
     NSMutableArray *items = [NSMutableArray array];
+    BOOL en = _english;
+    CGFloat availW = NSWidth(bounds) - 8.0;
+
     for (NSDictionary *code in _codes) {
         CGRect b = textBox(code, r);
         NSString *text = code[@"text"];
+        if (!text.length)
+            continue;
         NSURL *url = [NSURL URLWithString:text];
-        BOOL link = url.host.length && [@[@"http",@"https"] containsObject:url.scheme.lowercaseString];
-        CGFloat x = clamp(NSMaxX(b)-(link ? 52 : 26), NSMinX(r), NSMaxX(r)-(link ? 52 : 26));
-        CGFloat y = clamp(NSMinY(b)-24, NSMinY(r), NSMaxY(r)-24);
-        [items addObject:@{@"box":SNRect(CGRectMake(x,y,26,24)), @"text":text}];
-        if (link)
-            [items addObject:@{@"box":SNRect(CGRectMake(x+26,y,26,24)), @"url":url}];
+        BOOL link = url.host.length && [@[ @"http", @"https" ] containsObject:url.scheme.lowercaseString];
+        BOOL copiedCode = [_copied isEqual:text];
+        NSString *copyLabel = copiedCode ? (en ? @"Copied" : @"已复制") : (en ? @"Copy QR" : @"复制码");
+        NSString *openLabel = en ? @"Open" : @"打开";
+        BOOL compact = availW < (link ? 132.0 : 80.0);
+        CGFloat h = 28.0;
+        CGFloat w0 = compact ? 28.0 : [self measurePillSegmentLabel:copyLabel hasIcon:YES];
+        CGFloat w1 = link ? (compact ? 28.0 : [self measurePillSegmentLabel:openLabel hasIcon:YES]) : 0.0;
+        CGFloat totalW = w0 + (link ? (1.0 + w1) : 0.0);
+        CGRect pill = [self placePillSize:CGSizeMake(totalW, h)
+                                preferred:CGPointMake(NSMidX(b) - totalW / 2.0, NSMaxY(b) + 6.0)
+                                alternate:CGPointMake(NSMidX(b) - totalW / 2.0, NSMinY(b) - h - 6.0)
+                                   bounds:bounds];
+        [items addObject:@{
+            @"box" : SNRect(CGRectMake(pill.origin.x, pill.origin.y, w0, h)),
+            @"group" : SNRect(pill),
+            @"groupIndex" : @0,
+            @"action" : @"copy",
+            @"icon" : copiedCode ? @"checkmark" : @"doc.on.doc",
+            @"label" : compact ? @"" : copyLabel,
+            @"text" : text,
+            @"tip" : text,
+        }];
+        if (link) {
+            [items addObject:@{
+                @"box" : SNRect(CGRectMake(pill.origin.x + w0 + 1.0, pill.origin.y, w1, h)),
+                @"group" : SNRect(pill),
+                @"groupIndex" : @1,
+                @"action" : @"open",
+                @"icon" : @"arrow.up.right",
+                @"label" : compact ? @"" : openLabel,
+                @"url" : url,
+                @"tip" : text,
+            }];
+        }
     }
+
     NSString *selection = self.selectedText;
     if (selection.length) {
-        CGRect b = textBox(_lines[_focus],r);
-        CGFloat x = clamp(NSMaxX(b)+3,NSMinX(r),NSMaxX(r)-26);
-        CGFloat y = NSMaxY(b)+2;
-        if (y+24 > NSMaxY(r)) y = MAX(NSMinY(r),NSMinY(b)-26);
-        [items addObject:@{@"box":SNRect(CGRectMake(x,y,26,24)), @"text":selection}];
+        NSInteger lo = MAX(0, MIN(_anchor, _focus));
+        NSInteger hi = MIN((NSInteger)_lines.count - 1, MAX(_anchor, _focus));
+        CGRect firstSel = CGRectZero, lastSel = CGRectZero;
+        for (NSInteger i = lo; i <= hi; i++) {
+            CGRect sb = [self selectedRectForLine:i inRect:r];
+            if (CGRectIsEmpty(sb))
+                continue;
+            if (CGRectIsEmpty(firstSel))
+                firstSel = sb;
+            lastSel = sb;
+        }
+        if (CGRectIsEmpty(firstSel))
+            firstSel = lastSel = textBox(_lines[hi], r);
+        BOOL copiedSel = [_copied isEqual:selection];
+        BOOL allSel = [self isAllSelected];
+        NSString *copyLabel = copiedSel ? (en ? @"Copied" : @"已复制") : (en ? @"Copy" : @"复制");
+        NSString *secLabel = allSel ? (en ? @"Clear" : @"清除") : (en ? @"All" : @"全选");
+        NSString *secAction = allSel ? @"clear" : @"select_all";
+        NSString *secIcon = allSel ? @"xmark" : @"text.badge.checkmark";
+        BOOL compact = availW < 120.0;
+        CGFloat h = 28.0;
+        CGFloat w0 = compact ? 28.0 : [self measurePillSegmentLabel:copyLabel hasIcon:YES];
+        CGFloat w1 = compact ? 28.0 : [self measurePillSegmentLabel:secLabel hasIcon:NO];
+        CGFloat totalW = w0 + 1.0 + w1;
+        CGRect pill = [self placePillSize:CGSizeMake(totalW, h)
+                                preferred:CGPointMake(NSMaxX(lastSel) - totalW, NSMaxY(lastSel) + 6.0)
+                                alternate:CGPointMake(NSMaxX(firstSel) - totalW, NSMinY(firstSel) - h - 6.0)
+                                   bounds:bounds];
+        [items addObject:@{
+            @"box" : SNRect(CGRectMake(pill.origin.x, pill.origin.y, w0, h)),
+            @"group" : SNRect(pill),
+            @"groupIndex" : @0,
+            @"action" : @"copy",
+            @"icon" : copiedSel ? @"checkmark" : @"doc.on.doc",
+            @"label" : compact ? @"" : copyLabel,
+            @"text" : selection,
+            @"compact" : @(compact),
+        }];
+        [items addObject:@{
+            @"box" : SNRect(CGRectMake(pill.origin.x + w0 + 1.0, pill.origin.y, w1, h)),
+            @"group" : SNRect(pill),
+            @"groupIndex" : @1,
+            @"action" : secAction,
+            @"icon" : secIcon,
+            @"label" : compact ? @"" : secLabel,
+            @"compact" : @(compact),
+        }];
+    } else if (_lines.count > 0) {
+        // Place "Copy all" strictly outside the selection rect (only when bounds has exterior margin,
+        // e.g. capture overlay) so it never covers image text on compact selections or pin windows.
+        NSString *all = self.allText;
+        if (all.length && NSWidth(r) >= 220.0) {
+            BOOL copiedAll = [_copied isEqual:all];
+            NSString *label = copiedAll ? (en ? @"Copied" : @"已复制") : (en ? @"Copy all" : @"复制全部");
+            CGFloat h = 26.0;
+            CGFloat w = [self measurePillSegmentLabel:label hasIcon:YES];
+            CGRect avoid = CGRectIsEmpty(_avoidRect) ? CGRectZero : CGRectInset(_avoidRect, -4.0, -4.0);
+            CGFloat minX = NSMinX(bounds) + 4.0;
+            CGFloat maxX = MAX(minX, NSMaxX(bounds) - w - 4.0);
+            CGFloat x = clamp(NSMaxX(r) - w, minX, maxX);
+            CGRect above = CGRectMake(x, NSMinY(r) - h - 6.0, w, h);
+            CGRect below = CGRectMake(x, NSMaxY(r) + 6.0, w, h);
+            BOOL aboveOk = NSMinY(above) >= NSMinY(bounds) + 4.0 &&
+                           (CGRectIsEmpty(avoid) || !CGRectIntersectsRect(above, avoid));
+            BOOL belowOk = NSMaxY(below) <= NSMaxY(bounds) - 4.0 &&
+                           (CGRectIsEmpty(avoid) || !CGRectIntersectsRect(below, avoid));
+            if (aboveOk || belowOk) {
+                CGRect pill = aboveOk ? above : below;
+                [items addObject:@{
+                    @"box" : SNRect(pill),
+                    @"group" : SNRect(pill),
+                    @"groupIndex" : @0,
+                    @"action" : @"copy_all",
+                    @"icon" : copiedAll ? @"checkmark" : @"doc.on.doc",
+                    @"label" : label,
+                    @"text" : all,
+                    @"compact" : @NO,
+                }];
+            }
+        }
     }
     return items;
 }
-- (void)draw:(CGRect)r {
+- (NSArray *)buttons:(CGRect)r {
+    return [self buttons:r bounds:r];
+}
+- (NSInteger)hitButton:(CGPoint)p inRect:(CGRect)r bounds:(CGRect)bounds {
+    NSArray *items = [self buttons:r bounds:bounds];
+    for (NSInteger i = 0; i < (NSInteger)items.count; i++) {
+        if (CGRectContainsPoint(SNBounds(items[i][@"box"]), p))
+            return i;
+    }
+    return -1;
+}
+- (BOOL)hover:(CGPoint)p inRect:(CGRect)r bounds:(CGRect)bounds {
+    NSInteger nextBtn = _selecting ? -1 : [self hitButton:p inRect:r bounds:bounds];
+    NSInteger nextLine = (_selecting || nextBtn >= 0) ? -1 : [self lineAt:p rect:r nearest:NO];
+    BOOL changed = (nextBtn != _hoverButton) || (nextLine != _hoverLine);
+    _hoverButton = nextBtn;
+    _hoverLine = nextLine;
+    return changed;
+}
+- (void)draw:(CGRect)r bounds:(CGRect)bounds {
+    if (CGRectIsEmpty(bounds))
+        bounds = r;
+    // 1) Draw text hover / selection highlights strictly inside r using SourceOver (never NSRectFill!).
     [NSGraphicsContext saveGraphicsState];
     NSRectClip(r);
-    for (NSInteger i = 0; i < (NSInteger)_lines.count; i++) {
-        CGRect b = textBox(_lines[i],r);
-        [[NSColor.systemBlueColor colorWithAlphaComponent:0.14] setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:CGRectInset(b,-1,-1) xRadius:3 yRadius:3] fill];
-        NSRange range = [self rangeForLine:i];
-        if (range.length) {
-            CGFloat unit = NSWidth(b) / [_lines[i][@"text"] length];
-            [[NSColor.systemBlueColor colorWithAlphaComponent:0.35] setFill];
-            NSRectFill(CGRectMake(NSMinX(b)+unit*range.location, NSMinY(b), unit*range.length, NSHeight(b)));
+    if (_hoverLine >= 0 && _hoverLine < (NSInteger)_lines.count && !_selecting && _hoverButton < 0) {
+        NSString *ht = _lines[_hoverLine][@"text"];
+        NSRange hr = [self rangeForLine:_hoverLine];
+        if (ht.length && hr.length < ht.length) {
+            CGRect hb = CGRectInset(textBox(_lines[_hoverLine], r), -2.0, -1.0);
+            [[self selectionTintWithAlpha:0.10] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:hb xRadius:3.0 yRadius:3.0] fill];
+            [[self selectionTintWithAlpha:0.45] setFill];
+            [[NSBezierPath bezierPathWithRect:NSMakeRect(NSMinX(hb) + 1.0, NSMaxY(hb) - 1.0,
+                                                         MAX(0.0, NSWidth(hb) - 2.0), 1.0)] fill];
         }
     }
-    for (NSDictionary *item in [self buttons:r]) {
+    NSColor *selFill = [self selectionTintWithAlpha:0.30];
+    for (NSInteger i = 0; i < (NSInteger)_lines.count; i++) {
+        CGRect sb = [self selectedRectForLine:i inRect:r];
+        if (CGRectIsEmpty(sb))
+            continue;
+        CGRect hi = CGRectInset(sb, -1.0, -1.0);
+        [selFill setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:hi xRadius:3.0 yRadius:3.0] fill];
+    }
+    for (NSDictionary *code in _codes) {
+        CGRect cb = textBox(code, r);
+        if (CGRectIsEmpty(cb))
+            continue;
+        [[self selectionTintWithAlpha:0.85] setStroke];
+        NSBezierPath *qr = [NSBezierPath bezierPathWithRoundedRect:cb xRadius:4.0 yRadius:4.0];
+        qr.lineWidth = 1.5;
+        [qr stroke];
+    }
+    [NSGraphicsContext restoreGraphicsState];
+
+    // 2) Draw unclipped flat action pills clamped to bounds.
+    NSArray *items = [self buttons:r bounds:bounds];
+    if (!items.count)
+        return;
+    [NSGraphicsContext saveGraphicsState];
+    NSRectClip(bounds);
+    for (NSDictionary *item in items) {
+        if ([item[@"groupIndex"] integerValue] == 0)
+            plate(SNBounds(item[@"group"]), 7.0);
+    }
+    NSColor *accentSolid = [self selectionTintWithAlpha:1.0];
+    for (NSInteger idx = 0; idx < (NSInteger)items.count; idx++) {
+        NSDictionary *item = items[idx];
         CGRect b = SNBounds(item[@"box"]);
-        plate(b, 5);
-        NSString *icon = item[@"url"] ? @"arrow.up.right" : ([_copied isEqual:item[@"text"]] ? @"checkmark" : @"doc.on.doc");
-        drawSymbolTinted(icon,b,13,NSColor.whiteColor);
+        CGRect pill = SNBounds(item[@"group"]);
+        if ([item[@"groupIndex"] integerValue] > 0) {
+            [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
+            [[NSBezierPath bezierPathWithRect:NSMakeRect(round(NSMinX(b) - 0.5), NSMinY(pill) + 6.0, 1.0,
+                                                         MAX(0.0, NSHeight(pill) - 12.0))] fill];
+        }
+        if (idx == _hoverButton) {
+            [[NSColor colorWithWhite:1.0 alpha:0.15] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:CGRectInset(b, 2.5, 2.5) xRadius:5.0 yRadius:5.0] fill];
+        }
+        BOOL isCopied = item[@"text"] && [_copied isEqual:item[@"text"]];
+        NSColor *tint = isCopied ? accentSolid : [NSColor colorWithWhite:1.0 alpha:0.95];
+        NSString *label = item[@"label"];
+        NSString *icon = item[@"icon"];
+        if (label.length) {
+            NSDictionary *attrs = @{
+                NSFontAttributeName : [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+                NSForegroundColorAttributeName : tint,
+            };
+            CGSize tsz = [label sizeWithAttributes:attrs];
+            BOOL showIcon = icon.length && ![item[@"action"] isEqual:@"select_all"] &&
+                            ![item[@"action"] isEqual:@"clear"];
+            CGFloat iconW = showIcon ? 13.0 : 0.0;
+            CGFloat gap = showIcon ? 4.0 : 0.0;
+            CGFloat contentW = iconW + gap + tsz.width;
+            CGFloat x0 = round(NSMidX(b) - contentW / 2.0);
+            if (showIcon)
+                drawReaderSymbol(icon, CGRectMake(x0, NSMinY(b), iconW, NSHeight(b)), 11.5, tint);
+            [label drawAtPoint:NSMakePoint(x0 + iconW + gap, round(NSMidY(b) - tsz.height / 2.0))
+                withAttributes:attrs];
+        } else if (icon.length) {
+            drawReaderSymbol(icon, b, 12.0, tint);
+        }
     }
     [NSGraphicsContext restoreGraphicsState];
 }
+- (void)draw:(CGRect)r {
+    [self draw:r bounds:r];
+}
 - (CGFloat)fraction:(CGFloat)x line:(NSInteger)i rect:(CGRect)r {
     CGRect b = textBox(_lines[i], r);
-    return clamp((x-NSMinX(b))/MAX(1,NSWidth(b)),0,1);
+    return clamp((x - NSMinX(b)) / MAX(1.0, NSWidth(b)), 0.0, 1.0);
 }
-- (void)press:(CGPoint)p inRect:(CGRect)r view:(NSView *)view {
-    for (NSDictionary *item in [self buttons:r]) {
-        if (!CGRectContainsPoint(SNBounds(item[@"box"]), p)) continue;
-        if (item[@"url"]) [NSWorkspace.sharedWorkspace openURL:item[@"url"]];
-        else [self copy:item[@"text"] view:view];
-        return;
+- (BOOL)press:(CGPoint)p inRect:(CGRect)r bounds:(CGRect)bounds clickCount:(NSInteger)clicks view:(NSView *)view {
+    _pressPoint = p;
+    _selecting = NO;
+    NSInteger hitBtn = [self hitButton:p inRect:r bounds:bounds];
+    if (hitBtn >= 0) {
+        NSArray *items = [self buttons:r bounds:bounds];
+        if (hitBtn < (NSInteger)items.count) {
+            NSDictionary *item = items[hitBtn];
+            NSString *action = item[@"action"];
+            if (item[@"url"]) {
+                [NSWorkspace.sharedWorkspace openURL:item[@"url"]];
+            } else if ([action isEqual:@"select_all"]) {
+                [self selectAll:view];
+            } else if ([action isEqual:@"clear"]) {
+                [self clearSelection:view];
+            } else if ([action isEqual:@"copy_all"]) {
+                [self copyAll:view];
+            } else {
+                [self copy:item[@"text"] view:view];
+            }
+            return YES;
+        }
     }
-    _anchor = _focus = [self lineAt:p rect:r nearest:NO];
+    NSInteger hit = [self lineAt:p rect:r nearest:NO];
+    if (clicks >= 2 && hit >= 0) {
+        NSInteger targetRow = [self rowOfLine:hit];
+        NSInteger first = hit, last = hit;
+        while (first > 0 && [self rowOfLine:first - 1] == targetRow)
+            first--;
+        while (last + 1 < (NSInteger)_lines.count && [self rowOfLine:last + 1] == targetRow)
+            last++;
+        _anchor = first;
+        _focus = last;
+        _dragged = NO;
+        _selecting = NO;
+        [self copy:self.selectedText view:view];
+        view.needsDisplay = YES;
+        return NO;
+    }
+    _anchor = _focus = hit;
     _dragged = NO;
+    _selecting = (_lines.count > 0);
     if (_anchor >= 0)
         _start = _end = CGPointMake([self fraction:p.x line:_anchor rect:r], p.y);
+    else
+        _start = _end = CGPointZero;
     view.needsDisplay = YES;
+    return NO;
+}
+- (void)press:(CGPoint)p inRect:(CGRect)r view:(NSView *)view {
+    [self press:p inRect:r bounds:r clickCount:1 view:view];
 }
 - (void)drag:(CGPoint)p inRect:(CGRect)r {
-    if (_anchor < 0) return;
-    _focus = [self lineAt:p rect:r nearest:YES];
-    if (_focus < 0) return;
+    if (!_selecting || !_lines.count)
+        return;
+    if (!_dragged && hypot(p.x - _pressPoint.x, p.y - _pressPoint.y) < 3.0)
+        return;
+    if (_anchor < 0) {
+        _anchor = [self lineAt:_pressPoint rect:r nearest:YES];
+        if (_anchor < 0)
+            return;
+        _start = CGPointMake([self fraction:_pressPoint.x line:_anchor rect:r], _pressPoint.y);
+    }
+    NSInteger target = [self lineAt:p rect:r nearest:YES];
+    if (target < 0)
+        return;
+    _focus = target;
     _end = CGPointMake([self fraction:p.x line:_focus rect:r], p.y);
     _dragged = YES;
 }
@@ -428,7 +940,7 @@ static const CGFloat kSubH = 34.0;
 @property NSInteger hoveredAction;
 @property(copy) NSString *hoveredSubTip;
 @property CGRect hoveredSubRect;
-@property BOOL down, draggingSlider;
+@property BOOL down, draggingSlider, readerDragging;
 @property(strong) SNAnnotation *draft;
 @property(strong) NSTextField *textEditor;
 @property CGPoint textAnchor;
@@ -1062,6 +1574,15 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
             [NSCursor.pointingHandCursor set];
             return;
         }
+        if (s.reader) {
+            CGRect selLocal = CGRectOffset(s.selection, -_screen.origin.x, -_screen.origin.y);
+            CGRect workLocal = CGRectOffset(_work, -_screen.origin.x, -_screen.origin.y);
+            s.reader.avoidRect = self.bar;
+            if ([s.reader hitButton:local inRect:selLocal bounds:workLocal] >= 0) {
+                [NSCursor.pointingHandCursor set];
+                return;
+            }
+        }
         int h = [self hitHandle:p rect:s.selection];
         if (h == 1 || h == 7) {
             [NSCursor.resizeUpDownCursor set];
@@ -1162,6 +1683,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
 - (void)preview:(BOOL)translate {
     SNCaptureSession *s = self.capture;
     [self commitTextEditor];
+    self.readerDragging = NO;
     ++s.previewToken;
     s.notice = nil;
     BOOL stop = translate ? (s.translated || s.translating) : s.reader != nil;
@@ -1172,8 +1694,28 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     } else if (!stop) {
         if (!translate) {
             s.activeTool = SNToolNone;
-            s.reader = [SNTextSelection new];
-            s.reader.capture = s;
+            SNTextSelection *reader = [SNTextSelection new];
+            reader.capture = s;
+            reader.english = s.english;
+            reader.accentColor = s.frameColor;
+            __weak SNCaptureSession *weakSession = s;
+            reader.onCopied = ^(NSString *text) {
+                SNCaptureSession *strong = weakSession;
+                if (!strong || !strong.active)
+                    return;
+                NSString *msg = strong.english
+                                    ? [NSString stringWithFormat:@"Copied %lu chars", (unsigned long)text.length]
+                                    : [NSString stringWithFormat:@"已复制 %lu 字", (unsigned long)text.length];
+                strong.notice = msg;
+                SNRefreshOverlays(strong);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    if (strong.active && [strong.notice isEqualToString:msg]) {
+                        strong.notice = nil;
+                        SNRefreshOverlays(strong);
+                    }
+                });
+            };
+            s.reader = reader;
         }
         s.translating = translate;
         s.notice = translate ? (s.english ? @"Translating…" : @"翻译中…") : (s.english ? @"Recognizing…" : @"识别中…");
@@ -1200,7 +1742,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
 }
 - (void)hover:(NSEvent *)e {
     SNCaptureSession *s = self.capture;
-    if (!s.active || self.down)
+    if (!s.active || self.down || self.readerDragging)
         return;
     CGPoint p = [self point:e];
     CGPoint local = [self convertPoint:e.locationInWindow fromView:nil];
@@ -1214,15 +1756,35 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     CGRect subRect = CGRectZero;
     [self hitSubBar:local styleOut:NULL brushOut:NULL sizeOut:NULL colorOut:NULL tipOut:&subTip
             rectOut:&subRect];
-    if (!subTip.length && s.reader && s.locked && _hoveredAction < 0) {
+    if (s.reader && s.locked) {
         CGRect selLocal = CGRectOffset(s.selection, -_screen.origin.x, -_screen.origin.y);
-        for (NSDictionary *item in [s.reader buttons:selLocal]) {
-            CGRect box = SNBounds(item[@"box"]);
-            if (contains(box, local)) {
-                subTip = item[@"url"] ? (s.english ? @"Open link" : @"打开链接")
-                                      : (s.english ? @"Copy text" : @"复制内容");
-                subRect = box;
-                break;
+        CGRect workLocal = CGRectOffset(_work, -_screen.origin.x, -_screen.origin.y);
+        s.reader.avoidRect = self.bar;
+        if (_hoveredAction >= 0 || subTip.length) {
+            [s.reader hover:CGPointMake(-1e6, -1e6) inRect:selLocal bounds:workLocal];
+        } else {
+            [s.reader hover:local inRect:selLocal bounds:workLocal];
+            if (s.reader.hoverButton >= 0) {
+                NSArray *items = [s.reader buttons:selLocal bounds:workLocal];
+                if (s.reader.hoverButton < (NSInteger)items.count) {
+                    NSDictionary *item = items[s.reader.hoverButton];
+                    NSString *tip = item[@"tip"];
+                    if (tip.length) {
+                        subTip = tip;
+                        subRect = SNBounds(item[@"box"]);
+                    } else if ([item[@"compact"] boolValue]) {
+                        NSString *act = item[@"action"];
+                        if ([act isEqual:@"select_all"])
+                            subTip = s.english ? @"Select all ⌘A" : @"全选 ⌘A";
+                        else if ([act isEqual:@"clear"])
+                            subTip = s.english ? @"Clear selection" : @"清除选区";
+                        else if ([act isEqual:@"copy_all"])
+                            subTip = s.english ? @"Copy all text" : @"复制全部文字";
+                        else
+                            subTip = s.english ? @"Copy text ⌘C" : @"复制文字 ⌘C";
+                        subRect = SNBounds(item[@"box"]);
+                    }
+                }
             }
         }
     }
@@ -1356,11 +1918,13 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     [self cycleDepth:e.scrollingDeltaY < 0 ? 1 : -1];
 }
 - (void)cancel {
+    self.readerDragging = NO;
     [self cancelTextEditor];
     [self.capture finish:@{@"kind" : @"cancel"}];
 }
 - (void)reselect {
     SNCaptureSession *s = self.capture;
+    self.readerDragging = NO;
     [self cancelTextEditor];
     ++s.revision;
     s.locked = NO;
@@ -1383,6 +1947,10 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         case 3: [self preview:NO]; break;
         case 4: [self.capture commit:@"save"]; break;
         case 5: [self reselect]; break;
+        case 10: [self.capture.reader copySelection:self]; break;
+        case 11: [self.capture.reader copyAll:self]; break;
+        case 12: [self.capture.reader selectAll:self]; [self refresh]; break;
+        case 13: [self preview:NO]; break;
         default: [self cancel]; break;
     }
 }
@@ -1390,7 +1958,28 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     SNCaptureSession *s = self.capture;
     if (!s.locked) { [self cancel]; return; }
     if (!contains(s.selection,[self point:e])) { [self reselect]; return; }
-    if (s.reader) { [self preview:NO]; return; }
+    if (s.reader) {
+        NSMenu *menu = [NSMenu new];
+        if ([s.reader hasSelection]) {
+            NSMenuItem *c = [menu addItemWithTitle:s.english ? @"Copy selected text" : @"复制选中文字"
+                                            action:@selector(menuAction:) keyEquivalent:@""];
+            c.tag = 10; c.target = self;
+        }
+        if (s.reader.lines.count) {
+            NSMenuItem *all = [menu addItemWithTitle:s.english ? @"Copy all text" : @"复制全部文字"
+                                              action:@selector(menuAction:) keyEquivalent:@""];
+            all.tag = 11; all.target = self;
+            NSMenuItem *sel = [menu addItemWithTitle:s.english ? @"Select all" : @"全选"
+                                              action:@selector(menuAction:) keyEquivalent:@""];
+            sel.tag = 12; sel.target = self;
+            [menu addItem:[NSMenuItem separatorItem]];
+        }
+        NSMenuItem *exitItem = [menu addItemWithTitle:s.english ? @"Exit text selection" : @"退出划字"
+                                               action:@selector(menuAction:) keyEquivalent:@""];
+        exitItem.tag = 13; exitItem.target = self;
+        [NSMenu popUpContextMenu:menu withEvent:e forView:self];
+        return;
+    }
     if (_textEditor || s.activeTool != SNToolNone) {
         [self commitTextEditor];
         s.activeTool = SNToolNone;
@@ -1480,10 +2069,22 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         return;
     }
 
-    if (s.reader && contains(s.selection,p) && [self hitHandle:p rect:s.selection] < 0) {
-        [s.reader press:p inRect:s.selection view:self];
-        [self refresh];
-        return;
+    if (s.reader && s.locked) {
+        CGRect selLocal = CGRectOffset(s.selection, -_screen.origin.x, -_screen.origin.y);
+        CGRect workLocal = CGRectOffset(_work, -_screen.origin.x, -_screen.origin.y);
+        s.reader.avoidRect = self.bar;
+        BOOL onButton = [s.reader hitButton:local inRect:selLocal bounds:workLocal] >= 0;
+        if (onButton || (contains(s.selection, p) && [self hitHandle:p rect:s.selection] < 0)) {
+            BOOL hitBtn = [s.reader press:local
+                                   inRect:selLocal
+                                   bounds:workLocal
+                               clickCount:e.clickCount
+                                     view:self];
+            self.readerDragging = !hitBtn && s.reader.selecting;
+            [self updateCursorForLocal:local global:p];
+            [self refresh];
+            return;
+        }
     }
     if (_textEditor) {
         [self commitTextEditor];
@@ -1573,8 +2174,10 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     return r;
 }
 - (void)mouseDragged:(NSEvent *)e {
-    if (!self.down && self.capture.reader) {
-        [self.capture.reader drag:[self point:e] inRect:self.capture.selection];
+    if (self.readerDragging && self.capture.reader) {
+        CGPoint local = [self convertPoint:e.locationInWindow fromView:nil];
+        CGRect selLocal = CGRectOffset(self.capture.selection, -_screen.origin.x, -_screen.origin.y);
+        [self.capture.reader drag:local inRect:selLocal];
         [self refresh];
         return;
     }
@@ -1638,6 +2241,21 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     [self refresh];
 }
 - (void)mouseUp:(NSEvent *)e {
+    if (self.readerDragging) {
+        self.readerDragging = NO;
+        if (self.capture.reader) {
+            [self.capture.reader releaseDrag];
+            CGPoint local = [self convertPoint:e.locationInWindow fromView:nil];
+            CGRect selLocal = CGRectOffset(self.capture.selection, -_screen.origin.x, -_screen.origin.y);
+            CGRect workLocal = CGRectOffset(_work, -_screen.origin.x, -_screen.origin.y);
+            self.capture.reader.avoidRect = self.bar;
+            [self.capture.reader hover:local inRect:selLocal bounds:workLocal];
+        }
+        [self updateCursorForLocal:[self convertPoint:e.locationInWindow fromView:nil]
+                            global:[self point:e]];
+        [self refresh];
+        return;
+    }
     if (!self.down)
         return;
     self.down = NO;
@@ -1691,11 +2309,29 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     NSString *k = e.charactersIgnoringModifiers.lowercaseString;
     BOOL cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0;
     BOOL shift = (e.modifierFlags & NSEventModifierFlagShift) != 0;
-    if (s.reader && cmd && [k isEqual:@"c"]) {
-        [s.reader copySelection:self];
+    if (s.reader && cmd && [k isEqual:@"a"]) {
+        [s.reader selectAll:self];
+        [self refresh];
+    } else if (s.reader && cmd && [k isEqual:@"c"]) {
+        if ([s.reader hasSelection])
+            [s.reader copySelection:self];
+        else
+            [s.reader copyAll:self];
+    } else if (s.reader && (e.keyCode == 36 || e.keyCode == 76)) {
+        if ([s.reader hasSelection])
+            [s.reader copySelection:self];
+        else if (s.reader.lines.count)
+            [s.reader copyAll:self];
+        else
+            [s commit:@"copy"];
     } else if (e.keyCode == 53) {
         if (s.reader) {
-            [self preview:NO];
+            if ([s.reader hasSelection]) {
+                [s.reader clearSelection:self];
+                [self refresh];
+            } else {
+                [self preview:NO];
+            }
         } else if (_textEditor) {
             [self cancelTextEditor];
         } else if (s.activeTool != SNToolNone) {
@@ -1761,7 +2397,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
 - (BOOL)performKeyEquivalent:(NSEvent *)e {
     if (e.modifierFlags & NSEventModifierFlagCommand) {
         NSString *k = e.charactersIgnoringModifiers.lowercaseString;
-        if ([k isEqual:@"s"] || (self.capture.reader && [k isEqual:@"c"]) ||
+        if ([k isEqual:@"s"] || (self.capture.reader && ([k isEqual:@"c"] || [k isEqual:@"a"])) ||
             (([k isEqual:@"z"] || [k isEqual:@"y"]) && !_textEditor)) {
             [self keyDown:e];
             return YES;
@@ -1808,7 +2444,6 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     }
 
     if (s.translated) SNDrawTranslations(s.translations,r);
-    [s.reader draw:r];
     // Draw committed and in-progress annotations clipped cleanly to the selection.
     if (!CGRectIsEmpty(r) && (s.annotations.count || _draft)) {
         [NSGraphicsContext saveGraphicsState];
@@ -1875,6 +2510,13 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
             }
             self.bar = CGRectMake(clamp(NSMaxX(r) - kBarW, NSMinX(work), NSMaxX(work) - kBarW),
                                   clamp(y, NSMinY(work), NSMaxY(work) - kBarH), kBarW, kBarH);
+        }
+        if (s.reader) {
+            s.reader.avoidRect = self.bar;
+            [s.reader draw:r bounds:work];
+        }
+        if (!CGRectIsEmpty(self.bar)) {
+            CGFloat extraH = s.activeTool != SNToolNone ? (kSubH + 6) : 0;
             plate(self.bar, 8);
 
             // Hairline dividers between annotations, actions, and cancel.

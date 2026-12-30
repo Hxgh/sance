@@ -865,7 +865,7 @@ mod tests {
     }
     #[test]
     fn recognition_boxes_round_trip() {
-        let v = json!({"text":"相存","qr_payloads":["url"],"blocks":[],"codes":[{"text":"url","x":0.1,"y":0.2,"width":0.3,"height":0.3}]});
+        let v = json!({"text":"相存","qr_payloads":["url"],"blocks":[],"codes":[{"text":"url","x":0.1,"y":0.2,"width":0.3,"height":0.3,"row":0}]});
         let ocr: OcrResult = serde_json::from_value(v.clone()).unwrap();
         assert_eq!(json!(ocr), v);
     }

@@ -144,7 +144,88 @@ int main(void) {
       "-framework", "ImageIO", "-framework", "UniformTypeIdentifiers",
       "-o", binary,
     ]);
-    execFileSync(binary, { stdio: "inherit", timeout: 20000 });
+    execFileSync(binary, { stdio: "inherit", timeout: 60000 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("macOS Apple Vision OCR accurately reads bilingual Chinese + English lines with monotonic stops", {
+  skip: process.platform !== "darwin",
+}, () => {
+  const dir = mkdtempSync(join(tmpdir(), "sance-ocr-"));
+  try {
+    const harness = join(dir, "ocr-test.m");
+    writeFileSync(harness, `
+#import "${process.cwd()}/src-tauri/native/macos/Recognition.m"
+#include <assert.h>
+CGImageRef SNImage(NSDictionary *args, NSData *bytes) { (void)args; (void)bytes; return NULL; }
+double sn_flip(double height, double y, double h) { return height - y - h; }
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        const int W = 900, H = 220;
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef cg = CGBitmapContextCreate(NULL, W, H, 8, W * 4, cs,
+                                                kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+        CGColorSpaceRelease(cs);
+        assert(cg);
+        CGContextTranslateCTM(cg, 0, H);
+        CGContextScaleCTM(cg, 1, -1);
+        NSGraphicsContext *prev = NSGraphicsContext.currentContext;
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:YES];
+        [[NSColor colorWithSRGBRed:0.07 green:0.08 blue:0.10 alpha:1.0] setFill];
+        NSRectFill(NSMakeRect(0, 0, W, H));
+        NSDictionary *attrs = @{
+            NSFontAttributeName : [NSFont systemFontOfSize:26 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName : NSColor.whiteColor,
+        };
+        [@"已更新仓库简介与 8 个 Topics" drawAtPoint:NSMakePoint(36, 40) withAttributes:attrs];
+        [@"OpenAI https://openai.com 翻译此页" drawAtPoint:NSMakePoint(36, 124) withAttributes:attrs];
+        NSGraphicsContext.currentContext = prev;
+
+        CGImageRef img = CGBitmapContextCreateImage(cg);
+        CGContextRelease(cg);
+        assert(img);
+
+        NSDictionary *res = SNRecognizeImage(img, nil);
+        CGImageRelease(img);
+        assert([res isKindOfClass:NSDictionary.class] && !res[@"error"]);
+        NSString *text = res[@"text"];
+        NSArray *blocks = res[@"blocks"];
+        assert(text.length > 0 && blocks.count >= 2);
+        assert([text containsString:@"已更新仓库简介"]);
+        assert([text containsString:@"Topics"]);
+        assert([text containsString:@"openai.com"]);
+        assert([text containsString:@"翻译此页"]);
+
+        NSInteger prevRow = -1;
+        for (NSDictionary *blk in blocks) {
+            NSString *line = blk[@"text"];
+            NSArray<NSNumber *> *stops = blk[@"stops"];
+            NSInteger row = [blk[@"row"] integerValue];
+            assert(row >= prevRow);
+            prevRow = row;
+            assert(stops.count == line.length + 1);
+            assert(stops.firstObject.doubleValue >= 0.0 && stops.firstObject.doubleValue <= 0.001);
+            assert(stops.lastObject.doubleValue >= 0.999 && stops.lastObject.doubleValue <= 1.0);
+            for (NSUInteger i = 1; i < stops.count; i++)
+                assert(stops[i].doubleValue >= stops[i - 1].doubleValue);
+        }
+        printf("Vision OCR bilingual test passed: %s\\n", text.UTF8String);
+    }
+    return 0;
+}
+`);
+    const binary = join(dir, "ocr-test");
+    execFileSync("clang", [
+      "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-fblocks", "-mmacosx-version-min=15.0",
+      harness, "-I", "src-tauri/native/macos",
+      "-framework", "AppKit", "-framework", "Vision", "-framework", "CoreGraphics",
+      "-o", binary,
+    ]);
+    execFileSync(binary, { stdio: "inherit", timeout: 90000 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

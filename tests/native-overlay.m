@@ -180,6 +180,55 @@ static void testRedaction(SNOverlay *view) {
     assert([reader.selectedText isEqual:@"abcd"]);
     [reader drag:CGPointMake(50,60) inRect:rect];
     assert([reader.selectedText isEqual:@"bcd\nef"]);
+    [reader releaseDrag];
+
+    // Visual-row joining, drag from whitespace, double-click row copy, and SourceOver highlight.
+    SNTextSelection *rich = [SNTextSelection new];
+    rich.accentColor = SNColorFromHex(@"#C7A96B");
+    rich.lines = @[
+        @{@"text":@"相存", @"x":@0.05, @"y":@0.10, @"width":@0.35, @"height":@0.20, @"row":@0,
+          @"stops":@[@0.0, @0.5, @1.0]},
+        @{@"text":@"Sance", @"x":@0.45, @"y":@0.10, @"width":@0.40, @"height":@0.20, @"row":@0,
+          @"stops":@[@0.0, @0.2, @0.4, @0.6, @0.8, @1.0]},
+        @{@"text":@"v0.1.0", @"x":@0.05, @"y":@0.65, @"width":@0.35, @"height":@0.20, @"row":@1}
+    ];
+    assert([rich.allText isEqual:@"相存 Sance\nv0.1.0"]);
+    // Drag starting in whitespace to the left of row 0 still selects across blocks cleanly.
+    CGRect r200 = CGRectMake(0, 0, 200, 100);
+    [rich press:CGPointMake(2, 20) inRect:r200 bounds:r200 clickCount:1 view:view];
+    [rich drag:CGPointMake(122, 20) inRect:r200];
+    assert([rich.selectedText isEqual:@"相存 Sa"]);
+    [rich releaseDrag];
+    // Double-clicking a block selects the full visual row and triggers onCopied.
+    __block NSString *copiedRow = nil;
+    rich.onCopied = ^(NSString *txt) { copiedRow = txt; };
+    [rich press:CGPointMake(110, 20) inRect:r200 bounds:r200 clickCount:2 view:view];
+    assert([rich.selectedText isEqual:@"相存 Sance"]);
+    assert([copiedRow isEqual:@"相存 Sance"]);
+    // Render over a white canvas and verify translucent SourceOver tint (never opaque bar) + zero unselected boxes.
+    NSMutableData *selCanvas = [NSMutableData dataWithLength:200 * 100 * 4];
+    memset(selCanvas.mutableBytes, 255, selCanvas.length);
+    CGColorSpaceRef spSel = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef cgSel = CGBitmapContextCreate(selCanvas.mutableBytes, 200, 100, 8, 200 * 4, spSel,
+                                               kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
+    CGColorSpaceRelease(spSel);
+    CGContextTranslateCTM(cgSel, 0, 100);
+    CGContextScaleCTM(cgSel, 1, -1);
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:cgSel flipped:YES];
+    [rich draw:r200 bounds:r200];
+    NSGraphicsContext.currentContext = nil;
+    CGContextRelease(cgSel);
+    const uint8_t *sp = selCanvas.bytes;
+    // Inside selected row 0 (x=40, y=20): warm translucent tint over white (high brightness, not opaque blue).
+    size_t hitOff = (20 * 200 + 40) * 4; // BGRA little-endian
+    assert(sp[hitOff + 2] > 220 && sp[hitOff + 1] > 210 && sp[hitOff + 0] > 180 && sp[hitOff + 0] < 245);
+    // Inside unselected row 1 (x=30, y=75): completely untouched pure white (no permanent debug boxes!).
+    size_t unOff = (75 * 200 + 30) * 4;
+    assert(sp[unOff + 2] == 255 && sp[unOff + 1] == 255 && sp[unOff + 0] == 255);
+    [rich selectAll:view];
+    assert([rich.selectedText isEqual:@"相存 Sance\nv0.1.0"]);
+    [rich clearSelection:view];
+    assert(!rich.hasSelection && rich.selectedText.length == 0);
 
     // Occlusion-aware source app attribution (front window, dragged to another app, cross-app, desktop).
     NSArray *wins = @[

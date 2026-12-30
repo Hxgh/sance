@@ -78,16 +78,30 @@ void SNDrawTranslations(NSArray *blocks, CGRect rect);
 id SNRecognizeImage(CGImageRef image, NSArray *languages);
 @interface SNTextSelection : NSObject
 @property(copy) NSArray *lines, *codes;
-@property NSInteger anchor, focus;
-@property CGPoint start, end;
-@property BOOL dragged;
+@property NSInteger anchor, focus, hoverLine, hoverButton;
+@property CGPoint start, end, pressPoint;
+@property CGRect avoidRect;
+@property BOOL dragged, selecting, english;
+@property(strong) NSColor *accentColor;
 @property(copy) NSString *copied;
+@property(copy) void (^onCopied)(NSString *text);
+- (void)draw:(CGRect)rect bounds:(CGRect)bounds;
 - (void)draw:(CGRect)rect;
+- (NSArray *)buttons:(CGRect)rect bounds:(CGRect)bounds;
 - (NSArray *)buttons:(CGRect)rect;
+- (BOOL)hover:(CGPoint)p inRect:(CGRect)rect bounds:(CGRect)bounds;
+- (NSInteger)hitButton:(CGPoint)p inRect:(CGRect)rect bounds:(CGRect)bounds;
+- (BOOL)press:(CGPoint)p inRect:(CGRect)rect bounds:(CGRect)bounds clickCount:(NSInteger)clicks view:(NSView *)view;
 - (void)press:(CGPoint)p inRect:(CGRect)rect view:(NSView *)view;
 - (void)drag:(CGPoint)p inRect:(CGRect)rect;
+- (void)releaseDrag;
+- (void)selectAll:(NSView *)view;
+- (void)clearSelection:(NSView *)view;
+- (BOOL)hasSelection;
+- (NSString *)allText;
 - (NSString *)selectedText;
 - (void)copySelection:(NSView *)view;
+- (void)copyAll:(NSView *)view;
 @end
 
 @interface SNCaptureSession : NSObject

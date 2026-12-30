@@ -36,6 +36,10 @@ pub struct OcrBlock {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stops: Vec<f64>,
+    #[serde(default)]
+    pub row: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

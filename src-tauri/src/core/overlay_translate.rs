@@ -260,6 +260,8 @@ mod tests {
                 y: 0.45,
                 width: 0.45,
                 height: 0.11,
+                stops: Vec::new(),
+                row: 0,
             },
             OcrBlock {
                 text: "We believe our research will eventually lead to".into(),
@@ -267,6 +269,8 @@ mod tests {
                 y: 0.62,
                 width: 0.72,
                 height: 0.06,
+                stops: Vec::new(),
+                row: 1,
             },
             OcrBlock {
                 text: "human-level problems.".into(),
@@ -274,6 +278,8 @@ mod tests {
                 y: 0.70,
                 width: 0.30,
                 height: 0.06,
+                stops: Vec::new(),
+                row: 2,
             },
         ];
         let merged = merge_paragraphs(&raw);

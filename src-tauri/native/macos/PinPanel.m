@@ -194,6 +194,11 @@ static const CGFloat kPinBarH = 34.0;
         return (pin.overlayActive || pin.overlayLoading) ? (en ? @"Show original" : @"取消翻译")
                                                          : (en ? @"Translate" : @"翻译");
     case 4:
+        if (pin.reader) {
+            if ([pin.reader hasSelection])
+                return en ? @"Copy selected text" : @"复制选中文字";
+            return en ? @"Copy all text" : @"复制全部文字";
+        }
         return en ? @"Copy" : @"复制";
     default:
         return en ? @"More" : @"更多操作";
@@ -262,7 +267,12 @@ static const CGFloat kPinBarH = 34.0;
         break;
     case 4:
         [pin flashCopy];
-        if (pin.overlayActive && pin.overlayBlocks.count)
+        if (pin.reader) {
+            if ([pin.reader hasSelection])
+                [pin.reader copySelection:pin];
+            else
+                [pin.reader copyAll:pin];
+        } else if (pin.overlayActive && pin.overlayBlocks.count)
             [pin copyCurrentToPasteboard];
         else
             [pin emit:@"copy" value:nil];
@@ -380,7 +390,8 @@ static const CGFloat kPinBarH = 34.0;
         [self removeTrackingArea:_tracking];
     _tracking = [[NSTrackingArea alloc]
         initWithRect:NSZeroRect
-             options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+             options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved |
+                     NSTrackingActiveAlways | NSTrackingInVisibleRect
                owner:self
             userInfo:nil];
     [self addTrackingArea:_tracking];
@@ -605,7 +616,20 @@ static const CGFloat kPinBarH = 34.0;
 - (void)mouseExited:(NSEvent *)e {
     (void)e;
     _hoverPin = NO;
+    if (_reader && [_reader hover:CGPointMake(-1e6, -1e6) inRect:self.bounds bounds:self.bounds])
+        self.needsDisplay = YES;
     [self scheduleHideToolbar];
+}
+- (void)mouseMoved:(NSEvent *)e {
+    if (!_reader)
+        return;
+    CGPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    if ([_reader hover:p inRect:self.bounds bounds:self.bounds])
+        self.needsDisplay = YES;
+    if ([_reader hitButton:p inRect:self.bounds bounds:self.bounds] >= 0)
+        [NSCursor.pointingHandCursor set];
+    else
+        [NSCursor.IBeamCursor set];
 }
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
@@ -621,7 +645,7 @@ static const CGFloat kPinBarH = 34.0;
             respectFlipped:YES
                      hints:nil];
         if (_reader && !_exporting)
-            [_reader draw:r];
+            [_reader draw:r bounds:r];
         else if (_overlayActive && _overlayBlocks.count)
             SNDrawTranslations(_overlayBlocks, r);
     } else {
@@ -726,13 +750,33 @@ static const CGFloat kPinBarH = 34.0;
 }
 - (void)toggleReader {
     if (!_image) return;
-    _reader = _reader ? nil : [SNTextSelection new];
+    if (_reader) {
+        _reader = nil;
+    } else {
+        SNTextSelection *reader = [SNTextSelection new];
+        reader.english = _english;
+        reader.accentColor = _frameColor;
+        __weak SNPinView *weakSelf = self;
+        reader.onCopied = ^(NSString *text) {
+            SNPinView *strong = weakSelf;
+            if (!strong)
+                return;
+            NSString *msg = strong.english
+                                ? [NSString stringWithFormat:@"Copied %lu chars", (unsigned long)text.length]
+                                : [NSString stringWithFormat:@"已复制 %lu 字", (unsigned long)text.length];
+            [strong showHud:msg];
+        };
+        _reader = reader;
+    }
     [self.window makeKeyAndOrderFront:nil];
     [self.window makeFirstResponder:self];
     [self.window invalidateCursorRectsForView:self];
     [self syncLayers];
     self.needsDisplay = _toolbarView.needsDisplay = YES;
-    if (!_reader) return;
+    if (!_reader) {
+        [NSCursor.arrowCursor set];
+        return;
+    }
     if (_overlayActive || _overlayLoading)
         [self emit:@"translate" value:nil];
     SNTextSelection *reader = _reader;
@@ -748,6 +792,8 @@ static const CGFloat kPinBarH = 34.0;
             reader.codes = result[@"codes"];
             if (!reader.lines.count && !reader.codes.count)
                 [self showHud:self.english ? @"No text found" : @"未识别到文字"];
+            else
+                [self.hudPanel orderOut:nil];
             self.needsDisplay = YES;
         });
     });
@@ -761,9 +807,22 @@ static const CGFloat kPinBarH = 34.0;
     BOOL cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0;
     BOOL shift = (e.modifierFlags & NSEventModifierFlagShift) != 0;
     if (_reader && e.keyCode == 53) {
-        [self toggleReader];
+        if ([_reader hasSelection])
+            [_reader clearSelection:self];
+        else
+            [self toggleReader];
+    } else if (_reader && cmd && [k isEqual:@"a"]) {
+        [_reader selectAll:self];
     } else if (_reader && cmd && [k isEqual:@"c"]) {
-        [_reader copySelection:self];
+        if ([_reader hasSelection])
+            [_reader copySelection:self];
+        else
+            [_reader copyAll:self];
+    } else if (_reader && (e.keyCode == 36 || e.keyCode == 76)) {
+        if ([_reader hasSelection])
+            [_reader copySelection:self];
+        else
+            [_reader copyAll:self];
     } else if (e.keyCode == 53) {
         [self emit:@"close" value:nil];
     } else if ([k isEqual:@"0"] || [k isEqual:@"1"]) {
@@ -795,7 +854,7 @@ static const CGFloat kPinBarH = 34.0;
 - (BOOL)performKeyEquivalent:(NSEvent *)e {
     if (e.modifierFlags & NSEventModifierFlagCommand) {
         NSString *k = e.charactersIgnoringModifiers.lowercaseString;
-        if ([k isEqual:@"c"] || [k isEqual:@"s"] || [k isEqual:@"r"]) {
+        if ([k isEqual:@"c"] || [k isEqual:@"s"] || [k isEqual:@"r"] || (_reader && [k isEqual:@"a"])) {
             [self keyDown:e];
             return YES;
         }
@@ -834,6 +893,15 @@ static const CGFloat kPinBarH = 34.0;
         return;
     case 11:
         [self toggleReader];
+        return;
+    case 12:
+        [_reader copySelection:self];
+        return;
+    case 13:
+        [_reader copyAll:self];
+        return;
+    case 14:
+        [_reader selectAll:self];
         return;
     case 0:
         _transform[@"rotation"] = @(([_transform[@"rotation"] intValue] + 90) % 360);
@@ -875,9 +943,9 @@ static const CGFloat kPinBarH = 34.0;
         NSMenuItem *tItem = [menu addItemWithTitle:transTitle action:@selector(menuAction:) keyEquivalent:@""];
         tItem.target = self;
         tItem.tag = 10;
-        NSMenuItem *oItem = [menu addItemWithTitle:_english ? @"Select text" : @"划字复制"
-                                            action:@selector(menuAction:)
-                                     keyEquivalent:@""];
+        NSString *ocrTitle = _reader ? (_english ? @"Exit text selection" : @"退出划字")
+                                     : (_english ? @"Select text" : @"划字复制");
+        NSMenuItem *oItem = [menu addItemWithTitle:ocrTitle action:@selector(menuAction:) keyEquivalent:@""];
         oItem.target = self;
         oItem.tag = 11;
         [menu addItem:[NSMenuItem separatorItem]];
@@ -914,13 +982,48 @@ static const CGFloat kPinBarH = 34.0;
 - (void)rightMouseDown:(NSEvent *)e {
     [self.window makeKeyAndOrderFront:nil];
     [self.window makeFirstResponder:self];
+    if (_reader) {
+        NSMenu *menu = [NSMenu new];
+        menu.autoenablesItems = NO;
+        if ([_reader hasSelection]) {
+            NSMenuItem *c = [menu addItemWithTitle:_english ? @"Copy selected text" : @"复制选中文字"
+                                            action:@selector(menuAction:)
+                                     keyEquivalent:@""];
+            c.target = self;
+            c.tag = 12;
+        }
+        if (_reader.lines.count) {
+            NSMenuItem *all = [menu addItemWithTitle:_english ? @"Copy all text" : @"复制全部文字"
+                                              action:@selector(menuAction:)
+                                       keyEquivalent:@""];
+            all.target = self;
+            all.tag = 13;
+            NSMenuItem *sel = [menu addItemWithTitle:_english ? @"Select all" : @"全选"
+                                              action:@selector(menuAction:)
+                                       keyEquivalent:@""];
+            sel.target = self;
+            sel.tag = 14;
+            [menu addItem:[NSMenuItem separatorItem]];
+        }
+        NSMenuItem *exitItem = [menu addItemWithTitle:_english ? @"Exit text selection" : @"退出划字"
+                                               action:@selector(menuAction:)
+                                        keyEquivalent:@""];
+        exitItem.target = self;
+        exitItem.tag = 11;
+        [NSMenu popUpContextMenu:menu withEvent:e forView:self];
+        return;
+    }
     [self more:e fromView:self];
 }
 - (void)mouseDown:(NSEvent *)e {
     [self.window makeKeyAndOrderFront:nil];
     [self.window makeFirstResponder:self];
     if (_reader) {
-        [_reader press:[self convertPoint:e.locationInWindow fromView:nil] inRect:self.bounds view:self];
+        [_reader press:[self convertPoint:e.locationInWindow fromView:nil]
+                inRect:self.bounds
+                bounds:self.bounds
+            clickCount:e.clickCount
+                  view:self];
         return;
     }
     if (e.clickCount == 2) {
@@ -1004,7 +1107,17 @@ static const CGFloat kPinBarH = 34.0;
     [self scheduleGeometrySyncMove:YES resize:NO];
 }
 - (void)mouseUp:(NSEvent *)e {
-    (void)e;
+    if (_reader) {
+        [_reader releaseDrag];
+        CGPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+        [_reader hover:p inRect:self.bounds bounds:self.bounds];
+        if ([_reader hitButton:p inRect:self.bounds bounds:self.bounds] >= 0)
+            [NSCursor.pointingHandCursor set];
+        else
+            [NSCursor.IBeamCursor set];
+        self.needsDisplay = YES;
+        return;
+    }
     if (_dirtyMove)
         [self flushGeometrySync];
 }
@@ -1077,6 +1190,7 @@ id SNPin(NSDictionary *a, NSData *bytes) {
         for (NSPanel *pin in pins.allValues) {
             SNPinView *content = (SNPinView *)pin.contentView;
             content.frameColor = color;
+            content.reader.accentColor = color;
             [content syncLayers];
             content.needsDisplay = content.toolbarView.needsDisplay = YES;
         }
@@ -1095,6 +1209,7 @@ id SNPin(NSDictionary *a, NSData *bytes) {
                         backing:NSBackingStoreBuffered
                           defer:NO];
         panel.floatingPanel = YES;
+        panel.acceptsMouseMovedEvents = YES;
         panel.hidesOnDeactivate = NO;
         panel.hasShadow = NO;
         panel.animationBehavior = NSWindowAnimationBehaviorNone;
