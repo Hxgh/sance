@@ -106,7 +106,7 @@ pub fn render() -> tauri::Result<Image<'static>> {
         let rgb = if windows_light_taskbar() {
             [17, 19, 21]
         } else {
-            [255, 255, 255]
+            [248, 250, 252]
         };
         let size = windows_size();
         Ok(Image::new_owned(
