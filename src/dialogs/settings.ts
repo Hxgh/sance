@@ -1225,7 +1225,11 @@ export function createSettingsDialog(
   const permRelaunchBtn = el("button", "kit-btn", "");
   permRelaunchBtn.type = "button";
   permRelaunchBtn.onclick = () => handlers.onRelaunch();
-  const permHint = el("div", "perm-hint", permHintText, permRelaunchBtn);
+  const permDisableSnapBtn = el("button", "kit-btn", "");
+  permDisableSnapBtn.type = "button";
+  permDisableSnapBtn.hidden = true;
+  permDisableSnapBtn.onclick = () => handlers.onControlSnapChange(false);
+  const permHint = el("div", "perm-hint", permHintText, permRelaunchBtn, permDisableSnapBtn);
   permHint.id = "permissionHint";
   permHint.hidden = true;
 
@@ -1278,6 +1282,9 @@ export function createSettingsDialog(
       } else if (row.key === "accessibility" && !lastBackend?.control_snap) {
         row.state.textContent = t("permOptionalOff");
         delete row.state.dataset.tone;
+      } else if (row.key === "accessibility") {
+        row.state.textContent = t("permOptionalControlSnap");
+        delete row.state.dataset.tone;
       } else {
         row.state.textContent = t("permInactive");
         row.state.dataset.tone = "warn";
@@ -1293,6 +1300,8 @@ export function createSettingsDialog(
 
     if (perms && !perms.screen_capture) {
       permHintText.textContent = t("permHintScreenMissing");
+      permRelaunchBtn.hidden = false;
+      permDisableSnapBtn.hidden = true;
       permHint.hidden = false;
     } else if (
       perms &&
@@ -1301,9 +1310,13 @@ export function createSettingsDialog(
       lastBackend?.control_snap
     ) {
       permHintText.textContent = t("permHintAccessibilityMissing");
+      permRelaunchBtn.hidden = true;
+      permDisableSnapBtn.hidden = false;
       permHint.hidden = false;
     } else {
       permHintText.textContent = "";
+      permRelaunchBtn.hidden = false;
+      permDisableSnapBtn.hidden = true;
       permHint.hidden = true;
     }
   };
@@ -1680,6 +1693,7 @@ export function createSettingsDialog(
     permAccRow.label.textContent = t("permAccessibility");
     permAccRow.desc.textContent = t("permAccessibilityDesc");
     permRelaunchBtn.textContent = t("relaunchApp");
+    permDisableSnapBtn.textContent = t("permDisableControlSnap");
     renderPermissions();
 
     secUpdatesTitle.textContent = t("aboutUpdates");

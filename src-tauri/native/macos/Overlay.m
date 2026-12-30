@@ -124,13 +124,9 @@ static NSDictionary *pillAttrs(BOOL mono, CGFloat size, NSColor *color) {
     NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
     style.alignment = NSTextAlignmentCenter;
     style.lineBreakMode = NSLineBreakByTruncatingTail;
-    NSFont *font = mono ? [NSFont monospacedSystemFontOfSize:size weight:NSFontWeightMedium]
-                        : [NSFont systemFontOfSize:size weight:NSFontWeightMedium];
-    return @{
-        NSFontAttributeName : font,
-        NSForegroundColorAttributeName : color ?: NSColor.whiteColor,
-        NSParagraphStyleAttributeName : style
-    };
+    NSFont *font = mono ? SNMonoDigitFont(size, NSFontWeightMedium)
+                        : SNSystemFont(size, NSFontWeightMedium);
+    return SNTextAttrs(font, color ?: NSColor.whiteColor, style);
 }
 
 static void drawText(NSString *s, CGRect r, NSDictionary *attrs) {
@@ -227,11 +223,7 @@ void SNDrawTranslations(NSArray *blocks, CGRect r) {
         NSDictionary *attrs = nil;
         CGRect measured = CGRectZero;
         while (fontSize >= 9.0) {
-            attrs = @{
-                NSFontAttributeName : [NSFont systemFontOfSize:fontSize weight:NSFontWeightRegular],
-                NSForegroundColorAttributeName : fgColor,
-                NSParagraphStyleAttributeName : style,
-            };
+            attrs = SNTextAttrs(SNSystemFont(fontSize, NSFontWeightRegular), fgColor, style);
             measured = [translated boundingRectWithSize:CGSizeMake(availW, CGFLOAT_MAX)
                                                 options:NSStringDrawingUsesLineFragmentOrigin |
                                                         NSStringDrawingUsesFontLeading
@@ -546,7 +538,7 @@ static void drawReaderSymbol(NSString *name, CGRect box, CGFloat pt, NSColor *ti
 - (CGFloat)measurePillSegmentLabel:(NSString *)label hasIcon:(BOOL)hasIcon {
     if (!label.length)
         return 28.0;
-    NSDictionary *attrs = @{NSFontAttributeName : [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium]};
+    NSDictionary *attrs = SNTextAttrs(SNSystemFont(11.5, NSFontWeightMedium), nil, nil);
     CGFloat textW = ceil([label sizeWithAttributes:attrs].width);
     return (hasIcon ? 15.0 : 0.0) + textW + 16.0;
 }
@@ -804,10 +796,7 @@ static void drawReaderSymbol(NSString *name, CGRect box, CGFloat pt, NSColor *ti
         NSString *label = item[@"label"];
         NSString *icon = item[@"icon"];
         if (label.length) {
-            NSDictionary *attrs = @{
-                NSFontAttributeName : [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
-                NSForegroundColorAttributeName : tint,
-            };
+            NSDictionary *attrs = SNTextAttrs(SNSystemFont(11.5, NSFontWeightMedium), tint, nil);
             CGSize tsz = [label sizeWithAttributes:attrs];
             BOOL showIcon = icon.length && ![item[@"action"] isEqual:@"select_all"] &&
                             ![item[@"action"] isEqual:@"clear"];
@@ -1405,11 +1394,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         break;
     case SNToolText: {
         if (ann.text.length) {
-            NSDictionary *attrs = @{
-                NSFontAttributeName : [NSFont systemFontOfSize:fontSizeFor(ann.sizeIndex)
-                                                        weight:NSFontWeightSemibold],
-                NSForegroundColorAttributeName : color
-            };
+            NSDictionary *attrs = SNTextAttrs(SNSystemFont(fontSizeFor(ann.sizeIndex), NSFontWeightSemibold), color, nil);
             [ann.text drawAtPoint:CGPointMake(ann.start.x - origin.x, ann.start.y - origin.y)
                    withAttributes:attrs];
         }
@@ -1704,7 +1689,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
                       MAX(CGRectGetMinY(selLocal) + 4, CGRectGetMaxY(selLocal) - fieldH));
     _textAnchor = CGPointMake(x + _screen.origin.x, y + _screen.origin.y);
     NSTextField *tf = [[NSTextField alloc] initWithFrame:NSMakeRect(x, y, MIN(280, maxW), fieldH)];
-    tf.font = [NSFont systemFontOfSize:fontSize weight:NSFontWeightSemibold];
+    tf.font = SNSystemFont(fontSize, NSFontWeightSemibold);
     tf.textColor = paletteColor(self.capture,self.capture.activeColor);
     tf.drawsBackground = YES;
     tf.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.65];
@@ -2094,8 +2079,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         if (subColor >= 0)
             s.activeColor = subColor;
         if (_textEditor) {
-            _textEditor.font = [NSFont systemFontOfSize:fontSizeFor(s.activeSize)
-                                                 weight:NSFontWeightSemibold];
+            _textEditor.font = SNSystemFont(fontSizeFor(s.activeSize), NSFontWeightSemibold);
             _textEditor.textColor = paletteColor(s,s.activeColor);
         }
         [self refresh];
@@ -2347,12 +2331,18 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     _draft = nil;
 }
 - (NSArray *)colors {
+    if (!_data.length || _pixels.width <= 0 || _pixels.height <= 0 || _screen.size.width <= 0 ||
+        _screen.size.height <= 0)
+        return @[ @"#000000", @"rgb(0, 0, 0)", NSColor.blackColor ];
     CGPoint p = self.capture.cursor;
     NSInteger x =
         clamp(floor((p.x - _screen.origin.x) * _pixels.width / _screen.size.width), 0, _pixels.width - 1);
     NSInteger y =
         clamp(floor((p.y - _screen.origin.y) * _pixels.height / _screen.size.height), 0, _pixels.height - 1);
-    const uint8_t *b = (const uint8_t *)_data.bytes + 4 * (y * (NSInteger)_pixels.width + x);
+    NSUInteger offset = (NSUInteger)(4 * (y * (NSInteger)_pixels.width + x));
+    if (offset + 3 >= _data.length)
+        return @[ @"#000000", @"rgb(0, 0, 0)", NSColor.blackColor ];
+    const uint8_t *b = (const uint8_t *)_data.bytes + offset;
     return @[
         [NSString stringWithFormat:@"#%02X%02X%02X", b[2], b[1], b[0]],
         [NSString stringWithFormat:@"rgb(%u, %u, %u)", b[2], b[1], b[0]],
@@ -2806,10 +2796,12 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         }
 
         // Dimension pill placed with collision avoidance against toolbar/subBar and selection.
-        NSString *title =
-            [NSString stringWithFormat:@"%.0f × %.0f%@", r.size.width * _pixels.width / _screen.size.width,
-                                       r.size.height * _pixels.height / _screen.size.height,
-                                       s.source ? [@" · " stringByAppendingString:s.source] : @""];
+        CGFloat dimW = _screen.size.width > 0 ? r.size.width * _pixels.width / _screen.size.width : r.size.width;
+        CGFloat dimH = _screen.size.height > 0 ? r.size.height * _pixels.height / _screen.size.height : r.size.height;
+        NSString *srcLabel = [SNValue(s.source) isKindOfClass:NSString.class] ? SNValue(s.source) : nil;
+        NSString *title = [NSString
+            stringWithFormat:@"%.0f × %.0f%@", dimW, dimH,
+                             srcLabel.length ? [@" · " stringByAppendingString:srcLabel] : @""];
         NSDictionary *dimAttrs = pillAttrs(YES, 11.5, NSColor.whiteColor);
         CGFloat pillW = clamp(ceil([title sizeWithAttributes:dimAttrs].width) + 20, 88, 280);
         CGFloat pillX = clamp(NSMinX(r), NSMinX(work), NSMaxX(work) - pillW);

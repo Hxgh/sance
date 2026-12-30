@@ -48,6 +48,53 @@ static inline NSColor *SNColorFromHex(NSString *hex) {
     }
     return [NSColor colorWithSRGBRed:199.0 / 255.0 green:169.0 / 255.0 blue:107.0 / 255.0 alpha:1.0];
 }
+static inline CGFloat SNSafeFontSize(CGFloat size) {
+    if (!isfinite(size) || size <= 0.0)
+        return 12.0;
+    return MIN(MAX(size, 6.0), 128.0);
+}
+static inline NSFont *SNSystemFont(CGFloat size, NSFontWeight weight) {
+    CGFloat pt = SNSafeFontSize(size);
+    NSFont *f = [NSFont systemFontOfSize:pt weight:weight];
+    if (!f)
+        f = [NSFont systemFontOfSize:pt];
+    if (!f)
+        f = [NSFont labelFontOfSize:pt];
+    if (!f)
+        f = [NSFont userFontOfSize:pt];
+    return f;
+}
+static inline NSFont *SNMonoDigitFont(CGFloat size, NSFontWeight weight) {
+    CGFloat pt = SNSafeFontSize(size);
+    // Resident .SFNS tabular digits avoid intermittent nil returns from SFMono fontd lookup
+    // inside NSViewBackingLayer display transactions on newer macOS releases.
+    NSFont *f = [NSFont monospacedDigitSystemFontOfSize:pt weight:weight];
+    if (!f)
+        f = [NSFont userFixedPitchFontOfSize:pt];
+    if (!f)
+        f = SNSystemFont(pt, weight);
+    return f;
+}
+static inline NSFont *SNMonoFont(CGFloat size, NSFontWeight weight) {
+    CGFloat pt = SNSafeFontSize(size);
+    NSFont *f = [NSFont monospacedSystemFontOfSize:pt weight:weight];
+    if (!f)
+        f = [NSFont userFixedPitchFontOfSize:pt];
+    if (!f)
+        f = SNMonoDigitFont(pt, weight);
+    return f;
+}
+static inline NSDictionary<NSAttributedStringKey, id> *SNTextAttrs(NSFont *font, NSColor *color,
+                                                                    NSParagraphStyle *style) {
+    NSMutableDictionary<NSAttributedStringKey, id> *attrs = [NSMutableDictionary dictionaryWithCapacity:3];
+    if (font)
+        attrs[NSFontAttributeName] = font;
+    if (color)
+        attrs[NSForegroundColorAttributeName] = color;
+    if (style)
+        attrs[NSParagraphStyleAttributeName] = style;
+    return attrs;
+}
 static inline NSImage *SNSymbol(NSString *name, CGFloat pt, NSFontWeight weight) {
     NSImage *img = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
     if (!img)

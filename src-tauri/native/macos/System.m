@@ -61,8 +61,10 @@ static id secret(NSDictionary *args) {
         if (status == errSecItemNotFound)
             return @YES;
     } else {
-        NSDictionary *attrs =
-            @{(__bridge id)kSecValueData : [args[@"value"] dataUsingEncoding:NSUTF8StringEncoding]};
+        NSData *valData = [args[@"value"] dataUsingEncoding:NSUTF8StringEncoding];
+        if (!valData)
+            return SNError(@"keychain_encoding");
+        NSDictionary *attrs = @{(__bridge id)kSecValueData : valData};
         [query addEntriesFromDictionary:attrs];
         status = SecItemAdd((__bridge CFDictionaryRef)query, NULL);
         if (status == errSecDuplicateItem)

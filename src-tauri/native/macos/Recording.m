@@ -223,10 +223,7 @@ static void drawSymbolRec(NSString *name, CGRect box, CGFloat pt, NSColor *tint)
     [[NSColor colorWithWhite:1.0 alpha:0.16] setStroke];
     pill.lineWidth = 1;
     [pill stroke];
-    NSDictionary *attrs = @{
-        NSFontAttributeName : [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName : NSColor.whiteColor
-    };
+    NSDictionary *attrs = SNTextAttrs(SNSystemFont(11.0, NSFontWeightMedium), NSColor.whiteColor, nil);
     CGSize sz = [_text sizeWithAttributes:attrs];
     [_text drawAtPoint:NSMakePoint(round((NSWidth(r) - sz.width) / 2), round((NSHeight(r) - sz.height) / 2))
         withAttributes:attrs];
@@ -356,10 +353,8 @@ static SNRecorder *activeRecording; // main thread only
         [NSColor.systemRedColor setFill];
         [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12.0, 13.5, 7.0, 7.0)] fill];
     }
-    NSDictionary *timeAttrs = @{
-        NSFontAttributeName : [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName : [NSColor colorWithWhite:1.0 alpha:0.94]
-    };
+    NSDictionary *timeAttrs = SNTextAttrs(SNMonoDigitFont(12.0, NSFontWeightMedium),
+                                          [NSColor colorWithWhite:1.0 alpha:0.94], nil);
     CGSize tsz = [_timeText sizeWithAttributes:timeAttrs];
     [_timeText drawAtPoint:NSMakePoint(25.0, round((kRecBarH - tsz.height) / 2.0)) withAttributes:timeAttrs];
 
@@ -410,9 +405,7 @@ static SNRecorder *activeRecording; // main thread only
         _tipView = [[SNRecordTipView alloc] initWithFrame:NSMakeRect(0, 0, 72, 22)];
         _tipPanel.contentView = _tipView;
     }
-    NSDictionary *attrs = @{
-        NSFontAttributeName : [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium]
-    };
+    NSDictionary *attrs = SNTextAttrs(SNSystemFont(11.0, NSFontWeightMedium), nil, nil);
     CGFloat pw = ceil([text sizeWithAttributes:attrs].width) + 16.0;
     CGFloat ph = 22.0;
     CGRect bf = _bar.frame;
@@ -677,10 +670,12 @@ static double now(void) {
     NSDictionary *event;
     if (cancel || error) {
         [NSFileManager.defaultManager removeItemAtURL:_path error:nil];
-        event = cancel ? @{@"kind":@"record.cancelled"} : @{@"kind":@"record.failed", @"message":error};
+        event = cancel ? @{@"kind":@"record.cancelled"}
+                       : @{@"kind":@"record.failed", @"message":error ?: @"recording_failed"};
     } else {
         event = @{@"kind":@"record.completed", @"width":@(_width), @"height":@(_height),
-                  @"duration_ms":@(llround(duration * 1000)), @"thumb":[_thumb base64EncodedStringWithOptions:0]};
+                  @"duration_ms":@(llround(duration * 1000)),
+                  @"thumb":[_thumb base64EncodedStringWithOptions:0] ?: @""};
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         activeRecording = nil;
@@ -851,9 +846,7 @@ void SNShowRecordNotice(NSString *text) {
             noticeView = [[SNRecordTipView alloc] initWithFrame:NSMakeRect(0, 0, 180, 32)];
             noticePanel.contentView = noticeView;
         }
-        NSDictionary *attrs = @{
-            NSFontAttributeName : [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium]
-        };
+        NSDictionary *attrs = SNTextAttrs(SNSystemFont(11.0, NSFontWeightMedium), nil, nil);
         CGFloat pw = ceil([text sizeWithAttributes:attrs].width) + 24.0;
         CGFloat ph = 30.0;
         NSScreen *scr = NSScreen.mainScreen ?: NSScreen.screens.firstObject;

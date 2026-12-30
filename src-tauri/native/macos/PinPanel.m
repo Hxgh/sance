@@ -79,12 +79,9 @@ static NSScreen *screenForRect(CGRect r) {
     [[NSColor colorWithWhite:1.0 alpha:0.16] setStroke];
     pill.lineWidth = 1;
     [pill stroke];
-    NSFont *font = _mono ? [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightMedium]
-                         : [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
-    NSDictionary *attrs = @{
-        NSFontAttributeName : font,
-        NSForegroundColorAttributeName : NSColor.whiteColor
-    };
+    NSFont *font = _mono ? SNMonoDigitFont(11.5, NSFontWeightMedium)
+                         : SNSystemFont(11.0, NSFontWeightMedium);
+    NSDictionary *attrs = SNTextAttrs(font, NSColor.whiteColor, nil);
     CGSize sz = [_text sizeWithAttributes:attrs];
     [_text drawAtPoint:NSMakePoint(round((NSWidth(r) - sz.width) / 2), round((NSHeight(r) - sz.height) / 2))
         withAttributes:attrs];
@@ -471,9 +468,7 @@ static const CGFloat kPinBarH = 34.0;
         _tipPanel = p;
         _tipView = v;
     }
-    NSDictionary *attrs = @{
-        NSFontAttributeName : [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium]
-    };
+    NSDictionary *attrs = SNTextAttrs(SNSystemFont(11.0, NSFontWeightMedium), nil, nil);
     CGFloat pw = ceil([text sizeWithAttributes:attrs].width) + 16.0;
     CGFloat ph = 22.0;
     CGRect bf = _toolbarPanel.frame;
@@ -561,9 +556,7 @@ static const CGFloat kPinBarH = 34.0;
         _hudPanel = p;
         _hudView = v;
     }
-    NSDictionary *attrs = @{
-        NSFontAttributeName : [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightMedium]
-    };
+    NSDictionary *attrs = SNTextAttrs(SNMonoDigitFont(11.5, NSFontWeightMedium), nil, nil);
     CGFloat pw = ceil([text sizeWithAttributes:attrs].width) + 18.0;
     CGFloat ph = 22.0;
     CGRect pf = self.window.frame;
@@ -666,12 +659,11 @@ static const CGFloat kPinBarH = 34.0;
             value = [NSString
                 stringWithFormat:@"#%02X%02X%02X\nrgb(%d, %d, %d)", red, green, blue, red, green, blue];
         }
-        [value drawInRect:NSInsetRect(textRect, 8 * _zoom, 6 * _zoom)
-            withAttributes:@{
-                NSFontAttributeName : [NSFont monospacedSystemFontOfSize:13 * _zoom
-                                                                  weight:NSFontWeightRegular],
-                NSForegroundColorAttributeName : NSColor.textColor
-            }];
+        if (value.length) {
+            NSDictionary *attrs = SNTextAttrs(SNMonoFont(13.0 * _zoom, NSFontWeightRegular),
+                                              NSColor.textColor, nil);
+            [value drawInRect:NSInsetRect(textRect, 8 * _zoom, 6 * _zoom) withAttributes:attrs];
+        }
     }
 }
 - (void)flushOpacity {

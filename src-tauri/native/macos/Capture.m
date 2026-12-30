@@ -273,7 +273,7 @@ static NSData *pixels(CGImageRef image) {
                                                         captureGranted();
                                                         SNEmit(ctx, @{
                                                             @"kind" : @"frozen",
-                                                            @"candidates" : self.windows
+                                                            @"candidates" : self.windows ?: @[]
                                                         });
                                                         if (self.active)
                                                             SNPresent(self, frames, images);
