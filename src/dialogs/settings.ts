@@ -874,7 +874,7 @@ export function createSettingsDialog(
     redact.append(option);
   });
   const strength = el("input");
-  Object.assign(strength, { type: "range", min: "15", max: "100", step: "1", value: "32" });
+  Object.assign(strength, { type: "range", min: "5", max: "100", step: "1", value: "32" });
   const percent = el("span", "mono kit-value", "32%");
   strength.oninput = () => { percent.textContent = strength.value + "%"; };
   const saveTools = async () => {

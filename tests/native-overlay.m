@@ -80,12 +80,11 @@ static void testHover(SNOverlay *view) {
 }
 
 static void testRedaction(SNOverlay *view) {
-    assert(mosaicBlockForStrength(.15) == 4 && mosaicBlockForStrength(.32) == 7 &&
-           mosaicBlockForStrength(1) == 20);
-    assert(frostedSigmaForStrength(.15) >= 2.4 && frostedSigmaForStrength(.15) <= 2.6);
-    assert(frostedSigmaForStrength(.32) >= 5.5 && frostedSigmaForStrength(.32) <= 6.2);
-    assert(frostedSigmaForStrength(.68) > frostedSigmaForStrength(.32) &&
-           frostedSigmaForStrength(1.0) >= 21.5);
+    assert(mosaicBlockForStrength(.05) == 2 && mosaicBlockForStrength(.32) == 7 &&
+           mosaicBlockForStrength(.64) == 14 && mosaicBlockForStrength(1) == 22);
+    assert(frostedSigmaForStrength(.05) >= 0.85 && frostedSigmaForStrength(.05) <= 0.95);
+    assert(fabs(frostedSigmaForStrength(.64) - frostedSigmaForStrength(.32) * 2.0) < 0.05);
+    assert(fabs(frostedSigmaForStrength(1.0) - 18.0) < 0.05);
     SNCaptureSession *s = view.capture;
     s.selection = view.screen;
     s.mosaicStyle = SNRedactFrosted;

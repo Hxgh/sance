@@ -108,18 +108,16 @@ static CGFloat fontSizeFor(NSInteger sizeIndex) {
     return sizes[MAX(0, MIN(sizeIndex, 2))];
 }
 static CGFloat strengthFraction(CGFloat strength) {
-    return clamp((strength - 0.15) / 0.85, 0, 1);
+    return clamp(strength, 0.05, 1.0);
 }
 static CGFloat mosaicBlockForStrength(CGFloat strength) {
-    CGFloat t = strengthFraction(strength);
-    return round(4.0 + 16.0 * pow(t, 0.95));
+    return MAX(2.0, round(strengthFraction(strength) * 22.0));
 }
 static CGFloat frostedSigmaForStrength(CGFloat strength) {
-    CGFloat t = strengthFraction(strength);
-    return 2.5 + 19.5 * pow(t, 1.1);
+    return MAX(0.9, strengthFraction(strength) * 18.0);
 }
 static CGFloat mosaicBrushRadiusForStrength(CGFloat strength) {
-    return round(14 + 22 * strengthFraction(strength));
+    return round(12.0 + 24.0 * strengthFraction(strength));
 }
 
 static NSDictionary *pillAttrs(BOOL mono, CGFloat size, NSColor *color) {
@@ -1942,7 +1940,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
 }
 - (void)adjustStrength:(CGFloat)value {
     SNCaptureSession *s = self.capture;
-    s.redactStrength = clamp(value, 0.15, 1.00);
+    s.redactStrength = clamp(value, 0.05, 1.00);
     SNAnnotation *last = _draft ?: s.annotations.lastObject;
     if (last.kind == SNToolMosaic && last.redactStyle == s.mosaicStyle &&
         last.redactStrength != s.redactStrength) {
@@ -2067,10 +2065,10 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     if (!CGRectIsEmpty(self.sliderRect) && s.activeTool == SNToolMosaic &&
         s.mosaicStyle != SNRedactSolid && contains(NSInsetRect(self.sliderRect, -6, -6), local)) {
         CGFloat t = clamp((local.x - CGRectGetMinX(self.sliderRect)) / MAX(1.0, self.sliderRect.size.width),
-                          0.0, 1.0);
+                          0.05, 1.0);
         self.down = YES;
         self.draggingSlider = YES;
-        [self adjustStrength:0.15 + t * 0.85];
+        [self adjustStrength:t];
         return;
     }
 
@@ -2244,8 +2242,8 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     if (self.draggingSlider) {
         CGPoint local = [self convertPoint:e.locationInWindow fromView:nil];
         CGFloat t = clamp((local.x - CGRectGetMinX(self.sliderRect)) / MAX(1.0, self.sliderRect.size.width),
-                          0.0, 1.0);
-        [self adjustStrength:0.15 + t * 0.85];
+                          0.05, 1.0);
+        [self adjustStrength:t];
         return;
     }
     CGPoint p = [self point:e];
@@ -2725,7 +2723,7 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
                             [dot stroke];
                         }
                     } else {
-                        // Continuous blur/mosaic strength slider [15%..100%] + tight numeric readout.
+                        // Continuous linear blur/mosaic strength slider [5%..100%] + fixed-width numeric readout.
                         CGFloat cy = subY + kSubH / 2.0;
                         CGFloat tx = dx + 6.0;
                         self.sliderRect = CGRectMake(tx, cy - 6, trackW, 12);

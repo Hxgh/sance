@@ -3234,7 +3234,7 @@ mod tests {
         prefs.tools.normalize();
         let saved = serde_json::to_value(prefs).unwrap();
         assert_eq!(saved["capture_frame_color"], "#123456");
-        assert_eq!(saved["default_redact_strength"], 0.15);
+        assert_eq!(saved["default_redact_strength"], 0.05);
         assert_eq!(saved["default_annotation_color"], 0);
         assert!(saved.get("tools").is_none());
     }
