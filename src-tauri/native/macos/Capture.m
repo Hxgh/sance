@@ -178,7 +178,7 @@ static NSData *pixels(CGImageRef image) {
     if (self.rememberTools && committed)
         result[@"tools"] = @{@"remember_capture_tools":@YES, @"default_redact_style":@(_mosaicStyle),
             @"default_redact_brush":@(_mosaicBrush), @"default_redact_strength":@(_redactStrength),
-            @"default_annotation_size":@(_activeSize), @"default_annotation_color":@(_activeColor)};
+            @"default_annotation_size":@(_activeSize), @"default_annotation_color":@0};
     // Detach before ordering out: AppKit may synchronously re-enter a shortcut handler.
     NSArray *closing = self.panels.copy;
     [self.panels removeAllObjects];
@@ -301,7 +301,7 @@ id SNCapture(NSDictionary *a) {
         NSDictionary *tools = a[@"tools"];
         current.rememberTools = [tools[@"remember_capture_tools"] boolValue];
         current.activeSize = [tools[@"default_annotation_size"] ?: @1 integerValue];
-        current.activeColor = [tools[@"default_annotation_color"] integerValue];
+        current.activeColor = 0;
         current.mosaicStyle = [tools[@"default_redact_style"] ?: @1 integerValue];
         current.mosaicBrush = [tools[@"default_redact_brush"] boolValue];
         current.redactStrength = [tools[@"default_redact_strength"] ?: @0.32 doubleValue];

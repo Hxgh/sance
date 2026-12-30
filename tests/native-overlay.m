@@ -319,7 +319,7 @@ int main(void) {
         assert([lastEvent[@"kind"] isEqual:@"record"] && [lastEvent[@"format"] isEqual:@"gif"]);
         assert([lastEvent[@"kind"] isEqual:@"record"] && [lastEvent[@"display_id"] isEqual:@"42"]);
         assert([lastEvent[@"source"] isEqual:@"Terminal"] && CGRectEqualToRect(SNBounds(lastEvent[@"rect"]), view.screen));
-        // Committed actions persist remembered tool preferences.
+        // Committed actions persist remembered tool preferences, while annotation color always stays unified with theme (0).
         current = [SNCaptureSession new];
         current.ctx = 1;
         current.panels = [NSMutableArray arrayWithObject:panel];
@@ -328,7 +328,7 @@ int main(void) {
         current.activeColor = 3;
         current.mosaicBrush = YES;
         [current finish:@{@"kind":@"copy", @"rect":SNRect(view.screen)}];
-        assert([lastEvent[@"tools"][@"default_annotation_color"] intValue] == 3);
+        assert([lastEvent[@"tools"][@"default_annotation_color"] intValue] == 0);
         assert([lastEvent[@"tools"][@"default_redact_brush"] boolValue]);
         assert([lastEvent[@"tools"][@"default_redact_strength"] doubleValue] == .32);
     }

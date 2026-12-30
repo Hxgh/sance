@@ -250,7 +250,8 @@ impl CaptureTools {
         self.default_redact_style = self.default_redact_style.min(2);
         self.default_redact_strength = self.default_redact_strength.clamp(0.15, 1.);
         self.default_annotation_size = self.default_annotation_size.min(2);
-        self.default_annotation_color = self.default_annotation_color.min(5);
+        // Annotation color always defaults to the unified theme accent (slot 0) on new captures.
+        self.default_annotation_color = 0;
     }
 }
 #[derive(Clone, Debug)]

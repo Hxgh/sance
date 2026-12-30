@@ -6,8 +6,11 @@ fn opaque() -> f64 {
     1.0
 }
 pub const DEFAULT_RETENTION_DAYS: u32 = 7;
-pub const DEFAULT_MAX_BYTES: u64 = 500 * 1024 * 1024;
-pub const DEFAULT_MAX_ITEMS: usize = 500;
+pub const DEFAULT_MAX_BYTES: u64 = 200 * 1024 * 1024;
+pub const DEFAULT_MAX_ITEMS: usize = 200;
+pub const DEFAULT_RECORDING_RETENTION_DAYS: u32 = 3;
+pub const DEFAULT_RECORDING_MAX_BYTES: u64 = 500 * 1024 * 1024;
+pub const DEFAULT_RECORDING_MAX_ITEMS: usize = 20;
 pub const SECONDS_PER_DAY: u64 = 86_400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,9 +64,9 @@ impl Default for RetentionPolicy {
                 max_items: Some(DEFAULT_MAX_ITEMS),
             },
             recordings: PoolRetentionPolicy {
-                days: Some(3),
-                max_bytes: 1024 * 1024 * 1024,
-                max_items: Some(50),
+                days: Some(DEFAULT_RECORDING_RETENTION_DAYS),
+                max_bytes: DEFAULT_RECORDING_MAX_BYTES,
+                max_items: Some(DEFAULT_RECORDING_MAX_ITEMS),
             },
         }
     }

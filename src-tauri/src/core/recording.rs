@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
-pub const MAX_MP4_SECS: u64 = 300;
-pub const MAX_GIF_SECS: u64 = 15;
-pub const MAX_MP4_BYTES: u64 = 256 * 1024 * 1024;
-pub const MAX_GIF_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_MP4_SECS: u64 = 180;
+pub const MAX_GIF_SECS: u64 = 10;
+pub const MAX_MP4_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_GIF_BYTES: u64 = 24 * 1024 * 1024;
 pub const GIF_FPS: u16 = 15;
 pub const GIF_MAX_SIDE: u32 = 960;
 pub const MP4_MAX_SIDE: u32 = 1920;

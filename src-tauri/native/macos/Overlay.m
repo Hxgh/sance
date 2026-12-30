@@ -84,7 +84,7 @@ typedef NS_ENUM(NSInteger, SNRedactStyle) {
 
 static NSColor *paletteColor(SNCaptureSession *s, NSInteger index) {
     if (!index) return s.frameColor ?: SNColorFromHex(@"#C7A96B");
-    return SNColorFromHex(@[@"#C84B31",@"#6EA5A3",@"#5E9C76",@"#FFFFFF",@"#171717"][MIN(5,MAX(1,index))-1]);
+    return SNColorFromHex(@[@"#C84B31",@"#6EA5A3",@"#5E9C76",@"#FFFFFF",@"#4A80B8"][MIN(5,MAX(1,index))-1]);
 }
 
 static NSColor *solidRedactColor(NSInteger sizeIndex) {
@@ -1452,8 +1452,8 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
     BOOL en = s.english;
     if (s.activeTool == SNToolRecord) {
         CGFloat x = self.subBar.origin.x + kBarPad;
-        NSArray *tips = en ? @[ @"Record MP4 (up to 5m)", @"Record GIF (15fps · up to 15s)" ]
-                           : @[ @"录制 MP4 视频（最长 5 分钟）", @"录制 GIF 动图（15fps · 最长 15 秒）" ];
+        NSArray *tips = en ? @[ @"Record MP4 (up to 3m)", @"Record GIF (15fps · up to 10s)" ]
+                           : @[ @"录制 MP4 视频（最长 3 分钟）", @"录制 GIF 动图（15fps · 最长 10 秒）" ];
         for (NSInteger i = 0; i < 2; i++) {
             CGRect cell = CGRectMake(x + i * (58 + kBarGap), self.subBar.origin.y + 3, 58, kSubH - 6);
             if (contains(cell, local)) {
@@ -1529,8 +1529,8 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
         }
     }
     CGFloat cx = x + 3 * 22 + kBarGap;
-    NSArray *colorTips = en ? @[ @"Accent", @"Cinnabar", @"Celadon", @"Malachite", @"White", @"Black" ]
-                            : @[ @"主题色", @"朱砂红", @"天青色", @"石绿", @"素白", @"墨黑" ];
+    NSArray *colorTips = en ? @[ @"Accent", @"Cinnabar", @"Celadon", @"Malachite", @"White", @"Indigo" ]
+                            : @[ @"主题色", @"朱砂红", @"天青色", @"石绿", @"素白", @"黛蓝" ];
     for (NSInteger i = 0; i < 6; i++) {
         CGRect cell = CGRectMake(cx + i * 22, self.subBar.origin.y, 22, kSubH);
         if (contains(cell, local)) {
@@ -2720,11 +2720,6 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
                         NSBezierPath *dot =
                             [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 5.5, cy - 5.5, 11, 11)];
                         [dot fill];
-                        if (i == 5) {
-                            [[NSColor colorWithWhite:1.0 alpha:0.35] setStroke];
-                            dot.lineWidth = 1;
-                            [dot stroke];
-                        }
                     }
                 }
             }

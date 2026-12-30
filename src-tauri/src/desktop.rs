@@ -1,5 +1,6 @@
 use crate::core::history::{
-    DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, DEFAULT_RETENTION_DAYS, LibraryFilter, LibrarySnapshot,
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, DEFAULT_RECORDING_MAX_BYTES, DEFAULT_RECORDING_MAX_ITEMS,
+    DEFAULT_RECORDING_RETENTION_DAYS, DEFAULT_RETENTION_DAYS, LibraryFilter, LibrarySnapshot,
     MediaKind, PoolRetentionPolicy, RetentionPolicy,
 };
 use crate::core::overlay_translate::{
@@ -77,9 +78,13 @@ pub enum ShortcutAction {
     Restore,
 }
 
+const CURRENT_SETTINGS_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct StoredPrefs {
+    #[serde(default)]
+    pub settings_version: u32,
     pub image_max_items: Option<usize>,
     pub recording_retention_days: Option<u32>,
     pub recording_max_items: Option<usize>,
@@ -120,10 +125,11 @@ pub struct StoredPrefs {
 impl Default for StoredPrefs {
     fn default() -> Self {
         Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
             image_max_items: Some(DEFAULT_MAX_ITEMS),
-            recording_retention_days: Some(3),
-            recording_max_items: Some(50),
-            recording_max_mb: 1024,
+            recording_retention_days: Some(DEFAULT_RECORDING_RETENTION_DAYS),
+            recording_max_items: Some(DEFAULT_RECORDING_MAX_ITEMS),
+            recording_max_mb: DEFAULT_RECORDING_MAX_BYTES / (1024 * 1024),
             recording: RecordingPrefs::default(),
             #[cfg(windows)]
             library_dir: None,
@@ -300,6 +306,24 @@ fn now_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn migrate_prefs(p: &mut StoredPrefs) -> bool {
+    if p.settings_version >= CURRENT_SETTINGS_VERSION {
+        return false;
+    }
+    // v1 -> v2: clear legacy persisted annotation color and tighten untouched v1 pool defaults.
+    p.tools.default_annotation_color = 0;
+    if p.image_max_items == Some(500) && p.max_mb == 500 {
+        p.image_max_items = Some(DEFAULT_MAX_ITEMS);
+        p.max_mb = DEFAULT_MAX_BYTES >> 20;
+    }
+    if p.recording_max_items == Some(50) && p.recording_max_mb == 1024 {
+        p.recording_max_items = Some(DEFAULT_RECORDING_MAX_ITEMS);
+        p.recording_max_mb = DEFAULT_RECORDING_MAX_BYTES >> 20;
+    }
+    p.settings_version = CURRENT_SETTINGS_VERSION;
+    true
 }
 
 fn normalize_storage(p: &mut StoredPrefs) {
@@ -480,13 +504,18 @@ pub fn setup(
     let prefs_path = cfg_dir.join("settings.json");
     let bounds_path = cfg_dir.join("window.json");
 
-    let mut prefs: StoredPrefs = std::fs::read(&prefs_path)
-        .ok()
+    let raw_prefs = std::fs::read(&prefs_path).ok();
+    let had_prefs_file = raw_prefs.is_some();
+    let mut prefs: StoredPrefs = raw_prefs
         .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default();
 
+    let migrated = had_prefs_file && migrate_prefs(&mut prefs);
     prefs.tools.normalize();
     normalize_storage(&mut prefs);
+    if migrated {
+        save_prefs(&prefs_path, &prefs);
+    }
     let current_exe = std::env::current_exe().ok();
     let autostart_allowed = current_exe
         .as_deref()
@@ -3047,13 +3076,15 @@ pub async fn set_capture_frame_color(
     color: String,
 ) -> Result<AppSnapshot, String> {
     let normalized = normalize_frame_color(&color)?;
-    #[cfg(target_os = "macos")]
-    ctx.platform.set_pin_theme(&normalized);
     {
         let mut guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.capture_frame_color = normalized;
+        guard.capture_frame_color = normalized.clone();
+        guard.tools.default_annotation_color = 0;
+        guard.tools.normalize();
         save_prefs(&ctx.prefs_path, &guard);
     }
+    #[cfg(target_os = "macos")]
+    ctx.platform.set_pin_theme(&normalized);
     make_snapshot(&app, &ctx).await
 }
 
@@ -3145,7 +3176,7 @@ mod tests {
     fn legacy_storage_defaults_and_normalization() {
         let mut p: StoredPrefs =
             serde_json::from_str(r#"{"retention_days":null,"max_mb":600}"#).unwrap();
-        assert_eq!(p.image_max_items, Some(500));
+        assert_eq!(p.image_max_items, Some(DEFAULT_MAX_ITEMS));
         assert_eq!(p.recording, RecordingPrefs::default());
         assert_eq!(
             retention_policy_from(&p).recordings,
@@ -3159,6 +3190,35 @@ mod tests {
         assert_eq!(p.max_mb, 600);
         assert_eq!(p.recording.fps, GIF_FPS);
         assert_eq!(p.recording_max_items, None);
+    }
+    #[test]
+    fn migrate_v1_defaults_and_clear_stuck_color() {
+        let mut old: StoredPrefs = serde_json::from_str(
+            r#"{"image_max_items":500,"max_mb":500,"recording_max_items":50,"recording_max_mb":1024,"default_annotation_color":5}"#,
+        )
+        .unwrap();
+        old.settings_version = 0;
+        assert!(migrate_prefs(&mut old));
+        assert_eq!(old.settings_version, CURRENT_SETTINGS_VERSION);
+        assert_eq!(old.tools.default_annotation_color, 0);
+        assert_eq!(old.image_max_items, Some(200));
+        assert_eq!(old.max_mb, 200);
+        assert_eq!(old.recording_max_items, Some(20));
+        assert_eq!(old.recording_max_mb, 500);
+        assert!(!migrate_prefs(&mut old));
+
+        // Explicit custom values in v1 are preserved, while stuck dark annotation color is cleared.
+        let mut custom: StoredPrefs = serde_json::from_str(
+            r#"{"image_max_items":1000,"max_mb":1024,"recording_max_items":50,"recording_max_mb":2048,"default_annotation_color":5}"#,
+        )
+        .unwrap();
+        custom.settings_version = 0;
+        assert!(migrate_prefs(&mut custom));
+        assert_eq!(custom.tools.default_annotation_color, 0);
+        assert_eq!(custom.image_max_items, Some(1000));
+        assert_eq!(custom.max_mb, 1024);
+        assert_eq!(custom.recording_max_items, Some(50));
+        assert_eq!(custom.recording_max_mb, 2048);
     }
     #[test]
     fn capture_defaults_round_trip_without_changing_legacy_settings() {
@@ -3175,7 +3235,7 @@ mod tests {
         let saved = serde_json::to_value(prefs).unwrap();
         assert_eq!(saved["capture_frame_color"], "#123456");
         assert_eq!(saved["default_redact_strength"], 0.15);
-        assert_eq!(saved["default_annotation_color"], 5);
+        assert_eq!(saved["default_annotation_color"], 0);
         assert!(saved.get("tools").is_none());
     }
     #[test]

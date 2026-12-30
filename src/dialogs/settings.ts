@@ -517,13 +517,14 @@ export function createSettingsDialog(
 
   const imgDaysSelect = el("select");
   const optImgDays1 = el("option"); optImgDays1.value = "1";
+  const optImgDays3 = el("option"); optImgDays3.value = "3";
   const optImgDays7 = el("option"); optImgDays7.value = "7";
   const optImgDays30 = el("option"); optImgDays30.value = "30";
   const optImgDaysNever = el("option"); optImgDaysNever.value = "0";
-  imgDaysSelect.append(optImgDays1, optImgDays7, optImgDays30, optImgDaysNever);
+  imgDaysSelect.append(optImgDays1, optImgDays3, optImgDays7, optImgDays30, optImgDaysNever);
 
   const imgItemsSelect = el("select");
-  const imgItemOptions = [100, 300, 500, 1000, 0].map((v) => {
+  const imgItemOptions = [50, 100, 200, 500, 1000, 0].map((v) => {
     const opt = el("option");
     opt.value = String(v);
     imgItemsSelect.append(opt);
@@ -531,7 +532,7 @@ export function createSettingsDialog(
   });
 
   const imgBytesSelect = el("select");
-  for (const mb of [200, 500, 1024, 2048]) {
+  for (const mb of [100, 200, 500, 1024, 2048]) {
     const opt = el("option", "", mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`);
     opt.value = String(mb);
     imgBytesSelect.append(opt);
@@ -546,7 +547,7 @@ export function createSettingsDialog(
   recDaysSelect.append(optRecDays1, optRecDays3, optRecDays7, optRecDays30, optRecDaysNever);
 
   const recItemsSelect = el("select");
-  const recItemOptions = [20, 50, 100, 200, 0].map((v) => {
+  const recItemOptions = [10, 20, 50, 100, 200, 0].map((v) => {
     const opt = el("option");
     opt.value = String(v);
     recItemsSelect.append(opt);
@@ -554,7 +555,7 @@ export function createSettingsDialog(
   });
 
   const recBytesSelect = el("select");
-  for (const mb of [500, 1024, 2048, 5120]) {
+  for (const mb of [250, 500, 1024, 2048, 5120]) {
     const opt = el("option", "", mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`);
     opt.value = String(mb);
     recBytesSelect.append(opt);
@@ -573,11 +574,11 @@ export function createSettingsDialog(
     const policy = lastBackend?.retention_policy ?? lastLibrary?.retention_policy;
     if (policy) {
       setSelectNumeric(imgDaysSelect, policy.images.days ?? 0, "7");
-      setSelectNumeric(imgItemsSelect, policy.images.max_items ?? 0, "500");
-      setSelectNumeric(imgBytesSelect, Math.round(policy.images.max_bytes / MIB), "500");
+      setSelectNumeric(imgItemsSelect, policy.images.max_items ?? 0, "200");
+      setSelectNumeric(imgBytesSelect, Math.round(policy.images.max_bytes / MIB), "200");
       setSelectNumeric(recDaysSelect, policy.recordings.days ?? 0, "3");
-      setSelectNumeric(recItemsSelect, policy.recordings.max_items ?? 0, "50");
-      setSelectNumeric(recBytesSelect, Math.round(policy.recordings.max_bytes / MIB), "1024");
+      setSelectNumeric(recItemsSelect, policy.recordings.max_items ?? 0, "20");
+      setSelectNumeric(recBytesSelect, Math.round(policy.recordings.max_bytes / MIB), "500");
     }
 
     if (lastLibrary && policy) {
@@ -1549,6 +1550,7 @@ export function createSettingsDialog(
     imgDaysLabel.textContent = t("retentionDays");
     imgDaysDesc.textContent = t("retentionImagesDesc");
     optImgDays1.textContent = t("days1");
+    optImgDays3.textContent = t("days3");
     optImgDays7.textContent = t("days7");
     optImgDays30.textContent = t("days30");
     optImgDaysNever.textContent = t("daysNever");
