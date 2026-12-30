@@ -80,12 +80,12 @@ static void testHover(SNOverlay *view) {
 }
 
 static void testRedaction(SNOverlay *view) {
-    assert(mosaicBlockForStrength(.15) == 9 && mosaicBlockForStrength(.32) == 13 &&
-           mosaicBlockForStrength(1) == 24);
-    assert(frostedSigmaForStrength(.15) >= 3.9 && frostedSigmaForStrength(.15) <= 4.1);
-    assert(frostedSigmaForStrength(.32) >= 6.5 && frostedSigmaForStrength(.32) <= 7.8);
+    assert(mosaicBlockForStrength(.15) == 4 && mosaicBlockForStrength(.32) == 7 &&
+           mosaicBlockForStrength(1) == 20);
+    assert(frostedSigmaForStrength(.15) >= 2.4 && frostedSigmaForStrength(.15) <= 2.6);
+    assert(frostedSigmaForStrength(.32) >= 5.5 && frostedSigmaForStrength(.32) <= 6.2);
     assert(frostedSigmaForStrength(.68) > frostedSigmaForStrength(.32) &&
-           frostedSigmaForStrength(1.0) >= 23.5);
+           frostedSigmaForStrength(1.0) >= 21.5);
     SNCaptureSession *s = view.capture;
     s.selection = view.screen;
     s.mosaicStyle = SNRedactFrosted;
@@ -121,7 +121,8 @@ static void testRedaction(SNOverlay *view) {
     for (size_t i = 3; i < preview.length; i += 4)
         p[i] = 255;
     assert([preview isEqualToData:baked]);
-    assert(p[0] < 32 && p[preview.length - 4] > 235);
+    // Pure seamless Gaussian blur: uniform black stays pure 0, uniform white stays pure 255 (no gray fog/veil).
+    assert(p[0] <= 1 && p[preview.length - 4] >= 254);
     assert(p[120 * 480 * 4] > 80 && p[120 * 480 * 4] < 210);
     // Screen-locked frosted redaction must stay byte-identical across different box origins/sizes (zero flicker & zero seam).
     SNAnnotation *subAnn = [SNAnnotation new];

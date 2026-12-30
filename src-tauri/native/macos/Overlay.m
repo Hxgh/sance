@@ -61,8 +61,8 @@ typedef NS_ENUM(NSInteger, SNTool) {
 };
 
 typedef NS_ENUM(NSInteger, SNRedactStyle) {
-    SNRedactMosaic = 0,  // Quantized + dithered coarse mosaic (anti-Depix)
-    SNRedactFrosted = 1, // Quantized grid + clamped Gaussian blur + veil
+    SNRedactMosaic = 0,  // Clean screen-locked pixel mosaic
+    SNRedactFrosted = 1, // Native-resolution clamped CoreImage Gaussian blur
     SNRedactSolid = 2,   // Irreversible opaque fill
 };
 
@@ -112,26 +112,14 @@ static CGFloat strengthFraction(CGFloat strength) {
 }
 static CGFloat mosaicBlockForStrength(CGFloat strength) {
     CGFloat t = strengthFraction(strength);
-    return round(9 + 15 * pow(t, 0.85));
+    return round(4.0 + 16.0 * pow(t, 0.95));
 }
 static CGFloat frostedSigmaForStrength(CGFloat strength) {
     CGFloat t = strengthFraction(strength);
-    return 4.0 + 20.0 * pow(t, 1.15);
+    return 2.5 + 19.5 * pow(t, 1.1);
 }
 static CGFloat mosaicBrushRadiusForStrength(CGFloat strength) {
     return round(14 + 22 * strengthFraction(strength));
-}
-
-static uint32_t mixHash(int64_t a, int64_t b, uint32_t salt) {
-    uint32_t x = (uint32_t)(a * 374761393LL) ^ (uint32_t)(b * 668265263LL) ^ (salt * 2246822519U);
-    x = (x ^ (x >> 13)) * 1274126177U;
-    return x ^ (x >> 16);
-}
-
-static uint8_t quantizeAndDither(double channel, uint32_t hash) {
-    // Shared luminance jitter keeps neutral surfaces neutral while breaking exact average inversion.
-    int q = (int)lround(channel / 8) * 8;
-    return (uint8_t)clamp(q + (int)(hash % 5) - 2, 0, 255);
 }
 
 static NSDictionary *pillAttrs(BOOL mono, CGFloat size, NSColor *color) {
@@ -973,13 +961,10 @@ void SNRefreshOverlays(SNCaptureSession *s) {
     }
 }
 
-// Average the physical pixels in each cell, including cells straddling a
-// display boundary. Clamps out-of-screen padding cells to the nearest display edge
-// so blurred borders never pull in artificial gray.
-static void sampleCell(SNCaptureSession *session, CGRect cell, uint32_t hash, BOOL dither,
-                       uint8_t *rgba) {
+// Average the physical pixels cleanly in each mosaic tile, including tiles straddling a
+// display boundary. Clamps out-of-screen cells to the nearest display edge.
+static void sampleCell(SNCaptureSession *session, CGRect cell, uint8_t *rgba) {
     uint64_t sum[3] = {0}, count = 0;
-    int minLuma = 255, maxLuma = 0;
     for (NSPanel *panel in session.panels) {
         SNOverlay *v = overlayForPanel(panel);
         CGRect r = CGRectIntersection(cell, v.screen);
@@ -998,9 +983,6 @@ static void sampleCell(SNCaptureSession *session, CGRect cell, uint32_t hash, BO
                 sum[0] += p[2];
                 sum[1] += p[1];
                 sum[2] += p[0];
-                int luma = (54 * p[2] + 183 * p[1] + 19 * p[0]) >> 8;
-                if (luma < minLuma) minLuma = luma;
-                if (luma > maxLuma) maxLuma = luma;
                 count++;
             }
         }
@@ -1032,10 +1014,9 @@ static void sampleCell(SNCaptureSession *session, CGRect cell, uint32_t hash, BO
             return;
         }
     }
-    BOOL textured = dither && count > 0 && (maxLuma - minLuma) >= 12;
     for (int c = 0; c < 3; c++) {
         double avg = count ? (double)sum[c] / count : 128;
-        rgba[c] = textured ? quantizeAndDither(avg, hash) : (uint8_t)clamp(lround(avg), 0, 255);
+        rgba[c] = (uint8_t)clamp(lround(avg), 0, 255);
     }
     rgba[3] = 255;
 }
@@ -1083,76 +1064,28 @@ static NSBezierPath *redactClipPath(SNAnnotation *ann, CGPoint origin) {
     return path;
 }
 
-// Screen-locked padded CoreImage Gaussian blur so dragging never flickers and overlapping
-// frosted regions merge seamlessly with zero boundary seam.
-static NSData *frostedPixels(NSData *grid, CGSize totalCells, NSInteger padCells, CGFloat cellPt,
-                             CGFloat scale, size_t width, size_t height, int64_t screenPxX0,
-                             int64_t screenPxY0, CGFloat sigmaPt, CGFloat t, uint32_t salt,
-                             CGColorSpaceRef space) {
-    static CIContext *context;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        context = [CIContext contextWithOptions:@{ kCIContextCacheIntermediates : @NO }];
-    });
-    CIImage *input = [CIImage imageWithBitmapData:grid bytesPerRow:(size_t)totalCells.width * 4
-                                           size:totalCells format:kCIFormatRGBA8 colorSpace:space];
-    CGFloat radius = MAX(1.5, sigmaPt / MAX(1.0, cellPt));
-    CIImage *blur = [input.imageByClampingToExtent imageByApplyingFilter:@"CIGaussianBlur"
-        withInputParameters:@{ kCIInputRadiusKey : @(radius) }];
-    CGFloat pxPerCell = cellPt * scale;
-    CGAffineTransform xform = CGAffineTransformMakeScale(pxPerCell, pxPerCell);
-    CGRect crop = CGRectMake(padCells * pxPerCell, padCells * pxPerCell, width, height);
-    CIImage *output = [[blur imageByApplyingTransform:xform] imageByCroppingToRect:crop];
-    if (!context || !output)
-        return nil;
-    NSMutableData *data = [NSMutableData dataWithLength:width * height * 4];
-    [context render:output toBitmap:data.mutableBytes rowBytes:width * 4 bounds:crop
-             format:kCIFormatRGBA8 colorSpace:space];
-
-    // Luminous translucent frosted-glass veil (subtle glass lift on dark UI, airy frost on
-    // light UI) + screen-locked micro-grain so dragging never shimmers.
-    double darkVeil = 0.07 + 0.04 * t;
-    double lightVeil = 0.14 + 0.08 * t;
-    uint8_t *p = data.mutableBytes;
-    for (size_t y = 0; y < height; y++) {
-        int64_t sy = screenPxY0 + (int64_t)y;
-        for (size_t x = 0; x < width; x++, p += 4) {
-            double luma = (54 * p[0] + 183 * p[1] + 19 * p[2]) / 256.0;
-            double u = clamp(luma / 255.0, 0.0, 1.0);
-            double smooth = u * u * (3.0 - 2.0 * u);
-            double veil = darkVeil + (lightVeil - darkVeil) * smooth;
-            double target = 228.0 + 24.0 * smooth;
-            double edgeFade = clamp(MIN(luma, 255.0 - luma) / 20.0, 0.0, 1.0);
-            uint32_t h = mixHash(screenPxX0 + (int64_t)x, sy, salt);
-            double grain = ((int)(h % 5) - 2) * edgeFade;
-            for (int c = 0; c < 3; c++) {
-                double v = p[c] + (target - p[c]) * veil + grain;
-                p[c] = (uint8_t)clamp(lround(v), 0, 255);
-            }
-            p[3] = 255;
-        }
-    }
-    return data;
-}
-
-static NSImage *buildRedaction(SNCaptureSession *session, SNAnnotation *ann, CGRect bounds) {
-    BOOL frost = ann.redactStyle == SNRedactFrosted;
-    CGFloat t = strengthFraction(ann.redactStrength);
-    CGFloat cell = frost ? 2.0 : mosaicBlockForStrength(ann.redactStrength);
-    NSInteger gx0 = (NSInteger)floor(CGRectGetMinX(bounds) / cell);
-    NSInteger gy0 = (NSInteger)floor(CGRectGetMinY(bounds) / cell);
-    NSInteger gx1 = (NSInteger)ceil(CGRectGetMaxX(bounds) / cell);
-    NSInteger gy1 = (NSInteger)ceil(CGRectGetMaxY(bounds) / cell);
-    size_t innerCols = (size_t)MAX(1, gx1 - gx0);
-    size_t innerRows = (size_t)MAX(1, gy1 - gy0);
-    CGRect drawRect = CGRectMake(gx0 * cell, gy0 * cell, innerCols * cell, innerRows * cell);
-
-    CGFloat scale = 1;
+// Native-resolution, screen-locked, 3-sigma padded CoreImage Gaussian blur (clean Snipaste-style
+// optical blur with zero veil, zero grain, zero drag flicker, and zero seam on overlapping regions).
+static NSImage *buildGaussianBlur(SNCaptureSession *session, SNAnnotation *ann, CGRect bounds) {
+    CGFloat scale = 1.0;
+    SNOverlay *singlePanel = nil;
+    NSInteger panelHits = 0;
     for (NSPanel *panel in session.panels) {
         SNOverlay *v = overlayForPanel(panel);
-        if (CGRectIntersectsRect(v.screen, bounds))
+        if (CGRectIntersectsRect(v.screen, bounds) && v.screen.size.width > 0 && v.screen.size.height > 0) {
             scale = MAX(scale, v.pixels.width / v.screen.size.width);
+            singlePanel = v;
+            panelHits++;
+        }
     }
+
+    NSInteger px0 = (NSInteger)floor(CGRectGetMinX(bounds) * scale);
+    NSInteger py0 = (NSInteger)floor(CGRectGetMinY(bounds) * scale);
+    NSInteger px1 = (NSInteger)ceil(CGRectGetMaxX(bounds) * scale);
+    NSInteger py1 = (NSInteger)ceil(CGRectGetMaxY(bounds) * scale);
+    size_t w = (size_t)MAX(1, px1 - px0);
+    size_t h = (size_t)MAX(1, py1 - py0);
+    CGRect drawRect = CGRectMake(px0 / scale, py0 / scale, w / scale, h / scale);
 
     if (ann.cachedRedaction && CGRectEqualToRect(ann.cachedDrawRect, drawRect) && ann.cachedScale == scale)
         return ann.cachedRedaction;
@@ -1160,40 +1093,157 @@ static NSImage *buildRedaction(SNCaptureSession *session, SNAnnotation *ann, CGR
     ann.cachedScale = scale;
 
     CGFloat sigmaPt = frostedSigmaForStrength(ann.redactStrength);
-    NSInteger padCells = frost ? (NSInteger)ceil(sigmaPt * 2.0 / cell) : 0;
-    size_t cols = innerCols + (size_t)(padCells * 2);
-    size_t rows = innerRows + (size_t)(padCells * 2);
-    size_t w = MAX(1, (size_t)lround(drawRect.size.width * scale));
-    size_t h = MAX(1, (size_t)lround(drawRect.size.height * scale));
-    if (w > 134217728 / h || cols > 16384 || rows > 16384)
+    CGFloat sigmaPx = MAX(1.0, sigmaPt * scale);
+    NSInteger padPx = (NSInteger)ceil(sigmaPx * 3.0);
+    size_t totW = w + (size_t)(padPx * 2);
+    size_t totH = h + (size_t)(padPx * 2);
+    if (totW > 16384 || totH > 16384 || totW > 134217728 / totH)
+        return nil;
+
+    NSMutableData *padded = [NSMutableData dataWithLength:totW * totH * 4];
+    uint32_t *dst = (uint32_t *)padded.mutableBytes;
+
+    BOOL fastSingle =
+        (panelHits == 1 && singlePanel && singlePanel.data.length >= 4 &&
+         fabs(singlePanel.pixels.width / singlePanel.screen.size.width - scale) < 1e-3 &&
+         fabs(singlePanel.pixels.height / singlePanel.screen.size.height - scale) < 1e-3);
+
+    if (fastSingle) {
+        NSInteger vPx0 = (NSInteger)llround(singlePanel.screen.origin.x * scale);
+        NSInteger vPy0 = (NSInteger)llround(singlePanel.screen.origin.y * scale);
+        NSInteger vW = (NSInteger)singlePanel.pixels.width;
+        NSInteger vH = (NSInteger)singlePanel.pixels.height;
+        const uint32_t *src = (const uint32_t *)singlePanel.data.bytes;
+        NSInteger reqX0 = px0 - padPx - vPx0;
+        NSInteger reqY0 = py0 - padPx - vPy0;
+        for (size_t ry = 0; ry < totH; ry++) {
+            NSInteger sy = MAX(0, MIN(vH - 1, reqY0 + (NSInteger)ry));
+            const uint32_t *srcRow = src + sy * vW;
+            uint32_t *dstRow = dst + ry * totW;
+            NSInteger leftPad = MAX(0, MIN((NSInteger)totW, -reqX0));
+            uint32_t firstPx = srcRow[0] | 0xFF000000U;
+            for (NSInteger i = 0; i < leftPad; i++)
+                dstRow[i] = firstPx;
+            NSInteger copyStart = leftPad;
+            NSInteger copyEnd = MAX(copyStart, MIN((NSInteger)totW, vW - reqX0));
+            NSInteger srcX0 = reqX0 + copyStart;
+            for (NSInteger i = copyStart; i < copyEnd; i++)
+                dstRow[i] = srcRow[srcX0 + (i - copyStart)] | 0xFF000000U;
+            uint32_t lastPx = srcRow[vW - 1] | 0xFF000000U;
+            for (NSInteger i = copyEnd; i < (NSInteger)totW; i++)
+                dstRow[i] = lastPx;
+        }
+    } else {
+        for (size_t ry = 0; ry < totH; ry++) {
+            CGFloat gy = (py0 - padPx + (NSInteger)ry + 0.5) / scale;
+            uint32_t *dstRow = dst + ry * totW;
+            for (size_t rx = 0; rx < totW; rx++) {
+                CGFloat gx = (px0 - padPx + (NSInteger)rx + 0.5) / scale;
+                SNOverlay *best = nil;
+                CGFloat bestDist = CGFLOAT_MAX;
+                for (NSPanel *panel in session.panels) {
+                    SNOverlay *v = overlayForPanel(panel);
+                    if (v.data.length < 4 || v.pixels.width <= 0 || v.pixels.height <= 0)
+                        continue;
+                    CGFloat cx = clamp(gx, CGRectGetMinX(v.screen), CGRectGetMaxX(v.screen));
+                    CGFloat cy = clamp(gy, CGRectGetMinY(v.screen), CGRectGetMaxY(v.screen));
+                    CGFloat d = hypot(gx - cx, gy - cy);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        best = v;
+                        if (d == 0.0)
+                            break;
+                    }
+                }
+                if (best) {
+                    NSInteger sx = (NSInteger)clamp(
+                        floor((gx - best.screen.origin.x) * best.pixels.width / best.screen.size.width),
+                        0, best.pixels.width - 1);
+                    NSInteger sy = (NSInteger)clamp(
+                        floor((gy - best.screen.origin.y) * best.pixels.height / best.screen.size.height),
+                        0, best.pixels.height - 1);
+                    const uint32_t *src = (const uint32_t *)best.data.bytes;
+                    dstRow[rx] = src[sy * (NSInteger)best.pixels.width + sx] | 0xFF000000U;
+                } else {
+                    dstRow[rx] = 0xFF808080U;
+                }
+            }
+        }
+    }
+
+    static CIContext *context;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        context = [CIContext contextWithOptions:@{ kCIContextCacheIntermediates : @NO }];
+    });
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CIImage *input = [CIImage imageWithBitmapData:padded
+                                      bytesPerRow:totW * 4
+                                             size:CGSizeMake(totW, totH)
+                                           format:kCIFormatBGRA8
+                                       colorSpace:space];
+    CIImage *blur = [input.imageByClampingToExtent
+        imageByApplyingFilter:@"CIGaussianBlur"
+          withInputParameters:@{ kCIInputRadiusKey : @(sigmaPx) }];
+    if (!context || !blur) {
+        CGColorSpaceRelease(space);
+        return nil;
+    }
+    NSMutableData *outPixels = [NSMutableData dataWithLength:w * h * 4];
+    [context render:blur
+           toBitmap:outPixels.mutableBytes
+           rowBytes:w * 4
+             bounds:CGRectMake(padPx, padPx, w, h)
+             format:kCIFormatBGRA8
+         colorSpace:space];
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)outPixels);
+    CGImageRef cg = CGImageCreate(w, h, 8, 32, w * 4, space,
+                                  (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst),
+                                  provider, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(space);
+    CGDataProviderRelease(provider);
+    if (!cg)
+        return nil;
+    NSImage *image = [[NSImage alloc] initWithCGImage:cg size:drawRect.size];
+    CGImageRelease(cg);
+    return image;
+}
+
+static NSImage *buildRedaction(SNCaptureSession *session, SNAnnotation *ann, CGRect bounds) {
+    if (ann.redactStyle == SNRedactFrosted)
+        return buildGaussianBlur(session, ann, bounds);
+
+    CGFloat cell = mosaicBlockForStrength(ann.redactStrength);
+    NSInteger gx0 = (NSInteger)floor(CGRectGetMinX(bounds) / cell);
+    NSInteger gy0 = (NSInteger)floor(CGRectGetMinY(bounds) / cell);
+    NSInteger gx1 = (NSInteger)ceil(CGRectGetMaxX(bounds) / cell);
+    NSInteger gy1 = (NSInteger)ceil(CGRectGetMaxY(bounds) / cell);
+    size_t cols = (size_t)MAX(1, gx1 - gx0);
+    size_t rows = (size_t)MAX(1, gy1 - gy0);
+    CGRect drawRect = CGRectMake(gx0 * cell, gy0 * cell, cols * cell, rows * cell);
+
+    if (ann.cachedRedaction && CGRectEqualToRect(ann.cachedDrawRect, drawRect) && ann.cachedScale == cell)
+        return ann.cachedRedaction;
+    ann.cachedDrawRect = drawRect;
+    ann.cachedScale = cell;
+
+    if (cols > 16384 || rows > 16384 || cols > 134217728 / rows)
         return nil;
 
     NSMutableData *grid = [NSMutableData dataWithLength:cols * rows * 4];
-    uint32_t salt = (uint32_t)session.session ^ 0xA511E9B3U;
     for (size_t y = 0; y < rows; y++) {
-        NSInteger gy = gy0 - padCells + (NSInteger)y;
+        NSInteger gy = gy0 + (NSInteger)y;
         for (size_t x = 0; x < cols; x++) {
-            NSInteger gx = gx0 - padCells + (NSInteger)x;
+            NSInteger gx = gx0 + (NSInteger)x;
             CGRect r = CGRectMake(gx * cell, gy * cell, cell, cell);
-            sampleCell(session, r, mixHash(gx, gy, salt), !frost,
-                       (uint8_t *)grid.mutableBytes + (y * cols + x) * 4);
+            sampleCell(session, r, (uint8_t *)grid.mutableBytes + (y * cols + x) * 4);
         }
     }
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    int64_t screenPxX0 = (int64_t)llround(drawRect.origin.x * scale);
-    int64_t screenPxY0 = (int64_t)llround(drawRect.origin.y * scale);
-    NSData *pixels = frost ? frostedPixels(grid, CGSizeMake(cols, rows), padCells, cell, scale, w, h,
-                                           screenPxX0, screenPxY0, sigmaPt, t, salt, space)
-                           : nil;
-    if (!pixels) {
-        // Rendering failure (or mosaic mode) uses the exact screen-locked lattice.
-        pixels = grid;
-        w = cols;
-        h = rows;
-    }
-    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pixels);
-    CGImageRef cg = CGImageCreate(w, h, 8, 32, w * 4, space, (CGBitmapInfo)kCGImageAlphaNoneSkipLast,
-                                  provider, NULL, false, kCGRenderingIntentDefault);
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)grid);
+    CGImageRef cg = CGImageCreate(cols, rows, 8, 32, cols * 4, space,
+                                  (CGBitmapInfo)kCGImageAlphaNoneSkipLast, provider, NULL, false,
+                                  kCGRenderingIntentDefault);
     CGColorSpaceRelease(space);
     CGDataProviderRelease(provider);
     if (!cg)
@@ -1259,7 +1309,8 @@ static void drawRedaction(SNAnnotation *ann, SNCaptureSession *session, CGPoint 
     [redactClipPath(ann, origin) addClip];
     CGRect dst = CGRectOffset(ann.cachedDrawRect, -origin.x, -origin.y);
     if (ann.cachedRedaction) {
-        NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationNone;
+        NSGraphicsContext.currentContext.imageInterpolation =
+            ann.redactStyle == SNRedactMosaic ? NSImageInterpolationNone : NSImageInterpolationHigh;
         [ann.cachedRedaction drawInRect:dst fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
                                 fraction:1.0 respectFlipped:YES hints:nil];
     } else {
