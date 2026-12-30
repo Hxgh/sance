@@ -1,7 +1,7 @@
-import { describeUpdateTrigger, formatShortcutParts } from "../kit/panel";
+import { describeUpdateTrigger } from "../kit/panel";
 import type { Translator } from "../app/i18n";
 import type { UpdateState } from "../model/types";
-import { brandMark, el, ICONS, svgIcon } from "../ui/dom";
+import { brandMark, el, svgIcon } from "../ui/dom";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -9,28 +9,21 @@ export interface TopbarView {
   root: HTMLElement;
   winControls: HTMLElement;
   setTranslator: (t: Translator) => void;
-  setCaptureShortcut: (shortcut: string | null | undefined) => void;
   renderUpdate: (u: UpdateState) => void;
 }
 
 export function createTopbar(
   initialT: Translator,
   handlers: {
-    onCapture: () => void;
     onOpenSettings: () => void;
     onOpenUpdate: () => void;
   },
 ): TopbarView {
   let t = initialT;
-  let captureKey = "";
 
   const titleEl = el("strong", "", t("appName"));
   const brand = el("div", "kit-brand", brandMark(), titleEl);
   brand.setAttribute("data-tauri-drag-region", "");
-
-  const captureBtn = el("button", "kit-icon-btn ghost", svgIcon([...ICONS.capture]));
-  captureBtn.type = "button";
-  captureBtn.onclick = handlers.onCapture;
 
   const updateIcon = svgIcon(["M12 17V3", "m6 11 6 6 6-6", "M19 21H5"]);
   const ringSvg = document.createElementNS(SVG_NS, "svg");
@@ -75,7 +68,7 @@ export function createTopbar(
   settingsBtn.append(settingsSvg);
   settingsBtn.onclick = handlers.onOpenSettings;
 
-  const toolbar = el("div", "kit-toolbar", captureBtn, updateBtn, settingsBtn);
+  const toolbar = el("div", "kit-toolbar", updateBtn, settingsBtn);
   toolbar.setAttribute("data-tauri-drag-region", "");
 
   const minBtn = el("button", "kit-win-btn", svgIcon(["M1.5 5h7"], "0 0 10 10"));
@@ -98,16 +91,8 @@ export function createTopbar(
   root.id = "topbar";
   root.setAttribute("data-tauri-drag-region", "");
 
-  const applyCaptureLabel = () => {
-    const parts = formatShortcutParts(captureKey);
-    const label = parts.length ? `${t("newCapture")} (${parts.join("")})` : t("newCapture");
-    captureBtn.setAttribute("aria-label", label);
-    captureBtn.title = label;
-  };
-
   const applyLabels = () => {
     titleEl.textContent = t("appName");
-    applyCaptureLabel();
     settingsBtn.setAttribute("aria-label", t("settings"));
     settingsBtn.title = t("settings");
     minBtn.setAttribute("aria-label", t("minimize"));
@@ -125,10 +110,6 @@ export function createTopbar(
     setTranslator: (nextT) => {
       t = nextT;
       applyLabels();
-    },
-    setCaptureShortcut: (shortcut) => {
-      captureKey = shortcut ?? "";
-      applyCaptureLabel();
     },
     renderUpdate: (u) => {
       const trig = describeUpdateTrigger(u);

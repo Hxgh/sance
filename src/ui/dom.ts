@@ -120,6 +120,7 @@ export function svgIcon(paths: string[], viewBox = "0 0 24 24", fill = false): S
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", viewBox);
   svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("fill", "none");
   for (const d of paths) {
     const p = document.createElementNS(SVG_NS, "path");
     p.setAttribute("d", d);

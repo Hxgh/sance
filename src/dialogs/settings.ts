@@ -701,6 +701,14 @@ export function createSettingsDialog(
     recFpsSelect.value = String(valid);
   };
 
+  const populateQualityOptions = (fmt: "mp4" | "gif", selected: RecordingPrefs["quality"]) => {
+    optQualCompact.textContent = fmt === "gif" ? t("recQualityGifCompact") : t("recQualityMp4Compact");
+    optQualStandard.textContent = fmt === "gif" ? t("recQualityGifStandard") : t("recQualityMp4Standard");
+    optQualHigh.textContent = fmt === "gif" ? t("recQualityGifHigh") : t("recQualityMp4High");
+    recQualitySelect.value =
+      selected === "compact" || selected === "high" ? selected : "standard";
+  };
+
   const recFpsRow = el("div", "kit-row", el("div", "", recFpsLabel, recFpsDesc), selectWrap(recFpsSelect));
   const recQualityRow = el(
     "div",
@@ -715,8 +723,7 @@ export function createSettingsDialog(
     const fmt = rec.format === "gif" ? "gif" : "mp4";
     recFormatSelect.value = fmt;
     populateFpsOptions(fmt, lastBackend.supports_60fps, rec.fps);
-    recQualitySelect.value =
-      rec.quality === "compact" || rec.quality === "high" ? rec.quality : "standard";
+    populateQualityOptions(fmt, rec.quality);
     recCursorToggle.checked = Boolean(rec.show_cursor);
     recPostSelect.value = rec.post_action || "open_library";
   };
@@ -725,14 +732,16 @@ export function createSettingsDialog(
     if (!lastBackend) return;
     const fmt = recFormatSelect.value === "gif" ? "gif" : "mp4";
     const supports60 = lastBackend.supports_60fps;
-    if (changedCtrl === recFormatSelect) {
-      populateFpsOptions(fmt, supports60, fmt === "gif" ? 15 : 30);
-    }
-    const fps = Number(recFpsSelect.value) || (fmt === "gif" ? 15 : 30);
     const quality =
       recQualitySelect.value === "compact" || recQualitySelect.value === "high"
         ? recQualitySelect.value
         : "standard";
+    if (changedCtrl === recFormatSelect) {
+      populateFpsOptions(fmt, supports60, fmt === "gif" ? 15 : 30);
+      populateQualityOptions(fmt, quality);
+      syncKitSelects(dialog);
+    }
+    const fps = Number(recFpsSelect.value) || (fmt === "gif" ? 15 : 30);
     const next: RecordingPrefs = {
       format: fmt,
       fps,
@@ -1585,9 +1594,12 @@ export function createSettingsDialog(
     recFpsSelect.setAttribute("aria-label", t("recFps"));
     recQualityLabel.textContent = t("recQuality");
     recQualityDesc.textContent = t("recQualityDesc");
-    optQualCompact.textContent = t("recQualityCompact");
-    optQualStandard.textContent = t("recQualityStandard");
-    optQualHigh.textContent = t("recQualityHigh");
+    populateQualityOptions(
+      recFormatSelect.value === "gif" ? "gif" : "mp4",
+      recQualitySelect.value === "compact" || recQualitySelect.value === "high"
+        ? recQualitySelect.value
+        : "standard",
+    );
     recQualitySelect.setAttribute("aria-label", t("recQuality"));
     recCursorLabel.textContent = t("recShowCursor");
     recCursorDesc.textContent = t("recShowCursorDesc");

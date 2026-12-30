@@ -157,7 +157,6 @@ const syncDocumentMeta = (syncBackend: boolean) => {
   settingsDialog.setTranslator(t);
   updateDialog.setTranslator(t);
   if (backend) {
-    topbar.setCaptureShortcut(backend.shortcuts.capture.active);
     topbar.renderUpdate(backend.update);
     lastLibraryBackendKey = libraryBackendKey(backend);
     libraryView.render(library, backend);
@@ -230,7 +229,6 @@ const renderBackend = () => {
     savePrefs(prefs);
   }
   applyHeaderStyle(prefs.header);
-  topbar.setCaptureShortcut(backend.shortcuts.capture.active);
   topbar.renderUpdate(backend.update);
   const nextLibKey = libraryBackendKey(backend);
   if (nextLibKey !== lastLibraryBackendKey) {
@@ -599,17 +597,6 @@ const libraryView = createLibraryView(t, {
 });
 
 const topbar = createTopbar(t, {
-  onCapture: () => {
-    void api.triggerCapture().catch((err) => {
-      const msg = String(err);
-      if (msg.includes("permission_denied")) {
-        settingsDialog.render(backend, prefs, library);
-        settingsDialog.open("sec-permissions");
-      } else {
-        showMainToast(t("actionFailed", { msg }));
-      }
-    });
-  },
   onOpenSettings: () => {
     settingsDialog.render(backend, prefs, library);
     settingsDialog.open();
