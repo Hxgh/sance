@@ -114,6 +114,10 @@ static CGFloat mosaicBlockForStrength(CGFloat strength) {
     CGFloat t = strengthFraction(strength);
     return round(9 + 15 * pow(t, 0.85));
 }
+static CGFloat frostedSigmaForStrength(CGFloat strength) {
+    CGFloat t = strengthFraction(strength);
+    return 4.0 + 20.0 * pow(t, 1.15);
+}
 static CGFloat mosaicBrushRadiusForStrength(CGFloat strength) {
     return round(14 + 22 * strengthFraction(strength));
 }
@@ -1083,7 +1087,8 @@ static NSBezierPath *redactClipPath(SNAnnotation *ann, CGPoint origin) {
 // frosted regions merge seamlessly with zero boundary seam.
 static NSData *frostedPixels(NSData *grid, CGSize totalCells, NSInteger padCells, CGFloat cellPt,
                              CGFloat scale, size_t width, size_t height, int64_t screenPxX0,
-                             int64_t screenPxY0, CGFloat t, uint32_t salt, CGColorSpaceRef space) {
+                             int64_t screenPxY0, CGFloat sigmaPt, CGFloat t, uint32_t salt,
+                             CGColorSpaceRef space) {
     static CIContext *context;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1091,8 +1096,7 @@ static NSData *frostedPixels(NSData *grid, CGSize totalCells, NSInteger padCells
     });
     CIImage *input = [CIImage imageWithBitmapData:grid bytesPerRow:(size_t)totalCells.width * 4
                                            size:totalCells format:kCIFormatRGBA8 colorSpace:space];
-    CGFloat sigmaPt = 8.0 + 22.0 * pow(t, 0.85);
-    CGFloat radius = MAX(2.0, sigmaPt / MAX(1.0, cellPt));
+    CGFloat radius = MAX(1.5, sigmaPt / MAX(1.0, cellPt));
     CIImage *blur = [input.imageByClampingToExtent imageByApplyingFilter:@"CIGaussianBlur"
         withInputParameters:@{ kCIInputRadiusKey : @(radius) }];
     CGFloat pxPerCell = cellPt * scale;
@@ -1105,9 +1109,10 @@ static NSData *frostedPixels(NSData *grid, CGSize totalCells, NSInteger padCells
     [context render:output toBitmap:data.mutableBytes rowBytes:width * 4 bounds:crop
              format:kCIFormatRGBA8 colorSpace:space];
 
-    // Luminance-adaptive frosted glaze (clean frost white on light UI, deep smoked glass on
-    // dark UI) + screen-locked micro-grain so dragging never shimmers.
-    double glaze = 0.08 + 0.10 * t;
+    // Luminous translucent frosted-glass veil (subtle glass lift on dark UI, airy frost on
+    // light UI) + screen-locked micro-grain so dragging never shimmers.
+    double darkVeil = 0.07 + 0.04 * t;
+    double lightVeil = 0.14 + 0.08 * t;
     uint8_t *p = data.mutableBytes;
     for (size_t y = 0; y < height; y++) {
         int64_t sy = screenPxY0 + (int64_t)y;
@@ -1115,12 +1120,13 @@ static NSData *frostedPixels(NSData *grid, CGSize totalCells, NSInteger padCells
             double luma = (54 * p[0] + 183 * p[1] + 19 * p[2]) / 256.0;
             double u = clamp(luma / 255.0, 0.0, 1.0);
             double smooth = u * u * (3.0 - 2.0 * u);
-            double target = 24.0 + 226.0 * smooth;
+            double veil = darkVeil + (lightVeil - darkVeil) * smooth;
+            double target = 228.0 + 24.0 * smooth;
             double edgeFade = clamp(MIN(luma, 255.0 - luma) / 20.0, 0.0, 1.0);
             uint32_t h = mixHash(screenPxX0 + (int64_t)x, sy, salt);
             double grain = ((int)(h % 5) - 2) * edgeFade;
             for (int c = 0; c < 3; c++) {
-                double v = p[c] + (target - p[c]) * glaze + grain;
+                double v = p[c] + (target - p[c]) * veil + grain;
                 p[c] = (uint8_t)clamp(lround(v), 0, 255);
             }
             p[3] = 255;
@@ -1153,7 +1159,7 @@ static NSImage *buildRedaction(SNCaptureSession *session, SNAnnotation *ann, CGR
     ann.cachedDrawRect = drawRect;
     ann.cachedScale = scale;
 
-    CGFloat sigmaPt = 8.0 + 22.0 * pow(t, 0.85);
+    CGFloat sigmaPt = frostedSigmaForStrength(ann.redactStrength);
     NSInteger padCells = frost ? (NSInteger)ceil(sigmaPt * 2.0 / cell) : 0;
     size_t cols = innerCols + (size_t)(padCells * 2);
     size_t rows = innerRows + (size_t)(padCells * 2);
@@ -1177,7 +1183,7 @@ static NSImage *buildRedaction(SNCaptureSession *session, SNAnnotation *ann, CGR
     int64_t screenPxX0 = (int64_t)llround(drawRect.origin.x * scale);
     int64_t screenPxY0 = (int64_t)llround(drawRect.origin.y * scale);
     NSData *pixels = frost ? frostedPixels(grid, CGSizeMake(cols, rows), padCells, cell, scale, w, h,
-                                           screenPxX0, screenPxY0, t, salt, space)
+                                           screenPxX0, screenPxY0, sigmaPt, t, salt, space)
                            : nil;
     if (!pixels) {
         // Rendering failure (or mosaic mode) uses the exact screen-locked lattice.
@@ -2599,10 +2605,11 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
                     NSRectFill(NSMakeRect(round(x + 58 + kBarGap / 2), subY + 7, 1, kSubH - 14));
                 } else if (s.activeTool == SNToolMosaic) {
                     NSString *pct = [NSString stringWithFormat:@"%ld%%", (long)lround(s.redactStrength * 100.0)];
-                    NSDictionary *pctAttrs = pillAttrs(YES, 10.5, [NSColor colorWithWhite:1.0 alpha:0.84]);
-                    CGFloat pctW = MAX(28.0, ceil([pct sizeWithAttributes:pctAttrs].width) + 6.0);
+                    NSDictionary *pctAttrs = pillAttrs(YES, 10.5, [NSColor colorWithWhite:1.0 alpha:0.86]);
+                    // Fixed width sized for "100%" so the readout never truncates to "3..." or jitters while dragging.
+                    CGFloat pctW = MAX(38.0, ceil([@"100%" sizeWithAttributes:pctAttrs].width) + 8.0);
                     CGFloat trackW = 64.0;
-                    CGFloat rightW = (s.mosaicStyle == SNRedactSolid) ? (3 * 22.0) : (6.0 + trackW + 4.0 + pctW);
+                    CGFloat rightW = (s.mosaicStyle == SNRedactSolid) ? (3 * 22.0) : (6.0 + trackW + 6.0 + pctW);
                     CGFloat subW = kBarPad * 2 + 3 * kBarCell + kBarGap + 2 * kBarCell + kBarGap + rightW;
                     CGFloat subX = clamp(NSMinX(self.bar), NSMinX(work), NSMaxX(work) - subW);
                     self.subBar = CGRectMake(subX, subY, subW, kSubH);
@@ -2681,7 +2688,10 @@ static void drawAnnotation(SNAnnotation *ann, SNCaptureSession *session, CGPoint
                         CGFloat kx = tx + trackW * norm;
                         [NSColor.whiteColor setFill];
                         [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(kx - 5, cy - 5, 10, 10)] fill];
-                        drawText(pct, CGRectMake(tx + trackW + 4.0, subY, pctW, kSubH), pctAttrs);
+                        CGSize pctSz = [pct sizeWithAttributes:pctAttrs];
+                        [pct drawInRect:NSMakeRect(tx + trackW + 6.0, subY + (kSubH - pctSz.height) / 2.0,
+                                                   pctW, pctSz.height + 2.0)
+                            withAttributes:pctAttrs];
                     }
                 } else {
                     CGFloat subW = kBarPad * 2 + 3 * 22 + kBarGap + 6 * 22;

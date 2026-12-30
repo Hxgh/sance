@@ -82,6 +82,10 @@ static void testHover(SNOverlay *view) {
 static void testRedaction(SNOverlay *view) {
     assert(mosaicBlockForStrength(.15) == 9 && mosaicBlockForStrength(.32) == 13 &&
            mosaicBlockForStrength(1) == 24);
+    assert(frostedSigmaForStrength(.15) >= 3.9 && frostedSigmaForStrength(.15) <= 4.1);
+    assert(frostedSigmaForStrength(.32) >= 6.5 && frostedSigmaForStrength(.32) <= 7.8);
+    assert(frostedSigmaForStrength(.68) > frostedSigmaForStrength(.32) &&
+           frostedSigmaForStrength(1.0) >= 23.5);
     SNCaptureSession *s = view.capture;
     s.selection = view.screen;
     s.mosaicStyle = SNRedactFrosted;
