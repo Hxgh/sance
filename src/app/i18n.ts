@@ -328,7 +328,7 @@ export const messages = {
     upToDate: "已是最新版本",
     viewUpdate: "查看更新",
     availableHead: "发现新版本",
-    availableAction: "下载更新",
+    availableAction: "立即更新并重启",
     downloadingHead: "正在下载更新",
     pausedHead: "下载已暂停",
     pause: "暂停",
@@ -675,7 +675,7 @@ export const messages = {
     upToDate: "Up to date",
     viewUpdate: "View update",
     availableHead: "Update available",
-    availableAction: "Download",
+    availableAction: "Update & restart",
     downloadingHead: "Downloading update",
     pausedHead: "Download paused",
     pause: "Pause",
@@ -704,9 +704,9 @@ export type MessageKey = keyof (typeof messages)["zh-CN"];
 export type Translator = (key: MessageKey, vars?: Record<string, string | number>) => string;
 
 export function createTranslator(langPref: string): { locale: AppLocale; t: Translator } {
-  const system = typeof navigator !== "undefined" ? [...(navigator.languages ?? [navigator.language])] : ["zh-CN"];
-  const locale = resolveLocale(langPref, system, SUPPORTED_LOCALES, "zh-CN") as AppLocale;
-  const raw = translator(messages, langPref, system, "zh-CN");
+  const system = typeof navigator !== "undefined" ? [...(navigator.languages ?? [navigator.language])] : ["en"];
+  const locale = resolveLocale(langPref, system, SUPPORTED_LOCALES, "en") as AppLocale;
+  const raw = translator(messages, langPref, system, "en");
   return {
     locale,
     t: (key, vars) => (vars ? interpolate(raw(key), vars) : raw(key)),

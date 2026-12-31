@@ -3,6 +3,7 @@ import {
   formatBytes,
   formatShortDate,
   formatUpdateProgress,
+  formatUpdateTrustLine,
   formatVersionTransition,
   renderReleaseNotes,
   shouldAutoCloseUpdateModal,
@@ -26,12 +27,14 @@ export interface UpdateDialogView {
 export function createUpdateDialog(
   initialT: Translator,
   handlers: {
+    onAutoUpdate: () => void;
     onDownload: () => void;
     onPause: () => void;
     onCancel: () => void;
     onInstall: () => void;
     onRetryCheck: () => void;
     onOpenUrl: (url: string) => void;
+    getLocale: () => string;
   },
 ): UpdateDialogView {
   let t = initialT;
@@ -151,7 +154,7 @@ export function createUpdateDialog(
       titleEl.textContent = t("availableHead");
       badgeEl.textContent = formatVersionTransition(lastVersion, u.version);
       badgeEl.hidden = false;
-      metaEl.textContent = [formatShortDate(u.pub_date), formatBytes(u.total)]
+      metaEl.textContent = [formatShortDate(u.pub_date), formatBytes(u.total), formatUpdateTrustLine({ license: "MIT", minisign: "required", locale: handlers.getLocale() })]
         .filter(Boolean)
         .join(" · ");
       const notes = el("div", "kit-notes");
@@ -159,7 +162,7 @@ export function createUpdateDialog(
       bodyEl.append(notes);
       actionsEl.append(
         makeBtn(t("later"), "", () => dialog.close()),
-        makeBtn(t("availableAction"), "primary", handlers.onDownload),
+        makeBtn(t("availableAction"), "primary", handlers.onAutoUpdate),
       );
       return;
     }
@@ -202,7 +205,7 @@ export function createUpdateDialog(
       titleEl.textContent = t("readyHead");
       badgeEl.textContent = formatVersionTransition(lastVersion, u.version);
       badgeEl.hidden = false;
-      metaEl.textContent = [formatShortDate(u.pub_date), formatBytes(u.size)]
+      metaEl.textContent = [formatShortDate(u.pub_date), formatBytes(u.size), formatUpdateTrustLine({ license: "MIT", minisign: "required", locale: handlers.getLocale() })]
         .filter(Boolean)
         .join(" · ");
       const notes = el("div", "kit-notes");

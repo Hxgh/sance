@@ -3,6 +3,7 @@ import "./kit/layout.css";
 import "./styles/index.css";
 
 import {
+  createAutoInstallTracker,
   hardenDesktop,
   isActionableUpdateState,
   setupWindowChrome,
@@ -82,6 +83,7 @@ let libraryRefreshTimer: number | null = null;
 let lastLibraryBackendKey = "";
 let mainToastTimer: number | null = null;
 let detailExternalContext = false;
+const autoInstall = createAutoInstallTracker();
 
 const formatRecordingError = (code: string): string => {
   switch (code) {
@@ -280,12 +282,26 @@ const openSystemSettingsPane = (pane: "screen_capture" | "accessibility") => {
 };
 
 const updateDialog = createUpdateDialog(t, {
+  onAutoUpdate: () => {
+    autoInstall.arm();
+    void api.downloadUpdate().catch((err) => {
+      autoInstall.disarm();
+      showUpdateActionError(err);
+    });
+  },
   onDownload: () => void api.downloadUpdate().catch(showUpdateActionError),
-  onPause: () => void api.pauseUpdate().catch(() => {}),
-  onCancel: () => void api.cancelUpdate().catch(() => {}),
+  onPause: () => {
+    autoInstall.disarm();
+    void api.pauseUpdate().catch(() => {});
+  },
+  onCancel: () => {
+    autoInstall.disarm();
+    void api.cancelUpdate().catch(() => {});
+  },
   onInstall: () => void api.installUpdate().catch(showUpdateActionError),
   onRetryCheck: () => void api.checkUpdate(false).catch(() => {}),
   onOpenUrl: (url) => void api.openUrl(url).catch(() => {}),
+  getLocale: () => locale,
 });
 
 const detailDialog = createDetailDialog(t, {
@@ -770,6 +786,9 @@ const stopUpdateLifecycle = startUpdateLifecycle<UpdateState>({
     topbar.renderUpdate(payload);
     settingsDialog.render(backend, prefs);
     updateDialog.render(payload, backend.current_version);
+    if (autoInstall.shouldTriggerInstall(payload)) {
+      void api.installUpdate().catch(showUpdateActionError);
+    }
   },
 });
 

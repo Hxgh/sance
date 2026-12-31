@@ -1,9 +1,9 @@
 use tauri::image::Image;
 
 #[cfg(any(windows, test))]
-const UPPER_L: [[f32; 4]; 2] = [[4.0, 5.0, 25.0, 12.0], [4.0, 12.0, 11.0, 24.0]];
+const UPPER_L: [[f32; 4]; 2] = [[4.0, 5.0, 26.0, 10.0], [4.0, 10.0, 9.0, 25.0]];
 #[cfg(any(windows, test))]
-const LOWER_L: [[f32; 4]; 2] = [[11.0, 24.0, 32.0, 31.0], [25.0, 12.0, 32.0, 24.0]];
+const LOWER_L: [[f32; 4]; 2] = [[10.0, 26.0, 32.0, 31.0], [27.0, 11.0, 32.0, 26.0]];
 
 #[cfg(any(windows, test))]
 fn rect_coverage(x0: f32, y0: f32, x1: f32, y1: f32, r: [f32; 4]) -> f32 {
@@ -33,7 +33,7 @@ pub fn rasterize(size: usize, rgb: [u8; 3]) -> Vec<u8> {
                 .map(|&r| rect_coverage(x0, y0, x1, y1, r))
                 .sum::<f32>()
                 / cell_area;
-            let a = (upper * 179.0 + lower * 255.0).round().clamp(0.0, 255.0) as u8;
+            let a = (upper * 153.0 + lower * 255.0).round().clamp(0.0, 255.0) as u8;
             if a == 0 {
                 continue;
             }
@@ -150,7 +150,7 @@ mod tests {
             assert_eq!(buf[(mid * size + mid) * 4 + 3], 0);
         }
         let img36 = rasterize(36, [255, 255, 255]);
-        assert_eq!(img36[(8 * 36 + 7) * 4 + 3], 179);
-        assert_eq!(img36[(27 * 36 + 28) * 4 + 3], 255);
+        assert_eq!(img36[(7 * 36 + 6) * 4 + 3], 153);
+        assert_eq!(img36[(28 * 36 + 29) * 4 + 3], 255);
     }
 }

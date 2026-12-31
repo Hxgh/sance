@@ -54,14 +54,14 @@ export function createTopbar(
   updateBtn.append(updateIcon, ringSvg, dot);
   updateBtn.onclick = handlers.onOpenUpdate;
 
-  const settingsSvg = svgIcon([
-    "M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915",
-  ]);
-  const innerCircle = document.createElementNS(SVG_NS, "circle");
-  innerCircle.setAttribute("cx", "12");
-  innerCircle.setAttribute("cy", "12");
-  innerCircle.setAttribute("r", "3");
-  settingsSvg.append(innerCircle);
+  const settingsSvg = svgIcon(["M20 7h-9", "M14 17H5"]);
+  for (const [cx, cy] of [["17", "17"], ["7", "7"]]) {
+    const c = document.createElementNS(SVG_NS, "circle");
+    c.setAttribute("cx", cx);
+    c.setAttribute("cy", cy);
+    c.setAttribute("r", "3");
+    settingsSvg.append(c);
+  }
 
   const settingsBtn = el("button", "kit-icon-btn ghost");
   settingsBtn.type = "button";
