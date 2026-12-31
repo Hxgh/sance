@@ -1,6 +1,6 @@
 {
   "productName": "Sance",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "identifier": "io.hxgh.sance",
   "build": {
     "frontendDist": "../dist",
@@ -23,7 +23,7 @@
   "app": {
     "withGlobalTauri": true,
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: asset: http://asset.localhost sance-media: http://sance-media.localhost; media-src 'self' sance-media: http://sance-media.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'",
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: asset: http://asset.localhost sance-media: http://sance-media.localhost; media-src 'self' sance-media: http://sance-media.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'none'; object-src 'none'",
       "capabilities": [
         {
           "identifier": "main-capability",
