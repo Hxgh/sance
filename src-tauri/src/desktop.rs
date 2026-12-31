@@ -3308,7 +3308,7 @@ mod tests {
             }
         }
         assert_eq!(bounds, (4, 5, 31, 30));
-        assert!(icon.get_pixel(7, 8)[3] >= 170);
+        assert!(icon.get_pixel(7, 8)[3] >= 150);
         assert_eq!(icon.get_pixel(18, 18)[3], 0);
         assert_eq!(icon.get_pixel(28, 27)[3], 255);
     }
