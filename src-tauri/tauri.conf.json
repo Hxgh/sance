@@ -1,6 +1,6 @@
 {
   "productName": "Sance",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "identifier": "io.hxgh.sance",
   "build": {
     "frontendDist": "../dist",

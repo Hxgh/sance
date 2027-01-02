@@ -148,7 +148,8 @@ export const messages = {
     closeTrayDesc: "关闭窗口后释放界面内存，快捷键继续驻留后台。",
     closeQuitDesc: "关闭主窗口时直接退出整个应用。",
     autostart: "登录时自动启动",
-    autostartDesc: "仅允许已安装位置应用注册系统启动项，静默驻留后台。",
+    autostartDesc: "登录后静默启动到托盘。",
+    autostartDescWindow: "当前关闭了托盘，登录后将直接打开主窗口。",
     autostartBlocked: "当前从开发构建或只读镜像运行，已拦截自启写入。",
 
     shortcutCapture: "区域截图",
@@ -495,7 +496,8 @@ export const messages = {
     closeTrayDesc: "Release UI memory on close while keeping global hotkeys active.",
     closeQuitDesc: "Exit the application completely when closing the main window.",
     autostart: "Launch at login",
-    autostartDesc: "Only allowed from an installed location; starts silently in tray.",
+    autostartDesc: "Starts silently in the tray after login.",
+    autostartDescWindow: "Tray is off, so the main window opens after login.",
     autostartBlocked: "Blocked when running from a build directory or read-only volume.",
 
     shortcutCapture: "Region capture",

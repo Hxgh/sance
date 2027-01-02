@@ -1738,7 +1738,7 @@ export function createSettingsDialog(
     closeDesc.textContent = backend.tray ? t("closeTrayDesc") : t("closeQuitDesc");
     loginToggle.checked = backend.login;
     loginToggle.disabled = !backend.autostart_supported;
-    loginDesc.textContent = backend.autostart_supported ? t("autostartDesc") : t("autostartBlocked");
+    loginDesc.textContent = backend.autostart_supported ? (backend.tray ? t("autostartDesc") : t("autostartDescWindow")) : t("autostartBlocked");
     autoFallbackToggle.checked = backend.auto;
 
     controlSnapToggle.checked = backend.control_snap;
